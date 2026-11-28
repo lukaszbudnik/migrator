@@ -26,6 +26,7 @@ type Connector interface {
 	GetDBMigrationByID(ID int32) (*types.DBMigration, error)
 	GetAppliedMigrations() []types.DBMigration
 	CreateVersion(string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version)
+	CreateVersionWithPlan(string, types.Action, []types.PlannedMigration, int32, bool) (*types.Summary, *types.Version)
 	CreateTenant(string, string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version)
 	AcquireLock() error
 	ReleaseLock() error
@@ -483,7 +484,34 @@ func (bc *baseConnector) GetAppliedMigrations() []types.DBMigration {
 	return dbMigrations
 }
 
-// CreateVersion creates new DB version and applies passed migrations
+func buildPlanForTenants(migrations []types.Migration, tenants []types.Tenant) []types.PlannedMigration {
+	tenantSchemas := make([]string, 0, len(tenants))
+	for _, t := range tenants {
+		tenantSchemas = append(tenantSchemas, t.Name)
+	}
+	plan := make([]types.PlannedMigration, 0, len(migrations))
+	for _, m := range migrations {
+		var schemas []string
+		if m.MigrationType == types.MigrationTypeTenantMigration || m.MigrationType == types.MigrationTypeTenantScript {
+			schemas = tenantSchemas
+		} else {
+			schemas = []string{filepath.Base(m.SourceDir)}
+		}
+		plan = append(plan, types.PlannedMigration{Migration: m, Schemas: schemas})
+	}
+	return plan
+}
+
+func hasPlannedWork(plan []types.PlannedMigration) bool {
+	for _, pm := range plan {
+		if len(pm.Schemas) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// CreateVersion creates new DB version and applies passed migrations across all tenants
 func (bc *baseConnector) CreateVersion(versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
 	if len(migrations) == 0 {
 		return &types.Summary{
@@ -493,6 +521,21 @@ func (bc *baseConnector) CreateVersion(versionName string, action types.Action, 
 	}
 
 	tenants := bc.GetTenants()
+	plan := buildPlanForTenants(migrations, tenants)
+	return bc.CreateVersionWithPlan(versionName, action, plan, int32(len(tenants)), dryRun)
+}
+
+// CreateVersionWithPlan creates a new DB version and executes each planned migration against its target schemas
+func (bc *baseConnector) CreateVersionWithPlan(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version) {
+	if !hasPlannedWork(plan) {
+		return &types.Summary{
+			StartedAt: graphql.Time{Time: time.Now()},
+			Duration:  0,
+			Tenants:   totalTenants,
+		}, nil
+	}
+
+	bc.initOrPanic()
 
 	tx, err := bc.db.Begin()
 	if err != nil {
@@ -518,7 +561,7 @@ func (bc *baseConnector) CreateVersion(versionName string, action types.Action, 
 		}
 	}()
 
-	results := bc.applyMigrationsInTx(tx, versionName, action, tenants, migrations)
+	results := bc.applyPlanInTx(tx, versionName, action, totalTenants, plan)
 	version := bc.getVersionByIDInTx(tx, results.VersionID)
 
 	return results, version
@@ -570,7 +613,8 @@ func (bc *baseConnector) CreateTenant(tenant string, versionName string, action 
 	}
 
 	tenantStruct := types.Tenant{Name: tenant}
-	results := bc.applyMigrationsInTx(tx, versionName, action, []types.Tenant{tenantStruct}, migrations)
+	plan := buildPlanForTenants(migrations, []types.Tenant{tenantStruct})
+	results := bc.applyPlanInTx(tx, versionName, action, 1, plan)
 
 	version := bc.getVersionByIDInTx(tx, results.VersionID)
 
@@ -608,11 +652,11 @@ func (bc *baseConnector) getSchemaPlaceHolder() string {
 	return schemaPlaceHolder
 }
 
-func (bc *baseConnector) applyMigrationsInTx(tx *sql.Tx, versionName string, action types.Action, tenants []types.Tenant, migrations []types.Migration) *types.Summary {
+func (bc *baseConnector) applyPlanInTx(tx *sql.Tx, versionName string, action types.Action, totalTenants int32, plan []types.PlannedMigration) *types.Summary {
 
 	results := &types.Summary{
 		StartedAt: graphql.Time{Time: time.Now()},
-		Tenants:   int32(len(tenants)),
+		Tenants:   totalTenants,
 	}
 
 	defer func() {
@@ -643,17 +687,12 @@ func (bc *baseConnector) applyMigrationsInTx(tx *sql.Tx, versionName string, act
 		panic(fmt.Sprintf("Could not create prepared statement for migration: %v", err))
 	}
 
-	for _, m := range migrations {
-		var schemas []string
-		if m.MigrationType == types.MigrationTypeTenantMigration || m.MigrationType == types.MigrationTypeTenantScript {
-			for _, t := range tenants {
-				schemas = append(schemas, t.Name)
-			}
-		} else {
-			schemas = []string{filepath.Base(m.SourceDir)}
+	for _, pm := range plan {
+		if len(pm.Schemas) == 0 {
+			continue
 		}
-
-		for _, s := range schemas {
+		m := pm.Migration
+		for _, s := range pm.Schemas {
 			common.LogDebug(bc.ctx, "Applying migration type: %d, schema: %s, file: %s ", m.MigrationType, s, m.File)
 
 			if action == types.ActionApply {
@@ -676,13 +715,12 @@ func (bc *baseConnector) applyMigrationsInTx(tx *sql.Tx, versionName string, act
 		}
 		if m.MigrationType == types.MigrationTypeTenantMigration {
 			results.TenantMigrations++
-			results.TenantMigrationsTotal += int32(len(schemas))
+			results.TenantMigrationsTotal += int32(len(pm.Schemas))
 		}
 		if m.MigrationType == types.MigrationTypeTenantScript {
 			results.TenantScripts++
-			results.TenantScriptsTotal += int32(len(schemas))
+			results.TenantScriptsTotal += int32(len(pm.Schemas))
 		}
-
 	}
 
 	results.VersionID = int32(versionID)

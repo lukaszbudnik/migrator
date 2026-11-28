@@ -93,6 +93,12 @@ type DBMigration struct {
 	Created graphql.Time `json:"created"`
 }
 
+// PlannedMigration pairs a migration with the exact target schemas it should run against
+type PlannedMigration struct {
+	Migration Migration
+	Schemas   []string
+}
+
 // Summary contains summary information about executed migrations
 type Summary struct {
 	VersionID             int32        `json:"versionId"`

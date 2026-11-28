@@ -3,6 +3,7 @@ package coordinator
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"strings"
 
@@ -110,22 +111,64 @@ func (c *coordinator) GetAppliedMigrations() []types.DBMigration {
 	return c.connector.GetAppliedMigrations()
 }
 
+type migrationSchemaKey struct {
+	file   string
+	schema string
+}
+
 type checkSumMismatch struct {
 	source  types.Migration
 	applied types.Migration
+	schemas []string
+}
+
+// latestAppliedBySchema computes the latest applied DBMigration per (file, schema)
+// preserving deterministic first-seen schema order per file.
+func latestAppliedBySchema(appliedMigrations []types.DBMigration) (map[migrationSchemaKey]types.DBMigration, map[string][]string) {
+	latest := make(map[migrationSchemaKey]types.DBMigration, len(appliedMigrations))
+	schemasByFile := make(map[string][]string)
+	seen := make(map[migrationSchemaKey]bool, len(appliedMigrations))
+
+	for _, am := range appliedMigrations {
+		key := migrationSchemaKey{file: am.File, schema: am.Schema}
+		latest[key] = am
+		if !seen[key] {
+			seen[key] = true
+			schemasByFile[am.File] = append(schemasByFile[am.File], am.Schema)
+		}
+	}
+	return latest, schemasByFile
 }
 
 func (c *coordinator) verifyCheckSums(sourceMigrations []types.Migration, appliedMigrations []types.DBMigration) (bool, []checkSumMismatch) {
-	flattenedAppliedMigrations := c.flattenAppliedMigrations(appliedMigrations)
-	intersect := c.intersect(sourceMigrations, flattenedAppliedMigrations)
+	latest, schemasByFile := latestAppliedBySchema(appliedMigrations)
 
 	var mismatches []checkSumMismatch
-	for _, t := range intersect {
-		if t.source.MigrationType == types.MigrationTypeSingleScript || t.source.MigrationType == types.MigrationTypeTenantScript {
+	for _, src := range sourceMigrations {
+		if src.MigrationType == types.MigrationTypeSingleScript || src.MigrationType == types.MigrationTypeTenantScript {
 			continue
 		}
-		if t.source.CheckSum != t.applied.CheckSum {
-			mismatches = append(mismatches, checkSumMismatch{source: t.source, applied: t.applied})
+		appliedSchemas, ok := schemasByFile[src.File]
+		if !ok {
+			continue
+		}
+		var offendingSchemas []string
+		var sampleApplied types.Migration
+		for _, schema := range appliedSchemas {
+			applied := latest[migrationSchemaKey{file: src.File, schema: schema}]
+			if src.CheckSum != applied.CheckSum {
+				if len(offendingSchemas) == 0 {
+					sampleApplied = applied.Migration
+				}
+				offendingSchemas = append(offendingSchemas, schema)
+			}
+		}
+		if len(offendingSchemas) > 0 {
+			mismatches = append(mismatches, checkSumMismatch{
+				source:  src,
+				applied: sampleApplied,
+				schemas: offendingSchemas,
+			})
 		}
 	}
 	return len(mismatches) == 0, mismatches
@@ -181,12 +224,16 @@ func (c *coordinator) createVersionLocked(versionName string, action types.Actio
 
 	if action == types.ActionRepair {
 		_, mismatches := c.verifyCheckSums(sourceMigrations, appliedMigrations)
-		migrationsToRepair := make([]types.Migration, 0, len(mismatches))
+		repairPlan := make([]types.PlannedMigration, 0, len(mismatches))
 		for _, m := range mismatches {
-			migrationsToRepair = append(migrationsToRepair, m.source)
+			repairPlan = append(repairPlan, types.PlannedMigration{
+				Migration: m.source,
+				Schemas:   m.schemas,
+			})
 		}
-		common.LogInfo(c.ctx, "Found migrations to repair: %d", len(migrationsToRepair))
-		return c.connector.CreateVersion(versionName, action, migrationsToRepair, dryRun)
+		tenants := c.GetTenants()
+		common.LogInfo(c.ctx, "Found migrations to repair: %d", len(repairPlan))
+		return c.connector.CreateVersionWithPlan(versionName, action, repairPlan, int32(len(tenants)), dryRun)
 	}
 
 	if c.config.ShouldValidateCheckSums() {
@@ -195,10 +242,11 @@ func (c *coordinator) createVersionLocked(versionName string, action types.Actio
 		}
 	}
 
-	migrationsToApply := c.computeMigrationsToApply(sourceMigrations, appliedMigrations)
-	common.LogInfo(c.ctx, "Found migrations to apply: %d", len(migrationsToApply))
+	tenants := c.GetTenants()
+	plan := c.computePlan(sourceMigrations, appliedMigrations, tenants)
+	common.LogInfo(c.ctx, "Found migrations to apply: %d", len(plan))
 
-	return c.connector.CreateVersion(versionName, action, migrationsToApply, dryRun)
+	return c.connector.CreateVersionWithPlan(versionName, action, plan, int32(len(tenants)), dryRun)
 }
 
 func (c *coordinator) CreateTenant(versionName string, action types.Action, dryRun bool, tenant string) *types.CreateResults {
@@ -272,71 +320,67 @@ func (c *coordinator) Dispose() {
 	c.connector.Dispose()
 }
 
-func (c *coordinator) flattenAppliedMigrations(appliedMigrations []types.DBMigration) []types.Migration {
-	var flattened []types.Migration
-	var previousMigration types.Migration
-	for i, m := range appliedMigrations {
-		if i == 0 || m.Migration != previousMigration {
-			flattened = append(flattened, m.Migration)
-			previousMigration = m.Migration
+// computePlan computes the per-(file, schema) execution plan for a version run.
+// Single migrations run once if not yet applied; tenant migrations run for every tenant missing that file;
+// single and tenant scripts always run.
+func (c *coordinator) computePlan(sourceMigrations []types.Migration, appliedMigrations []types.DBMigration, tenants []types.Tenant) []types.PlannedMigration {
+	appliedSingleFiles := make(map[string]bool)
+	appliedTenantPairs := make(map[migrationSchemaKey]bool)
+
+	for _, am := range appliedMigrations {
+		if am.MigrationType == types.MigrationTypeSingleScript || am.MigrationType == types.MigrationTypeTenantScript {
+			continue
+		}
+		if am.MigrationType == types.MigrationTypeSingleMigration {
+			appliedSingleFiles[am.File] = true
+		} else {
+			appliedTenantPairs[migrationSchemaKey{file: am.File, schema: am.Schema}] = true
 		}
 	}
-	return flattened
-}
 
-// intersect returns the elements from source and applied
-func (c *coordinator) intersect(sourceMigrations []types.Migration, flattenedAppliedMigrations []types.Migration) []struct {
-	source  types.Migration
-	applied types.Migration
-} {
-	// key is Migration.File
-	existsInDB := map[string]types.Migration{}
-	for _, m := range flattenedAppliedMigrations {
-		existsInDB[m.File] = m
-	}
-	intersect := []struct {
-		source  types.Migration
-		applied types.Migration
-	}{}
+	plan := make([]types.PlannedMigration, 0)
 	for _, m := range sourceMigrations {
-		if db, ok := existsInDB[m.File]; ok {
-			intersect = append(intersect, struct {
-				source  types.Migration
-				applied types.Migration
-			}{m, db})
+		switch m.MigrationType {
+		case types.MigrationTypeSingleMigration:
+			if !appliedSingleFiles[m.File] {
+				plan = append(plan, types.PlannedMigration{
+					Migration: m,
+					Schemas:   []string{filepath.Base(m.SourceDir)},
+				})
+			}
+		case types.MigrationTypeSingleScript:
+			plan = append(plan, types.PlannedMigration{
+				Migration: m,
+				Schemas:   []string{filepath.Base(m.SourceDir)},
+			})
+		case types.MigrationTypeTenantMigration:
+			var targetSchemas []string
+			for _, t := range tenants {
+				if !appliedTenantPairs[migrationSchemaKey{file: m.File, schema: t.Name}] {
+					targetSchemas = append(targetSchemas, t.Name)
+				}
+			}
+			if len(targetSchemas) > 0 {
+				plan = append(plan, types.PlannedMigration{
+					Migration: m,
+					Schemas:   targetSchemas,
+				})
+			}
+		case types.MigrationTypeTenantScript:
+			if len(tenants) > 0 {
+				targetSchemas := make([]string, 0, len(tenants))
+				for _, t := range tenants {
+					targetSchemas = append(targetSchemas, t.Name)
+				}
+				plan = append(plan, types.PlannedMigration{
+					Migration: m,
+					Schemas:   targetSchemas,
+				})
+			}
 		}
 	}
-	return intersect
-}
 
-// difference returns the elements on disk which are not yet in DB
-// the exceptions are MigrationTypeSingleScript and MigrationTypeTenantScript which are always run
-func (c *coordinator) difference(sourceMigrations []types.Migration, flattenedAppliedMigrations []types.Migration) []types.Migration {
-	// key is Migration.File
-	existsInDB := map[string]bool{}
-	for _, m := range flattenedAppliedMigrations {
-		if m.MigrationType != types.MigrationTypeSingleScript && m.MigrationType != types.MigrationTypeTenantScript {
-			existsInDB[m.File] = true
-		}
-	}
-	diff := []types.Migration{}
-	for _, m := range sourceMigrations {
-		if _, ok := existsInDB[m.File]; !ok {
-			diff = append(diff, m)
-		}
-	}
-	return diff
-}
-
-// computeMigrationsToApply computes which source migrations should be applied to DB based on migrations already present in DB
-func (c *coordinator) computeMigrationsToApply(sourceMigrations []types.Migration, appliedMigrations []types.DBMigration) []types.Migration {
-	flattenedAppliedMigrations := c.flattenAppliedMigrations(appliedMigrations)
-
-	len := len(flattenedAppliedMigrations)
-	common.LogInfo(c.ctx, "Number of flattened DB migrations: %d", len)
-
-	out := c.difference(sourceMigrations, flattenedAppliedMigrations)
-	return out
+	return plan
 }
 
 // filterTenantMigrations returns only migrations which are of type MigrationTypeTenantSchema

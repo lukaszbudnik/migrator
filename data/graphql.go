@@ -93,7 +93,7 @@ type Summary {
   singleMigrations: Int!
   // number of loaded multi-tenant schema migrations
   tenantMigrations: Int!
-  // number of applied multi-tenant schema migrations (equals to tenants * tenantMigrations)
+  // total number of applied multi-tenant schema migrations across target tenants
   tenantMigrationsTotal: Int!
   // sum of singleMigrations and tenantMigrationsTotal
   migrationsGrandTotal: Int!
