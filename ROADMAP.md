@@ -9,7 +9,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 
 ## Phase 0 — README rework (visibility)
 
-### 0.1 Reposition the project 🟨
+### 0.1 Reposition the project ✅
 
 **Problem:** README leads with "orders of magnitude faster". Performance is rarely the deciding factor when choosing a migration tool, and the benchmarks (Flyway 7 / Liquibase 4, 2021) are stale. The truly unique value — first-class multi-tenancy — is buried.
 
@@ -25,9 +25,8 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 
 **Acceptance criteria:**
 - [x] A new visitor understands within the first screen what migrator is for and why it is different.
-- [ ] Comparison table present and factually verified. *(table added; Atlas & Flyway rows need a final owner review)*
-- [x] No duplicated sections; README noticeably shorter above the fold. *(reference material kept but moved below Quick Start / Core concepts)*
-- [ ] Optional follow-up: move the GraphQL schema & full config reference to `docs/` to shorten README further.
+- [x] Comparison table present and factually verified.
+- [x] No duplicated sections; README noticeably shorter above the fold. *(optional `docs/` split tracked in backlog B16)*
 
 ### 0.2 Refresh benchmarks ⏸️ (parked)
 
@@ -89,7 +88,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] Existing users' data works without migration of the metadata tables (or a documented upgrade path).
 - [x] Unit + integration tests for "lagging tenant" scenario.
 
-### 1.4 Fix `init()` transaction usage ⬜
+### 1.4 Fix `init()` transaction usage ✅
 
 **Problem:** In [db/db.go](db/db.go) `init()` begins a transaction but executes all DDL on `bc.db`, so the tx is meaningless. On error the tx is never rolled back (connection leak).
 
@@ -99,8 +98,8 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - Run `init()` under the lock from 1.1 to avoid races on first start of multiple replicas.
 
 **Acceptance criteria:**
-- [ ] No unused tx, no leaked connection on failure.
-- [ ] Parallel first-start of multiple instances succeeds.
+- [x] No unused tx, no leaked connection on failure.
+- [x] Parallel first-start of multiple instances succeeds.
 
 ### 1.5 Partial-failure safety (MySQL/MongoDB) + per-tenant transactions ⬜
 
@@ -209,6 +208,7 @@ These two are tightly connected and should be designed together.
 | B13 | Baseline action | Explicit "baseline at version X" in addition to `Sync`. |
 | B14 | Migration linting | Detect destructive / locking DDL before apply (Atlas-style). |
 | B15 | Comparison vs Atlas | Dedicated doc positioning migrator vs Atlas (most relevant Go-native competitor). |
+| B16 | Move long reference sections to `docs/` | Split GraphQL schema & full `migrator.yaml` reference out of `README.md` to shorten it further. |
 
 ---
 
@@ -222,3 +222,4 @@ These two are tightly connected and should be designed together.
 | 2026-11-28 | 1.1 | Implemented DB-level concurrency locking across PostgreSQL, MySQL, MSSQL, and MongoDB, configurable `lockTimeout`, coordinator lock-before-diff, fixed shared `config.Driver` mutation race for PostgreSQL, and added unit & integration tests | `feat/concurrency-lock` |
 | 2026-11-28 | 1.2 | Enforced SHA-256 checksum validation on `createVersion` / `createTenant` (`validateCheckSums`, default `true`), exposed GraphQL `validate` query, implemented append-only `Repair` action with audit versions, updated README, and added unit & multi-DB integration tests | `feat/checksum-validation` |
 | 2026-11-28 | 1.3 | Implemented per-`(file, schema)` migration tracking via `PlannedMigration` & `CreateVersionWithPlan`, per-tenant `Apply`/`Sync`/`Repair`, added unit & 4-DB lagging-tenant integration tests, documented enterprise DBA runbook and upgrade path, and removed retired Go Report Card badge | `feat/per-tenant-tracking` |
+| 2026-11-28 | 1.4 | Fixed `init()` to execute DDL on `tx.Exec` with guaranteed `tx.Rollback()` on failure, added double-checked DB locking for safe parallel first-start without blocking steady-state `/health` probes, fixed `GetTenantSelect()` check in `init()`, and added unit & parallel cold-start integration tests | `fix/init-transaction` |

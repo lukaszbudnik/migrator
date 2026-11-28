@@ -88,3 +88,17 @@ func TestBaseDialectGetVersionsSelectSQL(t *testing.T) {
 
 	assert.Equal(t, expected, versionsSelectSQL)
 }
+
+func TestBaseDialectGetCheckInitTablesSQL(t *testing.T) {
+	cfg := &config.Config{Driver: "postgres"}
+	d := newDialect(cfg)
+
+	assert.Equal(t,
+		"select count(*) from information_schema.tables where table_schema = 'migrator' and table_name in ('migrator_migrations', 'migrator_versions', 'migrator_tenants')",
+		d.GetCheckInitTablesSQL(true),
+	)
+	assert.Equal(t,
+		"select count(*) from information_schema.tables where table_schema = 'migrator' and table_name in ('migrator_migrations', 'migrator_versions')",
+		d.GetCheckInitTablesSQL(false),
+	)
+}

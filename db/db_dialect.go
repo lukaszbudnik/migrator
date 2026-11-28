@@ -23,6 +23,7 @@ type dialect interface {
 	GetCreateMigrationsTableSQL() string
 	GetCreateSchemaSQL(string) string
 	GetCreateVersionsTableSQL() []string
+	GetCheckInitTablesSQL(includeTenants bool) string
 	GetVersionInsertSQL() string
 	GetVersionsSelectSQL() string
 	GetVersionsByFileSQL() string
@@ -100,6 +101,15 @@ func (bd *baseDialect) GetCreateSchemaSQL(schema string) string {
 // This SQL is used by both MySQL and PostgreSQL.
 func (bd *baseDialect) GetVersionsSelectSQL() string {
 	return fmt.Sprintf(selectVersionsSQL, migratorSchema, migratorVersionsTable, migratorSchema, migratorMigrationsTable)
+}
+
+// GetCheckInitTablesSQL returns a read-only SQL query counting how many required migrator metadata tables exist.
+// This SQL is used by PostgreSQL, MySQL, and MS SQL.
+func (bd *baseDialect) GetCheckInitTablesSQL(includeTenants bool) string {
+	if includeTenants {
+		return fmt.Sprintf("select count(*) from information_schema.tables where table_schema = '%v' and table_name in ('%v', '%v', '%v')", migratorSchema, migratorMigrationsTable, migratorVersionsTable, migratorTenantsTable)
+	}
+	return fmt.Sprintf("select count(*) from information_schema.tables where table_schema = '%v' and table_name in ('%v', '%v')", migratorSchema, migratorMigrationsTable, migratorVersionsTable)
 }
 
 // newDialect constructs dialect instance based on the passed Config

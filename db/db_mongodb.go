@@ -62,6 +62,24 @@ func (mc *mongoDBConnector) connect() error {
 	return nil
 }
 
+func (mc *mongoDBConnector) hasLock() bool {
+	mc.lockMu.Lock()
+	defer mc.lockMu.Unlock()
+	return mc.lockOwner != ""
+}
+
+func (mc *mongoDBConnector) isMetadataReady() (bool, error) {
+	names, err := mc.db.ListCollectionNames(mc.ctx, bson.M{})
+	if err != nil {
+		return false, err
+	}
+	existing := make(map[string]bool, len(names))
+	for _, n := range names {
+		existing[n] = true
+	}
+	return existing[migratorTenantsTable] && existing[migratorVersionsTable] && existing[migratorMigrationsTable] && existing[migratorLocksTable], nil
+}
+
 func (mc *mongoDBConnector) init() error {
 	if mc.initialised {
 		return nil
@@ -69,6 +87,37 @@ func (mc *mongoDBConnector) init() error {
 
 	if err := mc.connect(); err != nil {
 		return err
+	}
+
+	// Fast path: if all metadata collections already exist, avoid taking the lock on read-only requests
+	ready, err := mc.isMetadataReady()
+	if err != nil {
+		return fmt.Errorf("failed to check MongoDB metadata collections: %v", err)
+	}
+	if ready {
+		mc.initialised = true
+		return nil
+	}
+
+	// Slow path (first startup): serialize collection & index creation under the DB lock
+	if !mc.hasLock() {
+		if err := mc.AcquireLock(); err != nil {
+			return fmt.Errorf("could not acquire lock for initialisation: %v", err)
+		}
+		defer func() {
+			if err := mc.ReleaseLock(); err != nil {
+				common.LogError(mc.ctx, "Failed to release lock after initialisation: %v", err)
+			}
+		}()
+
+		ready, err := mc.isMetadataReady()
+		if err != nil {
+			return fmt.Errorf("failed to check MongoDB metadata collections: %v", err)
+		}
+		if ready {
+			mc.initialised = true
+			return nil
+		}
 	}
 
 	// Create collections and indexes

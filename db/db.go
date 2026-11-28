@@ -94,6 +94,28 @@ func (bc *baseConnector) connect() error {
 	return nil
 }
 
+func (bc *baseConnector) hasLock() bool {
+	bc.lockMu.Lock()
+	defer bc.lockMu.Unlock()
+	return bc.lockConn != nil
+}
+
+func (bc *baseConnector) isMetadataReady() (bool, error) {
+	if bc.dialect == nil {
+		return false, nil
+	}
+	includeTenants := bc.config.GetTenantSelect() == ""
+	expectedCount := 2
+	if includeTenants {
+		expectedCount = 3
+	}
+	var count int
+	if err := bc.db.QueryRow(bc.dialect.GetCheckInitTablesSQL(includeTenants)).Scan(&count); err != nil {
+		return false, err
+	}
+	return count >= expectedCount, nil
+}
+
 // init initialises migrator by making sure proper schema/table are created
 func (bc *baseConnector) init() error {
 	if bc.initialised {
@@ -103,44 +125,94 @@ func (bc *baseConnector) init() error {
 		return err
 	}
 
+	// Fast path: if all metadata tables already exist, mark initialised without acquiring the DB lock
+	// or running DDL, so read-only calls (/health, versions, tenants) never block behind an active migration.
+	if bc.dialect != nil {
+		ready, err := bc.isMetadataReady()
+		if err != nil {
+			return fmt.Errorf("could not check migrator metadata tables: %v", err)
+		}
+		if ready {
+			bc.initialised = true
+			return nil
+		}
+	}
+
+	// Slow path (first startup or upgrade): serialize metadata initialisation under the DB lock.
+	if bc.dialect != nil && !bc.hasLock() {
+		if err := bc.AcquireLock(); err != nil {
+			return fmt.Errorf("could not acquire lock for initialisation: %v", err)
+		}
+		defer func() {
+			if err := bc.ReleaseLock(); err != nil {
+				common.LogError(bc.ctx, "Failed to release lock after initialisation: %v", err)
+			}
+		}()
+
+		// Double-check after acquiring the lock in case another replica just finished initialising.
+		ready, err := bc.isMetadataReady()
+		if err != nil {
+			return fmt.Errorf("could not check migrator metadata tables: %v", err)
+		}
+		if ready {
+			bc.initialised = true
+			return nil
+		}
+	}
+
+	if err := bc.initMetadataInTx(); err != nil {
+		return err
+	}
+
+	bc.initialised = true
+
+	return nil
+}
+
+func (bc *baseConnector) initMetadataInTx() error {
 	tx, err := bc.db.Begin()
 	if err != nil {
 		return fmt.Errorf("could not start DB transaction: %v", err)
 	}
+	finished := false
+	defer func() {
+		if !finished {
+			_ = tx.Rollback()
+		}
+	}()
 
 	// make sure migrator schema exists
 	createSchema := bc.dialect.GetCreateSchemaSQL(migratorSchema)
-	if _, err := bc.db.Exec(createSchema); err != nil {
+	if _, err := tx.Exec(createSchema); err != nil {
 		return fmt.Errorf("could not create migrator schema: %v", err)
 	}
 
 	// make sure migrations table exists
 	createMigrationsTable := bc.dialect.GetCreateMigrationsTableSQL()
-	if _, err := bc.db.Exec(createMigrationsTable); err != nil {
+	if _, err := tx.Exec(createMigrationsTable); err != nil {
 		return fmt.Errorf("could not create migrations table: %v", err)
 	}
 
 	// make sure versions table exists
 	createVersionsTableSQLs := bc.dialect.GetCreateVersionsTableSQL()
 	for _, createVersionsTableSQL := range createVersionsTableSQLs {
-		if _, err := bc.db.Exec(createVersionsTableSQL); err != nil {
+		if _, err := tx.Exec(createVersionsTableSQL); err != nil {
 			return fmt.Errorf("could not create versions table: %v", err)
 		}
 	}
 
 	// if using default migrator tenants table make sure it exists
-	if bc.config.TenantSelectSQL == "" {
+	if bc.config.GetTenantSelect() == "" {
 		createTenantsTable := bc.dialect.GetCreateTenantsTableSQL()
-		if _, err := bc.db.Exec(createTenantsTable); err != nil {
+		if _, err := tx.Exec(createTenantsTable); err != nil {
 			return fmt.Errorf("could not create default tenants table: %v", err)
 		}
 	}
 
+	finished = true
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("could not commit transaction: %v", err)
 	}
-
-	bc.initialised = true
 
 	return nil
 }
