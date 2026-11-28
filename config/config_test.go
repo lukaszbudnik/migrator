@@ -190,3 +190,48 @@ lockTimeout: ${TEST_MIGRATOR_LOCK_TIMEOUT}`
 	assert.NotNil(t, err)
 	assert.Contains(t, err.Error(), "invalid lockTimeout")
 }
+
+func TestShouldValidateCheckSumsDefaultTrue(t *testing.T) {
+	var nilCfg *Config
+	assert.True(t, nilCfg.ShouldValidateCheckSums())
+
+	emptyCfg := &Config{}
+	assert.True(t, emptyCfg.ShouldValidateCheckSums())
+
+	raw := `baseLocation: /opt/app/migrations
+driver: postgres
+dataSource: user=p dbname=db host=localhost
+singleMigrations:
+    - ref`
+
+	cfg, err := FromBytes([]byte(raw))
+	assert.Nil(t, err)
+	assert.Nil(t, cfg.ValidateCheckSums)
+	assert.True(t, cfg.ShouldValidateCheckSums())
+}
+
+func TestShouldValidateCheckSumsExplicitValues(t *testing.T) {
+	rawFalse := `baseLocation: /opt/app/migrations
+driver: postgres
+dataSource: user=p dbname=db host=localhost
+singleMigrations:
+    - ref
+validateCheckSums: false`
+
+	cfg, err := FromBytes([]byte(rawFalse))
+	assert.Nil(t, err)
+	assert.NotNil(t, cfg.ValidateCheckSums)
+	assert.False(t, cfg.ShouldValidateCheckSums())
+
+	rawTrue := `baseLocation: /opt/app/migrations
+driver: postgres
+dataSource: user=p dbname=db host=localhost
+singleMigrations:
+    - ref
+validateCheckSums: true`
+
+	cfg, err = FromBytes([]byte(rawTrue))
+	assert.Nil(t, err)
+	assert.NotNil(t, cfg.ValidateCheckSums)
+	assert.True(t, cfg.ShouldValidateCheckSums())
+}

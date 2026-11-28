@@ -57,7 +57,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] Lock released on success, failure, and panic.
 - [x] Works for all 4 drivers.
 
-### 1.2 Enforce checksum validation ⬜
+### 1.2 Enforce checksum validation ✅
 
 **Problem:** `coordinator.VerifySourceMigrationsCheckSums()` exists but is only called from tests. Editing an already-applied migration goes unnoticed.
 
@@ -69,9 +69,9 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - Add a `repair` action (new `Action` enum value) that updates stored checksums to match source after a deliberate change, recorded as its own version for auditability.
 
 **Acceptance criteria:**
-- [ ] Modified applied migration blocks `createVersion` with a clear error.
-- [ ] `repair` resolves it and leaves an audit trail.
-- [ ] Documented in README.
+- [x] Modified applied migration blocks `createVersion` with a clear error.
+- [x] `repair` resolves it and leaves an audit trail.
+- [x] Documented in README.
 
 ### 1.3 Per-tenant migration tracking ⬜
 
@@ -220,3 +220,4 @@ These two are tightly connected and should be designed together.
 | 2026-11-28 | 0.1 | README reworked: multi-tenant tagline, mermaid diagram, "Why migrator?", comparison table, new "Core concepts" section, deduplicated install/DB sections, tutorials table, performance demoted, roadmap link | — |
 | 2026-11-28 | 0.2 | Benchmark refresh parked | — |
 | 2026-11-28 | 1.1 | Implemented DB-level concurrency locking across PostgreSQL, MySQL, MSSQL, and MongoDB, configurable `lockTimeout`, coordinator lock-before-diff, fixed shared `config.Driver` mutation race for PostgreSQL, and added unit & integration tests | `feat/concurrency-lock` |
+| 2026-11-28 | 1.2 | Enforced SHA-256 checksum validation on `createVersion` / `createTenant` (`validateCheckSums`, default `true`), exposed GraphQL `validate` query, implemented append-only `Repair` action with audit versions, updated README, and added unit & multi-DB integration tests | `feat/checksum-validation` |

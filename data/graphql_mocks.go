@@ -10,6 +10,10 @@ import (
 )
 
 type mockedCoordinator struct {
+	lastAction          types.Action
+	validateValid       bool
+	validateConfigured  bool
+	offendingMigrations []types.Migration
 }
 
 func (m *mockedCoordinator) safeString(value *string) string {
@@ -24,7 +28,8 @@ func (m *mockedCoordinator) CreateTenant(string, types.Action, bool, string) *ty
 	return &types.CreateResults{Summary: &types.Summary{}, Version: version}
 }
 
-func (m *mockedCoordinator) CreateVersion(string, types.Action, bool) *types.CreateResults {
+func (m *mockedCoordinator) CreateVersion(_ string, action types.Action, _ bool) *types.CreateResults {
+	m.lastAction = action
 	// re-use mocked version from GetVersionByID...
 	version, _ := m.GetVersionByID(0)
 	return &types.CreateResults{Summary: &types.Summary{}, Version: version}
@@ -108,6 +113,9 @@ func (m *mockedCoordinator) GetDBMigrationByID(ID int32) (*types.DBMigration, er
 }
 
 func (m *mockedCoordinator) VerifySourceMigrationsCheckSums() (bool, []types.Migration) {
+	if m.validateConfigured {
+		return m.validateValid, m.offendingMigrations
+	}
 	return true, nil
 }
 

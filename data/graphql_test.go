@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/graph-gophers/graphql-go"
+	"github.com/lukaszbudnik/migrator/types"
 )
 
 func TestTenants(t *testing.T) {
@@ -633,4 +634,118 @@ func TestCreateTenantNonDefaultParams(t *testing.T) {
 	assert.NotNil(t, summary["scriptsGrandTotal"])
 	// we return only 4 fields in above query others should be nil including duration
 	assert.Nil(t, summary["duration"])
+}
+
+func TestValidateQueryValid(t *testing.T) {
+	ctx := context.Background()
+
+	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+
+	query := `query Validate {
+	  validate {
+	    valid
+	    offendingMigrations {
+	      name
+	      file
+	      sourceDir
+	      migrationType
+	      checkSum
+	    }
+	  }
+	}`
+
+	resp := schema.Exec(ctx, query, "Validate", map[string]interface{}{})
+	assert.Empty(t, resp.Errors)
+
+	var jsonMap map[string]interface{}
+	err := json.Unmarshal(resp.Data, &jsonMap)
+	assert.Nil(t, err)
+
+	validation := jsonMap["validate"].(map[string]interface{})
+	assert.Equal(t, true, validation["valid"])
+	assert.Empty(t, validation["offendingMigrations"].([]interface{}))
+}
+
+func TestValidateQueryOffendingMigrations(t *testing.T) {
+	ctx := context.Background()
+
+	mc := &mockedCoordinator{
+		validateConfigured: true,
+		validateValid:      false,
+		offendingMigrations: []types.Migration{
+			{
+				Name:          "201602220000.sql",
+				SourceDir:     "ref",
+				File:          "ref/201602220000.sql",
+				MigrationType: types.MigrationTypeSingleMigration,
+				Contents:      "select 1",
+				CheckSum:      "modified-sha",
+			},
+		},
+	}
+
+	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: mc}, opts...)
+
+	query := `query Validate {
+	  validate {
+	    valid
+	    offendingMigrations {
+	      name
+	      file
+	      sourceDir
+	      migrationType
+	      checkSum
+	    }
+	  }
+	}`
+
+	resp := schema.Exec(ctx, query, "Validate", map[string]interface{}{})
+	assert.Empty(t, resp.Errors)
+
+	var jsonMap map[string]interface{}
+	err := json.Unmarshal(resp.Data, &jsonMap)
+	assert.Nil(t, err)
+
+	validation := jsonMap["validate"].(map[string]interface{})
+	assert.Equal(t, false, validation["valid"])
+	offending := validation["offendingMigrations"].([]interface{})
+	assert.Len(t, offending, 1)
+	first := offending[0].(map[string]interface{})
+	assert.Equal(t, "ref/201602220000.sql", first["file"])
+	assert.Equal(t, "modified-sha", first["checkSum"])
+	assert.Equal(t, "SingleMigration", first["migrationType"])
+}
+
+func TestCreateVersionRepairAction(t *testing.T) {
+	ctx := context.Background()
+	mc := &mockedCoordinator{}
+
+	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: mc}, opts...)
+
+	query := `mutation RepairVersion($input: VersionInput!) {
+	  createVersion(input: $input) {
+	    version {
+	      id
+	      name
+	    }
+	    summary {
+	      migrationsGrandTotal
+	    }
+	  }
+	}`
+	variables := map[string]interface{}{
+		"input": map[string]interface{}{
+			"versionName": "repair-sha",
+			"action":      "Repair",
+			"dryRun":      false,
+		},
+	}
+
+	resp := schema.Exec(ctx, query, "RepairVersion", variables)
+	assert.Empty(t, resp.Errors)
+	assert.Equal(t, types.ActionRepair, mc.lastAction)
+	assert.Equal(t, "Repair", types.ActionRepair.String())
 }

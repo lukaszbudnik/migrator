@@ -24,6 +24,9 @@ enum Action {
   // typical use cases are:
   // importing source migrations from a legacy tool or synchronising tenant migrations when tenant was created using external tool
   Sync
+  // Repair updates stored checksums and contents for already-applied migrations whose source files changed,
+  // recording an audit version without executing any migration statements or applying pending migrations
+  Repair
 }
 scalar Time
 interface Migration {
@@ -107,6 +110,12 @@ type CreateResults {
   summary: Summary!
   version: Version
 }
+type ValidationResult {
+  // true when all applied non-script migrations match their source checksums
+  valid: Boolean!
+  // source migrations whose checksum differs from the applied DB migration
+  offendingMigrations: [SourceMigration!]!
+}
 type Query {
   // returns array of SourceMigration objects
   // all parameters are optional and can be used to filter source migrations
@@ -134,6 +143,8 @@ type Query {
   dbMigration(id: Int!): DBMigration
   // returns array of Tenant objects
   tenants(): [Tenant!]!
+  // validates source migration checksums against applied DB migrations
+  validate(): ValidationResult!
 }
 type Mutation {
   // creates new DB version by applying all eligible DB migrations & scripts
@@ -191,6 +202,18 @@ func (r *RootResolver) DBMigration(args struct {
 	ID int32
 }) (*types.DBMigration, error) {
 	return r.Coordinator.GetDBMigrationByID(args.ID)
+}
+
+// Validate validates source migration checksums against applied DB migrations
+func (r *RootResolver) Validate() (types.ValidationResult, error) {
+	valid, offending := r.Coordinator.VerifySourceMigrationsCheckSums()
+	if offending == nil {
+		offending = []types.Migration{}
+	}
+	return types.ValidationResult{
+		Valid:               valid,
+		OffendingMigrations: offending,
+	}, nil
 }
 
 // CreateVersion creates new DB version
