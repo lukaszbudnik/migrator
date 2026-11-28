@@ -1,6 +1,6 @@
 #!/bin/bash
 
-export PATH="$(go env GOPATH)/bin:$PATH"
+export PATH="$(go env GOROOT)/bin:$(go env GOPATH)/bin:$PATH"
 
 which gotestsum &> /dev/null
 if [[ $? -ne 0 ]]; then
