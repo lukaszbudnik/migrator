@@ -4,27 +4,57 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
       time: "07:00"
-      day: "sunday"
-  # Maintain dependencies for go lang
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Maintain dependencies for Go modules
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
       time: "02:00"
-      day: "sunday"
-  # Maintain dependencies for docker
+    groups:
+      aws-sdk-go-v2:
+        patterns:
+          - "github.com/aws/aws-sdk-go-v2"
+          - "github.com/aws/aws-sdk-go-v2/*"
+        update-types:
+          - "minor"
+          - "patch"
+      azure-sdk-for-go:
+        patterns:
+          - "github.com/Azure/azure-sdk-for-go/*"
+        update-types:
+          - "minor"
+          - "patch"
+      go-dependencies:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "github.com/aws/aws-sdk-go-v2"
+          - "github.com/aws/aws-sdk-go-v2/*"
+          - "github.com/Azure/azure-sdk-for-go/*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Maintain dependencies for production Docker image
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
       time: "05:00"
-      day: "sunday"
-  # Maintain dependencies for dev docker
+
+  # Maintain dependencies for dev Docker image
   - package-ecosystem: "docker"
     directory: "/test/migrator-dev"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
       time: "06:00"
-      day: "sunday"
