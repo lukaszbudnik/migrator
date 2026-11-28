@@ -12,6 +12,16 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func expectInitSlowPathLock(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery("select count\\(\\*\\) from information_schema.tables").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectQuery(`select pg_try_advisory_lock\(\$1\)`).WithArgs(migratorAdvisoryLockID).WillReturnRows(sqlmock.NewRows([]string{"pg_try_advisory_lock"}).AddRow(true))
+	mock.ExpectQuery("select count\\(\\*\\) from information_schema.tables").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+}
+
+func expectInitSlowPathUnlock(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(`select pg_advisory_unlock\(\$1\)`).WithArgs(migratorAdvisoryLockID).WillReturnRows(sqlmock.NewRows([]string{"pg_advisory_unlock"}).AddRow(true))
+}
+
 func TestInitCannotBeginTransactionError(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	assert.Nil(t, err)
@@ -41,14 +51,18 @@ func TestInitCannotCreateMigratorSchema(t *testing.T) {
 	dialect := newDialect(config)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
 
+	expectInitSlowPathLock(mock)
 	mock.ExpectBegin()
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectExec("create schema").WillReturnError(errors.New("trouble maker"))
+	mock.ExpectRollback()
+	expectInitSlowPathUnlock(mock)
 
 	initErr := connector.init()
 
 	assert.NotNil(t, initErr)
 	assert.Contains(t, initErr.Error(), "could not create migrator schema: trouble maker")
+	assert.False(t, connector.initialised)
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("there were unfulfilled expectations: %s", err)
@@ -64,15 +78,19 @@ func TestInitCannotCreateMigratorMigrationsTable(t *testing.T) {
 	dialect := newDialect(config)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
 
+	expectInitSlowPathLock(mock)
 	mock.ExpectBegin()
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectExec("create schema").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("create table").WillReturnError(errors.New("trouble maker"))
+	mock.ExpectRollback()
+	expectInitSlowPathUnlock(mock)
 
 	initErr := connector.init()
 
 	assert.NotNil(t, initErr)
 	assert.Contains(t, initErr.Error(), "could not create migrations table: trouble maker")
+	assert.False(t, connector.initialised)
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("there were unfulfilled expectations: %s", err)
@@ -88,17 +106,21 @@ func TestInitCannotCreateMigratorVersionsTable(t *testing.T) {
 	dialect := newDialect(config)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
 
+	expectInitSlowPathLock(mock)
 	mock.ExpectBegin()
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectExec("create schema").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("create table").WillReturnResult(sqlmock.NewResult(0, 0))
 	// create versions table is a script
 	mock.ExpectExec("begin").WillReturnError(errors.New("trouble maker"))
+	mock.ExpectRollback()
+	expectInitSlowPathUnlock(mock)
 
 	initErr := connector.init()
 
 	assert.NotNil(t, initErr)
 	assert.Contains(t, initErr.Error(), "could not create versions table: trouble maker")
+	assert.False(t, connector.initialised)
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("there were unfulfilled expectations: %s", err)
@@ -114,6 +136,7 @@ func TestInitCannotCreateMigratorTenantsTable(t *testing.T) {
 	dialect := newDialect(config)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
 
+	expectInitSlowPathLock(mock)
 	mock.ExpectBegin()
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectExec("create schema").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -121,11 +144,14 @@ func TestInitCannotCreateMigratorTenantsTable(t *testing.T) {
 	// create versions table is a script
 	mock.ExpectExec("begin").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("create table").WillReturnError(errors.New("trouble maker"))
+	mock.ExpectRollback()
+	expectInitSlowPathUnlock(mock)
 
 	initErr := connector.init()
 
 	assert.NotNil(t, initErr)
 	assert.Contains(t, initErr.Error(), "could not create default tenants table: trouble maker")
+	assert.False(t, connector.initialised)
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("there were unfulfilled expectations: %s", err)
@@ -141,6 +167,7 @@ func TestInitCannotCommitTransaction(t *testing.T) {
 	dialect := newDialect(config)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
 
+	expectInitSlowPathLock(mock)
 	mock.ExpectBegin()
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectExec("create schema").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -148,15 +175,85 @@ func TestInitCannotCommitTransaction(t *testing.T) {
 	mock.ExpectExec("begin").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("create table").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit().WillReturnError(errors.New("trouble maker"))
+	expectInitSlowPathUnlock(mock)
 
 	initErr := connector.init()
 
 	assert.NotNil(t, initErr)
 	assert.Contains(t, initErr.Error(), "could not commit transaction: trouble maker")
+	assert.False(t, connector.initialised)
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("there were unfulfilled expectations: %s", err)
 	}
+}
+
+func TestInitFastPathSkipsLockAndTxWhenMetadataReady(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	assert.Nil(t, err)
+
+	cfg := &config.Config{Driver: "postgres"}
+	d := newDialect(cfg)
+	connector := baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: false}
+
+	// All 3 metadata tables already exist -> no lock, no transaction, no DDL
+	mock.ExpectQuery("select count\\(\\*\\) from information_schema.tables").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(3))
+
+	assert.Nil(t, connector.init())
+	assert.True(t, connector.initialised)
+	assert.Nil(t, mock.ExpectationsWereMet())
+}
+
+func TestInitDoubleCheckSkipsDDLAfterLockAcquired(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	assert.Nil(t, err)
+
+	cfg := &config.Config{Driver: "postgres"}
+	d := newDialect(cfg)
+	connector := baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: false}
+
+	// First check returns 0; another replica finishes while we wait for lock; second check returns 3
+	mock.ExpectQuery("select count\\(\\*\\) from information_schema.tables").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectQuery(`select pg_try_advisory_lock\(\$1\)`).WithArgs(migratorAdvisoryLockID).WillReturnRows(sqlmock.NewRows([]string{"pg_try_advisory_lock"}).AddRow(true))
+	mock.ExpectQuery("select count\\(\\*\\) from information_schema.tables").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(3))
+	expectInitSlowPathUnlock(mock)
+
+	assert.Nil(t, connector.init())
+	assert.True(t, connector.initialised)
+	assert.Nil(t, mock.ExpectationsWereMet())
+}
+
+func TestInitUsesAlreadyHeldLockAndSkipsTenantsTableWithCustomTenantSelect(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	assert.Nil(t, err)
+	defer sqlDB.Close()
+
+	cfg := &config.Config{
+		Driver:       "postgres",
+		TenantSelect: "select name from global.customers",
+	}
+	d := newDialect(cfg)
+	connector := baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: false}
+
+	// Acquire lock first (as coordinator does before CreateVersion)
+	mock.ExpectQuery(`select pg_try_advisory_lock\(\$1\)`).WithArgs(migratorAdvisoryLockID).WillReturnRows(sqlmock.NewRows([]string{"pg_try_advisory_lock"}).AddRow(true))
+	assert.Nil(t, connector.AcquireLock())
+
+	// init() sees lock already held -> does NOT re-acquire or release lock, and does NOT create migrator_tenants
+	mock.ExpectQuery("select count\\(\\*\\) from information_schema.tables").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectBegin()
+	mock.ExpectExec("create schema").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("create table").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("begin").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectCommit()
+
+	assert.Nil(t, connector.init())
+	assert.True(t, connector.initialised)
+	assert.True(t, connector.hasLock(), "caller's lock must remain held after init()")
+
+	mock.ExpectQuery(`select pg_advisory_unlock\(\$1\)`).WithArgs(migratorAdvisoryLockID).WillReturnRows(sqlmock.NewRows([]string{"pg_advisory_unlock"}).AddRow(true))
+	assert.Nil(t, connector.ReleaseLock())
+	assert.Nil(t, mock.ExpectationsWereMet())
 }
 
 func TestGetTenantsError(t *testing.T) {
