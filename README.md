@@ -221,6 +221,7 @@ migrations/
 - **Versions**: every `createVersion` / `createTenant` call creates a named version that groups all migrations applied in that run. You can query versions through the API.
 - **Actions**: `Apply` (default) executes migrations, `Sync` only records them as applied (useful for adopting migrator on an existing database). Both support `dryRun`.
 - **Checksums**: a SHA-256 checksum is stored for every applied migration.
+- **Concurrency locking**: `createVersion` and `createTenant` acquire a database-level exclusive lock (PostgreSQL advisory lock, MySQL `GET_LOCK`, MS SQL `sp_getapplock`, MongoDB lease-backed lock document) before computing pending migrations, so concurrent pods or CI jobs never apply the same migration twice. Configure the wait timeout with `lockTimeout` (default `30s`).
 
 ## 📦 Installation
 
@@ -295,6 +296,9 @@ webHookHeaders:
 # optional, allows to filter logs produced by migrator, valid values are: DEBUG, INFO, ERROR, PANIC
 # defaults to INFO
 logLevel: INFO
+# optional, maximum time to wait for the database concurrency lock before failing
+# accepts Go duration format (e.g. 30s, 1m, 500ms); defaults to 30s
+lockTimeout: 30s
 ```
 
 ### Env variables substitution

@@ -2,12 +2,17 @@ package coordinator
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/graph-gophers/graphql-go"
 	"github.com/stretchr/testify/assert"
 
+	"github.com/lukaszbudnik/migrator/config"
+	"github.com/lukaszbudnik/migrator/db"
+	"github.com/lukaszbudnik/migrator/notifications"
 	"github.com/lukaszbudnik/migrator/types"
 )
 
@@ -398,4 +403,268 @@ func TestHealthCheckLoaderKO(t *testing.T) {
 	assert.Equal(t, types.HealthStatusUp, healthResponse.Checks[0].Status)
 	assert.Equal(t, "Loader", healthResponse.Checks[1].Name)
 	assert.Equal(t, types.HealthStatusDown, healthResponse.Checks[1].Status)
+}
+
+type lockTrackingConnector struct {
+	mockedConnector
+	mu                  sync.Mutex
+	events              *[]string
+	acquireErr          error
+	releaseErr          error
+	panicOnCreateVer    bool
+	panicOnCreateTenant bool
+}
+
+func (m *lockTrackingConnector) record(event string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	*m.events = append(*m.events, event)
+}
+
+func (m *lockTrackingConnector) AcquireLock() error {
+	m.record("AcquireLock")
+	return m.acquireErr
+}
+
+func (m *lockTrackingConnector) ReleaseLock() error {
+	m.record("ReleaseLock")
+	return m.releaseErr
+}
+
+func (m *lockTrackingConnector) GetAppliedMigrations() []types.DBMigration {
+	m.record("GetAppliedMigrations")
+	return m.mockedConnector.GetAppliedMigrations()
+}
+
+func (m *lockTrackingConnector) CreateVersion(versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
+	m.record("CreateVersion")
+	if m.panicOnCreateVer {
+		panic("boom in CreateVersion")
+	}
+	return m.mockedConnector.CreateVersion(versionName, action, migrations, dryRun)
+}
+
+func (m *lockTrackingConnector) CreateTenant(tenant string, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
+	m.record("CreateTenant")
+	if m.panicOnCreateTenant {
+		panic("boom in CreateTenant")
+	}
+	return m.mockedConnector.CreateTenant(tenant, versionName, action, migrations, dryRun)
+}
+
+type eventTrackingNotifier struct {
+	events *[]string
+}
+
+func (n *eventTrackingNotifier) Notify(summary *types.Summary) (string, error) {
+	*n.events = append(*n.events, "Notify")
+	return "ok", nil
+}
+
+func TestCreateVersionAcquiresLockBeforeDiffAndReleasesBeforeNotify(t *testing.T) {
+	var events []string
+	conn := &lockTrackingConnector{events: &events}
+	notifier := &eventTrackingNotifier{events: &events}
+
+	c := New(
+		context.TODO(),
+		nil,
+		newNoopMetrics(),
+		func(context.Context, *config.Config) db.Connector { return conn },
+		newMockedDiskLoader,
+		func(context.Context, *config.Config) notifications.Notifier { return notifier },
+	)
+	defer c.Dispose()
+
+	results := c.CreateVersion("v1", types.ActionApply, false)
+	assert.NotNil(t, results)
+	assert.Equal(t, []string{"AcquireLock", "GetAppliedMigrations", "CreateVersion", "ReleaseLock", "Notify"}, events)
+}
+
+func TestCreateVersionAcquireLockErrorAbortsOperation(t *testing.T) {
+	var events []string
+	conn := &lockTrackingConnector{events: &events, acquireErr: errors.New("timed out waiting for lock")}
+	notifier := &eventTrackingNotifier{events: &events}
+
+	c := New(
+		context.TODO(),
+		nil,
+		newNoopMetrics(),
+		func(context.Context, *config.Config) db.Connector { return conn },
+		newMockedDiskLoader,
+		func(context.Context, *config.Config) notifications.Notifier { return notifier },
+	)
+	defer c.Dispose()
+
+	assert.PanicsWithValue(t, "Could not acquire lock: timed out waiting for lock", func() {
+		c.CreateVersion("v1", types.ActionApply, false)
+	})
+	assert.Equal(t, []string{"AcquireLock"}, events)
+}
+
+func TestCreateVersionReleasesLockOnPanic(t *testing.T) {
+	var events []string
+	conn := &lockTrackingConnector{events: &events, panicOnCreateVer: true}
+	notifier := &eventTrackingNotifier{events: &events}
+
+	c := New(
+		context.TODO(),
+		nil,
+		newNoopMetrics(),
+		func(context.Context, *config.Config) db.Connector { return conn },
+		newMockedDiskLoader,
+		func(context.Context, *config.Config) notifications.Notifier { return notifier },
+	)
+	defer c.Dispose()
+
+	assert.PanicsWithValue(t, "boom in CreateVersion", func() {
+		c.CreateVersion("v1", types.ActionApply, false)
+	})
+	assert.Equal(t, []string{"AcquireLock", "GetAppliedMigrations", "CreateVersion", "ReleaseLock"}, events)
+}
+
+func TestCreateTenantAcquiresAndReleasesLockInOrder(t *testing.T) {
+	var events []string
+	conn := &lockTrackingConnector{events: &events}
+	notifier := &eventTrackingNotifier{events: &events}
+
+	c := New(
+		context.TODO(),
+		nil,
+		newNoopMetrics(),
+		func(context.Context, *config.Config) db.Connector { return conn },
+		newMockedDiskLoader,
+		func(context.Context, *config.Config) notifications.Notifier { return notifier },
+	)
+	defer c.Dispose()
+
+	results := c.CreateTenant("v1", types.ActionApply, false, "acme")
+	assert.NotNil(t, results)
+	assert.Equal(t, []string{"AcquireLock", "CreateTenant", "ReleaseLock", "Notify"}, events)
+}
+
+func TestCreateTenantAcquireLockErrorAbortsOperation(t *testing.T) {
+	var events []string
+	conn := &lockTrackingConnector{events: &events, acquireErr: errors.New("lock busy")}
+
+	c := New(
+		context.TODO(),
+		nil,
+		newNoopMetrics(),
+		func(context.Context, *config.Config) db.Connector { return conn },
+		newMockedDiskLoader,
+		newMockedNotifier,
+	)
+	defer c.Dispose()
+
+	assert.PanicsWithValue(t, "Could not acquire lock: lock busy", func() {
+		c.CreateTenant("v1", types.ActionApply, false, "acme")
+	})
+	assert.Equal(t, []string{"AcquireLock"}, events)
+}
+
+func TestCreateTenantReleasesLockOnPanic(t *testing.T) {
+	var events []string
+	conn := &lockTrackingConnector{events: &events, panicOnCreateTenant: true}
+
+	c := New(
+		context.TODO(),
+		nil,
+		newNoopMetrics(),
+		func(context.Context, *config.Config) db.Connector { return conn },
+		newMockedDiskLoader,
+		newMockedNotifier,
+	)
+	defer c.Dispose()
+
+	assert.PanicsWithValue(t, "boom in CreateTenant", func() {
+		c.CreateTenant("v1", types.ActionApply, false, "acme")
+	})
+	assert.Equal(t, []string{"AcquireLock", "CreateTenant", "ReleaseLock"}, events)
+}
+
+type sharedInMemoryDB struct {
+	lock    sync.Mutex
+	stateMu sync.Mutex
+	applied []types.DBMigration
+	nextID  int32
+}
+
+type sharedInMemoryConnector struct {
+	mockedConnector
+	store *sharedInMemoryDB
+}
+
+func (c *sharedInMemoryConnector) AcquireLock() error {
+	c.store.lock.Lock()
+	return nil
+}
+
+func (c *sharedInMemoryConnector) ReleaseLock() error {
+	c.store.lock.Unlock()
+	return nil
+}
+
+func (c *sharedInMemoryConnector) GetAppliedMigrations() []types.DBMigration {
+	c.store.stateMu.Lock()
+	defer c.store.stateMu.Unlock()
+	out := make([]types.DBMigration, len(c.store.applied))
+	copy(out, c.store.applied)
+	return out
+}
+
+func (c *sharedInMemoryConnector) CreateVersion(versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
+	if len(migrations) == 0 {
+		return &types.Summary{}, nil
+	}
+	// Simulate work while holding the DB lock so concurrent callers contend on the lock
+	time.Sleep(15 * time.Millisecond)
+
+	c.store.stateMu.Lock()
+	defer c.store.stateMu.Unlock()
+	c.store.nextID++
+	for _, m := range migrations {
+		c.store.applied = append(c.store.applied, types.DBMigration{Migration: m, Schema: m.SourceDir})
+	}
+	return &types.Summary{MigrationsGrandTotal: int32(len(migrations))}, &types.Version{ID: c.store.nextID, Name: versionName}
+}
+
+func TestConcurrentCreateVersionAppliesEachMigrationOnce(t *testing.T) {
+	store := &sharedInMemoryDB{}
+	const workers = 10
+
+	var wg sync.WaitGroup
+	versionsCreated := int32(0)
+	var countMu sync.Mutex
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := New(
+				context.TODO(),
+				nil,
+				newNoopMetrics(),
+				func(context.Context, *config.Config) db.Connector {
+					return &sharedInMemoryConnector{store: store}
+				},
+				newMockedDiskLoader,
+				newMockedNotifier,
+			)
+			defer c.Dispose()
+
+			res := c.CreateVersion("concurrent-sha", types.ActionApply, false)
+			if res.Version != nil {
+				countMu.Lock()
+				versionsCreated++
+				countMu.Unlock()
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	assert.Equal(t, int32(1), versionsCreated)
+	// mockedDiskLoader has 5 migrations; each must be applied exactly once across all 10 concurrent calls
+	assert.Len(t, store.applied, 5)
 }

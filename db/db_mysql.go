@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	// blank import for MySQL driver
 	_ "github.com/go-sql-driver/mysql"
@@ -17,6 +19,8 @@ const (
 	selectVersionsByFileMySQLDialectSQL        = "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from %v.%v mv left join %v.%v mm on mv.id = mm.version_id where mv.id in (select version_id from %v.%v where filename = ?) order by vid desc, mid asc"
 	selectVersionByIDMySQLDialectSQL           = "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from %v.%v mv left join %v.%v mm on mv.id = mm.version_id where mv.id = ? order by mid asc"
 	selectMigrationByIDMySQLDialectSQL         = "select id, name, source_dir, filename, type, db_schema, created, contents, checksum from %v.%v where id = ?"
+	tryAcquireLockMySQLDialectSQL              = "select get_lock(?, 0)"
+	releaseLockMySQLDialectSQL                 = "select release_lock(?)"
 	versionsTableSetupMySQLDropDialectSQL      = `drop procedure if exists migrator_create_versions`
 	versionsTableSetupMySQLCallDialectSQL      = `call migrator_create_versions()`
 	versionsTableSetupMySQLProcedureDialectSQL = `
@@ -43,6 +47,11 @@ end if;
 end;
 `
 )
+
+// GetDriverName returns the database/sql driver name for MySQL
+func (md *mySQLDialect) GetDriverName() string {
+	return "mysql"
+}
 
 // LastInsertIDSupported instructs migrator if Result.LastInsertId() is supported by the DB driver
 func (md *mySQLDialect) LastInsertIDSupported() bool {
@@ -86,4 +95,29 @@ func (md *mySQLDialect) GetVersionByIDSQL() string {
 
 func (md *mySQLDialect) GetMigrationByIDSQL() string {
 	return fmt.Sprintf(selectMigrationByIDMySQLDialectSQL, migratorSchema, migratorMigrationsTable)
+}
+
+func (md *mySQLDialect) TryAcquireLock(ctx context.Context, conn *sql.Conn) (bool, error) {
+	var result sql.NullInt64
+	if err := conn.QueryRowContext(ctx, tryAcquireLockMySQLDialectSQL, migratorLockName).Scan(&result); err != nil {
+		return false, err
+	}
+	if !result.Valid {
+		return false, fmt.Errorf("MySQL GET_LOCK returned NULL")
+	}
+	return result.Int64 == 1, nil
+}
+
+func (md *mySQLDialect) ReleaseLock(ctx context.Context, conn *sql.Conn) error {
+	var result sql.NullInt64
+	if err := conn.QueryRowContext(ctx, releaseLockMySQLDialectSQL, migratorLockName).Scan(&result); err != nil {
+		return err
+	}
+	if !result.Valid {
+		return fmt.Errorf("MySQL lock %q does not exist", migratorLockName)
+	}
+	if result.Int64 != 1 {
+		return fmt.Errorf("MySQL lock %q was not held by this session", migratorLockName)
+	}
+	return nil
 }

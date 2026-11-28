@@ -61,7 +61,7 @@ func TestCreateVersionDryRunMode(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", tn), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", tn), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -103,7 +103,7 @@ func TestCreateVersionSyncMode(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", tn), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", tn), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -141,7 +141,7 @@ func TestGetTenantsSQLOverride(t *testing.T) {
 	assert.Nil(t, err)
 
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, nil, false}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
 	tenantSelectSQL := connector.getTenantSelectSQL()
@@ -154,7 +154,7 @@ func TestGetSchemaPlaceHolderDefault(t *testing.T) {
 	assert.Nil(t, err)
 
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, nil, false}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
 	placeholder := connector.getSchemaPlaceHolder()
@@ -167,7 +167,7 @@ func TestGetSchemaPlaceHolderOverride(t *testing.T) {
 	assert.Nil(t, err)
 
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, nil, false}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
 	placeholder := connector.getSchemaPlaceHolder()
@@ -182,7 +182,7 @@ func TestCreateTenantDryRunMode(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", tn), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", tn), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -227,7 +227,7 @@ func TestCreateTenantSyncMode(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", tn), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", tn), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -267,7 +267,7 @@ func TestGetTenantInsertSQLOverride(t *testing.T) {
 	assert.Nil(t, err)
 
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, nil, false}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
 	tenantInsertSQL := connector.getTenantInsertSQL()
@@ -282,7 +282,7 @@ func TestHealthCheck(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	mock.ExpectPing().WillReturnError(errors.New("trouble maker"))
 

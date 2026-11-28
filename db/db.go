@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/graph-gophers/graphql-go"
@@ -26,17 +27,22 @@ type Connector interface {
 	GetAppliedMigrations() []types.DBMigration
 	CreateVersion(string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version)
 	CreateTenant(string, string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version)
+	AcquireLock() error
+	ReleaseLock() error
 	HealthCheck() error
 	Dispose()
 }
 
 // baseConnector struct is a base struct for implementing DB specific dialects
 type baseConnector struct {
-	ctx         context.Context
-	config      *config.Config
-	dialect     dialect
-	db          *sql.DB
-	initialised bool
+	ctx               context.Context
+	config            *config.Config
+	dialect           dialect
+	db                *sql.DB
+	initialised       bool
+	lockMu            sync.Mutex
+	lockConn          *sql.Conn
+	lockRetryInterval time.Duration
 }
 
 // Factory is a factory method for creating Loader instance
@@ -48,33 +54,52 @@ func New(ctx context.Context, config *config.Config) Connector {
 		return newMongoDBConnector(ctx, config)
 	}
 	dialect := newDialect(config)
-	connector := &baseConnector{ctx, config, dialect, nil, false}
+	connector := &baseConnector{ctx: ctx, config: config, dialect: dialect}
 	return connector
 }
 
 const (
-	migratorSchema           = "migrator"
-	migratorTenantsTable     = "migrator_tenants"
-	migratorMigrationsTable  = "migrator_migrations"
-	migratorVersionsTable    = "migrator_versions"
-	defaultSchemaPlaceHolder = "{schema}"
+	migratorSchema            = "migrator"
+	migratorTenantsTable      = "migrator_tenants"
+	migratorMigrationsTable   = "migrator_migrations"
+	migratorVersionsTable     = "migrator_versions"
+	migratorLocksTable        = "migrator_locks"
+	migratorLockName          = "migrator"
+	migratorAdvisoryLockID    = int64(7883946363647717234) // big-endian ASCII "migrator"
+	defaultSchemaPlaceHolder  = "{schema}"
+	defaultLockRetryInterval  = 50 * time.Millisecond
+	defaultLockReleaseTimeout = 5 * time.Second
+	defaultMongoLockTTL       = 30 * time.Second
 )
+
+// connect opens and verifies a database connection pool if not yet connected
+func (bc *baseConnector) connect() error {
+	if bc.db != nil {
+		return nil
+	}
+	driverName := bc.config.Driver
+	if bc.dialect != nil {
+		driverName = bc.dialect.GetDriverName()
+	}
+	db, err := sql.Open(driverName, bc.config.DataSource)
+	if err != nil {
+		return fmt.Errorf("failed to open connection to DB: %v", err.Error())
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("failed to connect to database: %v", err)
+	}
+	bc.db = db
+	return nil
+}
 
 // init initialises migrator by making sure proper schema/table are created
 func (bc *baseConnector) init() error {
 	if bc.initialised {
 		return nil
 	}
-	if bc.db == nil {
-		db, err := sql.Open(bc.config.Driver, bc.config.DataSource)
-		if err != nil {
-			return fmt.Errorf("failed to open connection to DB: %v", err.Error())
-		}
-		bc.db = db
-
-		if err := bc.db.Ping(); err != nil {
-			return fmt.Errorf("failed to connect to database: %v", err)
-		}
+	if err := bc.connect(); err != nil {
+		return err
 	}
 
 	tx, err := bc.db.Begin()
@@ -125,8 +150,109 @@ func (bc *baseConnector) initOrPanic() {
 	}
 }
 
+func (bc *baseConnector) getLockRetryInterval() time.Duration {
+	if bc.lockRetryInterval > 0 {
+		return bc.lockRetryInterval
+	}
+	return defaultLockRetryInterval
+}
+
+// AcquireLock acquires a DB-level exclusive lock on a dedicated connection until ReleaseLock or Dispose is called
+func (bc *baseConnector) AcquireLock() error {
+	bc.lockMu.Lock()
+	if bc.lockConn != nil {
+		bc.lockMu.Unlock()
+		return fmt.Errorf("lock is already held by this connector")
+	}
+	bc.lockMu.Unlock()
+
+	if err := bc.connect(); err != nil {
+		return err
+	}
+
+	timeout := bc.config.GetLockTimeout()
+	deadline := time.Now().Add(timeout)
+
+	conn, err := bc.db.Conn(bc.ctx)
+	if err != nil {
+		return fmt.Errorf("failed to obtain DB connection for lock: %v", err)
+	}
+
+	retryInterval := bc.getLockRetryInterval()
+	for {
+		acquired, err := bc.dialect.TryAcquireLock(bc.ctx, conn)
+		if err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("failed to acquire database lock: %v", err)
+		}
+		if acquired {
+			bc.lockMu.Lock()
+			if bc.lockConn != nil {
+				bc.lockMu.Unlock()
+				releaseCtx, cancel := context.WithTimeout(context.Background(), defaultLockReleaseTimeout)
+				_ = bc.dialect.ReleaseLock(releaseCtx, conn)
+				cancel()
+				_ = conn.Close()
+				return fmt.Errorf("lock is already held by this connector")
+			}
+			bc.lockConn = conn
+			bc.lockMu.Unlock()
+			common.LogDebug(bc.ctx, "Database lock acquired")
+			return nil
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			_ = conn.Close()
+			return fmt.Errorf("timed out after %v waiting for database lock", timeout)
+		}
+
+		wait := retryInterval
+		if remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-bc.ctx.Done():
+			timer.Stop()
+			_ = conn.Close()
+			return fmt.Errorf("context canceled while waiting for database lock: %v", bc.ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// ReleaseLock releases the DB-level exclusive lock and closes the dedicated lock connection
+func (bc *baseConnector) ReleaseLock() error {
+	bc.lockMu.Lock()
+	conn := bc.lockConn
+	bc.lockConn = nil
+	bc.lockMu.Unlock()
+
+	if conn == nil {
+		return nil
+	}
+
+	releaseCtx, cancel := context.WithTimeout(context.Background(), defaultLockReleaseTimeout)
+	defer cancel()
+
+	releaseErr := bc.dialect.ReleaseLock(releaseCtx, conn)
+	closeErr := conn.Close()
+	if releaseErr != nil {
+		return fmt.Errorf("failed to release database lock: %v", releaseErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("failed to close lock connection: %v", closeErr)
+	}
+	common.LogDebug(bc.ctx, "Database lock released")
+	return nil
+}
+
 // Dispose closes all resources allocated by connector
 func (bc *baseConnector) Dispose() {
+	if err := bc.ReleaseLock(); err != nil {
+		common.LogError(bc.ctx, "Failed to release lock during dispose: %v", err)
+	}
 	if bc.db != nil {
 		bc.db.Close()
 	}

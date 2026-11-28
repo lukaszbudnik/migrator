@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"regexp"
 
@@ -11,6 +13,7 @@ var isValidIdentifier = regexp.MustCompile(`^[A-Za-z0-9_-]+$`).MatchString
 
 // dialect returns SQL statements for given DB
 type dialect interface {
+	GetDriverName() string
 	GetTenantInsertSQL() string
 	GetTenantSelectSQL() string
 	GetMigrationInsertSQL() string
@@ -25,6 +28,8 @@ type dialect interface {
 	GetVersionsByFileSQL() string
 	GetVersionByIDSQL() string
 	LastInsertIDSupported() bool
+	TryAcquireLock(ctx context.Context, conn *sql.Conn) (bool, error)
+	ReleaseLock(ctx context.Context, conn *sql.Conn) error
 }
 
 // baseDialect struct is used to provide default dialect interface implementation
@@ -107,11 +112,10 @@ func newDialect(config *config.Config) dialect {
 		dialect = &mySQLDialect{}
 	case "sqlserver":
 		dialect = &msSQLDialect{}
-	case "postgres":
+	case "postgres", "pgx":
+		// migrator switched to jackc/pgx PostgreSQL driver;
+		// for backward compatibility the external Driver name is still "postgres" while dialect.GetDriverName() returns "pgx"
 		dialect = &postgreSQLDialect{}
-		// migrator switched to jackc/pgx PostgreSQL driver
-		// for backward compatibility the external Driver name is still "postgres" but internally it's now "pgx"
-		config.Driver = "pgx"
 	default:
 		panic(fmt.Sprintf("Failed to create Connector unknown driver: %v", config.Driver))
 	}

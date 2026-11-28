@@ -2,8 +2,11 @@ package db
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/graph-gophers/graphql-go"
@@ -17,11 +20,17 @@ import (
 )
 
 type mongoDBConnector struct {
-	ctx         context.Context
-	config      *config.Config
-	client      *mongo.Client
-	db          *mongo.Database
-	initialised bool
+	ctx               context.Context
+	config            *config.Config
+	client            *mongo.Client
+	db                *mongo.Database
+	initialised       bool
+	lockMu            sync.Mutex
+	lockOwner         string
+	lockTTL           time.Duration
+	lockRetryInterval time.Duration
+	lockStop          context.CancelFunc
+	lockRenewEnd      chan struct{}
 }
 
 func newMongoDBConnector(ctx context.Context, config *config.Config) Connector {
@@ -32,8 +41,8 @@ func newMongoDBConnector(ctx context.Context, config *config.Config) Connector {
 	}
 }
 
-func (mc *mongoDBConnector) init() error {
-	if mc.initialised {
+func (mc *mongoDBConnector) connect() error {
+	if mc.client != nil {
 		return nil
 	}
 
@@ -44,11 +53,23 @@ func (mc *mongoDBConnector) init() error {
 	}
 
 	if err := client.Ping(mc.ctx, nil); err != nil {
+		_ = client.Disconnect(mc.ctx)
 		return fmt.Errorf("failed to ping MongoDB: %v", err)
 	}
 
 	mc.client = client
 	mc.db = client.Database(migratorSchema)
+	return nil
+}
+
+func (mc *mongoDBConnector) init() error {
+	if mc.initialised {
+		return nil
+	}
+
+	if err := mc.connect(); err != nil {
+		return err
+	}
 
 	// Create collections and indexes
 	if err := mc.createCollections(); err != nil {
@@ -56,6 +77,18 @@ func (mc *mongoDBConnector) init() error {
 	}
 
 	mc.initialised = true
+	return nil
+}
+
+func (mc *mongoDBConnector) ensureLockIndex() error {
+	locksCol := mc.db.Collection(migratorLocksTable)
+	_, err := locksCol.Indexes().CreateOne(mc.ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "expires_at", Value: 1}},
+		Options: options.Index().SetExpireAfterSeconds(0),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create locks index: %v", err)
+	}
 	return nil
 }
 
@@ -86,6 +119,10 @@ func (mc *mongoDBConnector) createCollections() error {
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create migrations index: %v", err)
+	}
+
+	if err := mc.ensureLockIndex(); err != nil {
+		return err
 	}
 
 	return nil
@@ -283,6 +320,13 @@ func (mc *mongoDBConnector) GetAppliedMigrations() []types.DBMigration {
 }
 
 func (mc *mongoDBConnector) CreateVersion(versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
+	if len(migrations) == 0 {
+		return &types.Summary{
+			StartedAt: graphql.Time{Time: time.Now()},
+			Duration:  0,
+		}, nil
+	}
+
 	if err := mc.init(); err != nil {
 		common.LogError(mc.ctx, "Failed to initialize MongoDB: %v", err)
 		return nil, nil
@@ -446,14 +490,215 @@ func (mc *mongoDBConnector) CreateTenant(tenantName string, versionName string, 
 	return summary, version
 }
 
+func (mc *mongoDBConnector) getLockTTL() time.Duration {
+	if mc.lockTTL > 0 {
+		return mc.lockTTL
+	}
+	return defaultMongoLockTTL
+}
+
+func (mc *mongoDBConnector) getLockRetryInterval() time.Duration {
+	if mc.lockRetryInterval > 0 {
+		return mc.lockRetryInterval
+	}
+	return defaultLockRetryInterval
+}
+
+func generateLockOwnerID() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func (mc *mongoDBConnector) tryAcquireLock(ownerID string, ttl time.Duration) (bool, error) {
+	locksCol := mc.db.Collection(migratorLocksTable)
+	now := time.Now().UTC()
+	doc := bson.M{
+		"_id":        migratorLockName,
+		"owner":      ownerID,
+		"created_at": now,
+		"expires_at": now.Add(ttl),
+	}
+
+	_, err := locksCol.InsertOne(mc.ctx, doc)
+	if err == nil {
+		return true, nil
+	}
+	if !mongo.IsDuplicateKeyError(err) {
+		return false, fmt.Errorf("failed to acquire MongoDB lock: %v", err)
+	}
+
+	// Lock document exists; attempt atomic takeover if its lease has expired
+	filter := bson.M{
+		"_id":        migratorLockName,
+		"expires_at": bson.M{"$lte": now},
+	}
+	update := bson.M{
+		"$set": bson.M{
+			"owner":      ownerID,
+			"created_at": now,
+			"expires_at": now.Add(ttl),
+		},
+	}
+	res, err := locksCol.UpdateOne(mc.ctx, filter, update)
+	if err != nil {
+		return false, fmt.Errorf("failed to check expired MongoDB lock: %v", err)
+	}
+	return res.ModifiedCount == 1, nil
+}
+
+func (mc *mongoDBConnector) startLockRenewal(ownerID string, ttl time.Duration) (context.CancelFunc, chan struct{}) {
+	renewCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	interval := ttl / 3
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		locksCol := mc.db.Collection(migratorLocksTable)
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				opCtx, opCancel := context.WithTimeout(renewCtx, defaultLockReleaseTimeout)
+				_, err := locksCol.UpdateOne(
+					opCtx,
+					bson.M{"_id": migratorLockName, "owner": ownerID},
+					bson.M{"$set": bson.M{"expires_at": time.Now().UTC().Add(ttl)}},
+				)
+				opCancel()
+				if err != nil && renewCtx.Err() == nil {
+					common.LogWarn(mc.ctx, "Failed to renew MongoDB lock: %v", err)
+				}
+			}
+		}
+	}()
+
+	return cancel, done
+}
+
+func (mc *mongoDBConnector) AcquireLock() error {
+	mc.lockMu.Lock()
+	if mc.lockOwner != "" {
+		mc.lockMu.Unlock()
+		return fmt.Errorf("lock is already held by this connector")
+	}
+	mc.lockMu.Unlock()
+
+	if err := mc.connect(); err != nil {
+		return err
+	}
+	if err := mc.ensureLockIndex(); err != nil {
+		return err
+	}
+
+	ownerID, err := generateLockOwnerID()
+	if err != nil {
+		return fmt.Errorf("failed to generate lock owner ID: %v", err)
+	}
+
+	timeout := mc.config.GetLockTimeout()
+	deadline := time.Now().Add(timeout)
+	ttl := mc.getLockTTL()
+	retryInterval := mc.getLockRetryInterval()
+
+	for {
+		acquired, err := mc.tryAcquireLock(ownerID, ttl)
+		if err != nil {
+			return err
+		}
+		if acquired {
+			stop, done := mc.startLockRenewal(ownerID, ttl)
+			mc.lockMu.Lock()
+			if mc.lockOwner != "" {
+				mc.lockMu.Unlock()
+				stop()
+				<-done
+				releaseCtx, cancel := context.WithTimeout(context.Background(), defaultLockReleaseTimeout)
+				_, _ = mc.db.Collection(migratorLocksTable).DeleteOne(releaseCtx, bson.M{"_id": migratorLockName, "owner": ownerID})
+				cancel()
+				return fmt.Errorf("lock is already held by this connector")
+			}
+			mc.lockOwner = ownerID
+			mc.lockStop = stop
+			mc.lockRenewEnd = done
+			mc.lockMu.Unlock()
+			common.LogDebug(mc.ctx, "MongoDB lock acquired")
+			return nil
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("timed out after %v waiting for database lock", timeout)
+		}
+
+		wait := retryInterval
+		if remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-mc.ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("context canceled while waiting for database lock: %v", mc.ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+func (mc *mongoDBConnector) ReleaseLock() error {
+	mc.lockMu.Lock()
+	owner := mc.lockOwner
+	stop := mc.lockStop
+	done := mc.lockRenewEnd
+	mc.lockOwner = ""
+	mc.lockStop = nil
+	mc.lockRenewEnd = nil
+	mc.lockMu.Unlock()
+
+	if owner == "" {
+		return nil
+	}
+
+	if stop != nil {
+		stop()
+		<-done
+	}
+
+	if mc.db == nil {
+		return nil
+	}
+
+	releaseCtx, cancel := context.WithTimeout(context.Background(), defaultLockReleaseTimeout)
+	defer cancel()
+
+	locksCol := mc.db.Collection(migratorLocksTable)
+	_, err := locksCol.DeleteOne(releaseCtx, bson.M{"_id": migratorLockName, "owner": owner})
+	if err != nil {
+		return fmt.Errorf("failed to release MongoDB lock: %v", err)
+	}
+	common.LogDebug(mc.ctx, "MongoDB lock released")
+	return nil
+}
+
 func (mc *mongoDBConnector) HealthCheck() error {
-	if mc.client == nil {
+	if !mc.initialised {
 		return mc.init()
 	}
 	return mc.client.Ping(mc.ctx, nil)
 }
 
 func (mc *mongoDBConnector) Dispose() {
+	if err := mc.ReleaseLock(); err != nil {
+		common.LogError(mc.ctx, "Failed to release MongoDB lock during dispose: %v", err)
+	}
 	if mc.client != nil {
 		mc.client.Disconnect(mc.ctx)
 	}
