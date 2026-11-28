@@ -1,8 +1,9 @@
 #!/bin/bash
 
-which staticcheck &> /dev/null
-if [[ $? -ne 0 ]]; then
-    go install honnef.co/go/tools/cmd/staticcheck@latest
+export PATH="$(go env GOPATH)/bin:$PATH"
+
+if ! command -v staticcheck &> /dev/null; then
+    go install honnef.co/go/tools/cmd/staticcheck@v0.7.0
 fi
 
 staticcheck ./...
