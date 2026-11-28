@@ -136,6 +136,52 @@ func TestCreateVersionSyncMode(t *testing.T) {
 	}
 }
 
+func TestCreateVersionRepairMode(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	assert.Nil(t, err)
+
+	cfg := &config.Config{Driver: "postgres"}
+	dialect := newDialect(cfg)
+	connector := baseConnector{ctx: newTestContext(), config: cfg, dialect: dialect, db: db, initialised: true}
+
+	tn := time.Now().UnixNano()
+	m := types.Migration{
+		Name:          fmt.Sprintf("%v.sql", tn),
+		SourceDir:     "tenants",
+		File:          fmt.Sprintf("tenants/%v.sql", tn),
+		MigrationType: types.MigrationTypeTenantMigration,
+		Contents:      "insert into {schema}.settings values (456, '456') -- updated comment",
+		CheckSum:      "new-checksum",
+	}
+	migrationsToRepair := []types.Migration{m}
+
+	tenant := "tenantname"
+	tenants := sqlmock.NewRows([]string{"name"}).AddRow(tenant)
+	mock.ExpectQuery("select").WillReturnRows(tenants)
+	mock.ExpectBegin()
+	// version insert
+	mock.ExpectPrepare("insert into migrator.migrator_versions")
+	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("repair-sha")
+	// migration metadata insert only — NO migration SQL execution!
+	mock.ExpectPrepare("insert into migrator.migrator_migrations")
+	mock.ExpectPrepare("insert into").ExpectExec().WithArgs(m.Name, m.SourceDir, m.File, m.MigrationType, tenant, m.Contents, m.CheckSum, 0).WillReturnResult(sqlmock.NewResult(0, 0))
+	// get version
+	rows := sqlmock.NewRows([]string{"vid", "vname", "vcreated", "mid", "name", "source_dir", "filename", "type", "db_schema", "created", "contents", "checksum"}).
+		AddRow("123", "repair-sha", time.Now(), "456", m.Name, m.SourceDir, m.File, m.MigrationType, tenant, time.Now(), m.Contents, m.CheckSum)
+	mock.ExpectQuery("select").WillReturnRows(rows)
+	mock.ExpectCommit()
+
+	results, version := connector.CreateVersion("repair-sha", types.ActionRepair, migrationsToRepair, false)
+	assert.NotNil(t, version)
+	assert.Equal(t, "repair-sha", version.Name)
+	assert.Equal(t, int32(1), results.MigrationsGrandTotal)
+	assert.Equal(t, "new-checksum", version.DBMigrations[0].CheckSum)
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("there were unfulfilled expectations: %s", err)
+	}
+}
+
 func TestGetTenantsSQLOverride(t *testing.T) {
 	config, err := config.FromFile("../test/migrator-overrides.yaml")
 	assert.Nil(t, err)

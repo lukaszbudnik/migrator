@@ -115,6 +115,12 @@ type CreateResults struct {
 	Version *Version
 }
 
+// ValidationResult contains the result of validating source migration checksums against applied DB migrations
+type ValidationResult struct {
+	Valid               bool        `json:"valid"`
+	OffendingMigrations []Migration `json:"offendingMigrations"`
+}
+
 // Action stores information about migrator action
 type Action int
 
@@ -123,6 +129,8 @@ const (
 	ActionApply Action = iota
 	// ActionSync tells migrator to synchronise source migrations and not apply them
 	ActionSync
+	// ActionRepair records updated checksums for modified already-applied migrations without executing them
+	ActionRepair
 )
 
 // ImplementsGraphQLType maps Action Go type
@@ -131,19 +139,21 @@ func (Action) ImplementsGraphQLType(name string) bool {
 	return name == "Action"
 }
 
-// String converts MigrationType Go type to string literal
+// String converts Action Go type to string literal
 func (a Action) String() string {
 	switch a {
 	case ActionSync:
 		return "Sync"
 	case ActionApply:
 		return "Apply"
+	case ActionRepair:
+		return "Repair"
 	default:
 		panic(fmt.Sprintf("Unknown Action value: %v", uint32(a)))
 	}
 }
 
-// UnmarshalGraphQL converts string literal to MigrationType Go type
+// UnmarshalGraphQL converts string literal to Action Go type
 func (a *Action) UnmarshalGraphQL(input interface{}) error {
 	if str, ok := input.(string); ok {
 		switch str {
@@ -151,6 +161,8 @@ func (a *Action) UnmarshalGraphQL(input interface{}) error {
 			*a = ActionSync
 		case "Apply":
 			*a = ActionApply
+		case "Repair":
+			*a = ActionRepair
 		default:
 			return fmt.Errorf("unknown Action literal: %v", str)
 		}

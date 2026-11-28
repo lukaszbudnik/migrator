@@ -219,8 +219,8 @@ migrations/
 - **`{schema}` placeholder**: use it in SQL and migrator replaces it with the target schema (the directory name or the tenant name).
 - **Tenants**: by default, tenants are stored in `migrator.migrator_tenants`. You can point migrator at your own table (see [Custom tenants support](#custom-tenants-support)).
 - **Versions**: every `createVersion` / `createTenant` call creates a named version that groups all migrations applied in that run. You can query versions through the API.
-- **Actions**: `Apply` (default) executes migrations, `Sync` only records them as applied (useful for adopting migrator on an existing database). Both support `dryRun`.
-- **Checksums**: a SHA-256 checksum is stored for every applied migration.
+- **Actions**: `Apply` (default) executes pending migrations, `Sync` records migrations as applied without executing them (useful for adopting migrator on an existing database), and `Repair` reconciles stored checksums after deliberate edits to already-applied migrations. All three support `dryRun`.
+- **Checksum validation**: a SHA-256 checksum is stored for every applied migration and verified before `createVersion` and `createTenant` run (scripts are exempt). If an already-applied migration was modified, the run is blocked until reconciled via `Repair` (or disabled with `validateCheckSums: false`). See [Checksum validation and Repair](#checksum-validation-and-repair).
 - **Concurrency locking**: `createVersion` and `createTenant` acquire a database-level exclusive lock (PostgreSQL advisory lock, MySQL `GET_LOCK`, MS SQL `sp_getapplock`, MongoDB lease-backed lock document) before computing pending migrations, so concurrent pods or CI jobs never apply the same migration twice. Configure the wait timeout with `lockTimeout` (default `30s`).
 
 ## 📦 Installation
@@ -299,6 +299,9 @@ logLevel: INFO
 # optional, maximum time to wait for the database concurrency lock before failing
 # accepts Go duration format (e.g. 30s, 1m, 500ms); defaults to 30s
 lockTimeout: 30s
+# optional, verify SHA-256 checksums of already-applied migrations before Apply/Sync/createTenant
+# defaults to true; set to false to bypass checksum validation
+validateCheckSums: true
 ```
 
 ### Env variables substitution
@@ -506,6 +509,85 @@ Synchronising loads all source migrations and marks them as applied. To do it, c
 
 After the initial synchronisation, you can use migrator for all subsequent DB migrations.
 
+### Checksum validation and Repair
+
+Before applying new migrations (`createVersion` with `Apply` or `Sync`) or onboarding a new tenant (`createTenant`), migrator compares the SHA-256 checksum of every source migration against the latest applied record in the database. Repeatable scripts (`singleScripts`, `tenantScripts`) are exempt because they are expected to change and re-run on every version.
+
+If any already-applied migration file was modified, migrator blocks the operation before executing any statements and returns an error listing the offending files with their applied and source checksums.
+
+> **⚠️ Behavioral change on upgrade:** `validateCheckSums` defaults to `true`. If your repository already contains edits to historical migration files applied with an earlier version of migrator, your first `createVersion` or `createTenant` call after upgrading will fail validation until you either run `Repair` once or set `validateCheckSums: false` in `migrator.yaml`.
+
+#### 1. Inspect mismatches with `validate`
+
+Use the read-only `validate` query to check for checksum mismatches without modifying the database:
+
+```bash
+curl -s -d @- http://localhost:$MIGRATOR_PORT/v2/service <<EOF | jq
+{
+  "query": "query Validate {
+    validate {
+      valid
+      offendingMigrations {
+        file
+        migrationType
+        checkSum
+      }
+    }
+  }",
+  "operationName": "Validate"
+}
+EOF
+```
+
+#### 2. Reconcile deliberate edits with `action: Repair`
+
+If a previously applied migration was edited intentionally (for example, fixing formatting, comments, or line endings), run `createVersion` with `action: Repair` to record the updated checksums:
+
+```bash
+curl -s -d @- http://localhost:$MIGRATOR_PORT/v2/service <<EOF | jq
+{
+  "query": "mutation RepairVersion(\$input: VersionInput!) {
+    createVersion(input: \$input) {
+      version {
+        id
+        name
+        dbMigrations {
+          id
+          file
+          schema
+          checkSum
+        }
+      }
+      summary {
+        singleMigrations
+        tenantMigrations
+        tenantMigrationsTotal
+        migrationsGrandTotal
+      }
+    }
+  }",
+  "operationName": "RepairVersion",
+  "variables": {
+    "input": {
+      "versionName": "repair-checksums",
+      "action": "Repair",
+      "dryRun": false
+    }
+  }
+}
+EOF
+```
+
+How `Repair` works:
+
+- **No SQL/JS executed:** `Repair` only writes metadata records; it never re-executes the modified migration statements.
+- **Offending migrations only:** new pending migrations on disk are untouched — run `createVersion` with `action: Apply` afterwards to apply them. If there are no checksum mismatches, `Repair` is a no-op (`version: null`).
+- **Immutable audit trail:** `Repair` creates a new named `Version` and appends updated `DBMigration` rows (latest record by `id` is used for subsequent validation). Original applied versions remain unchanged, and `versions(file: "...")` returns both the original version and the repair version.
+- **Dry-run supported:** pass `"dryRun": true` to preview what would be repaired without persisting anything.
+- **Version-only action:** `action: Repair` is only supported on `createVersion` (not `createTenant`).
+
+If you need an escape hatch to bypass checksum validation altogether, set `validateCheckSums: false` in `migrator.yaml`.
+
 ### Final comments
 
 When using migrator please remember that:
@@ -596,6 +678,9 @@ enum Action {
   // typical use cases are:
   // importing source migrations from a legacy tool or synchronising tenant migrations when tenant was created using external tool
   Sync
+  // Repair updates stored checksums and contents for already-applied migrations whose source files changed,
+  // recording an audit version without executing any migration statements or applying pending migrations
+  Repair
 }
 scalar Time
 interface Migration {
@@ -679,6 +764,12 @@ type CreateResults {
   summary: Summary!
   version: Version
 }
+type ValidationResult {
+  // true when all applied non-script migrations match their source checksums
+  valid: Boolean!
+  // source migrations whose checksum differs from the applied DB migration
+  offendingMigrations: [SourceMigration!]!
+}
 type Query {
   // returns array of SourceMigration objects
   // all parameters are optional and can be used to filter source migrations
@@ -706,6 +797,8 @@ type Query {
   dbMigration(id: Int!): DBMigration
   // returns array of Tenant objects
   tenants(): [Tenant!]!
+  // validates source migration checksums against applied DB migrations
+  validate(): ValidationResult!
 }
 type Mutation {
   // creates new DB version by applying all eligible DB migrations & scripts

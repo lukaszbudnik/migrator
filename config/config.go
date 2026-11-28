@@ -37,6 +37,15 @@ type Config struct {
 	WebHookTemplate   string   `yaml:"webHookTemplate,omitempty"`
 	LogLevel          string   `yaml:"logLevel,omitempty" validate:"logLevel"`
 	LockTimeout       string   `yaml:"lockTimeout,omitempty" validate:"lockTimeout"`
+	ValidateCheckSums *bool    `yaml:"validateCheckSums,omitempty"`
+}
+
+// ShouldValidateCheckSums returns true unless validateCheckSums is explicitly set to false
+func (c *Config) ShouldValidateCheckSums() bool {
+	if c == nil || c.ValidateCheckSums == nil {
+		return true
+	}
+	return *c.ValidateCheckSums
 }
 
 // GetLockTimeout returns the configured lock timeout duration or DefaultLockTimeout if unset

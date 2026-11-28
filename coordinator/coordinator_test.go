@@ -12,6 +12,7 @@ import (
 
 	"github.com/lukaszbudnik/migrator/config"
 	"github.com/lukaszbudnik/migrator/db"
+	"github.com/lukaszbudnik/migrator/loader"
 	"github.com/lukaszbudnik/migrator/notifications"
 	"github.com/lukaszbudnik/migrator/types"
 )
@@ -540,7 +541,7 @@ func TestCreateTenantAcquiresAndReleasesLockInOrder(t *testing.T) {
 
 	results := c.CreateTenant("v1", types.ActionApply, false, "acme")
 	assert.NotNil(t, results)
-	assert.Equal(t, []string{"AcquireLock", "CreateTenant", "ReleaseLock", "Notify"}, events)
+	assert.Equal(t, []string{"AcquireLock", "GetAppliedMigrations", "CreateTenant", "ReleaseLock", "Notify"}, events)
 }
 
 func TestCreateTenantAcquireLockErrorAbortsOperation(t *testing.T) {
@@ -580,7 +581,7 @@ func TestCreateTenantReleasesLockOnPanic(t *testing.T) {
 	assert.PanicsWithValue(t, "boom in CreateTenant", func() {
 		c.CreateTenant("v1", types.ActionApply, false, "acme")
 	})
-	assert.Equal(t, []string{"AcquireLock", "CreateTenant", "ReleaseLock"}, events)
+	assert.Equal(t, []string{"AcquireLock", "GetAppliedMigrations", "CreateTenant", "ReleaseLock"}, events)
 }
 
 type sharedInMemoryDB struct {
@@ -667,4 +668,333 @@ func TestConcurrentCreateVersionAppliesEachMigrationOnce(t *testing.T) {
 	assert.Equal(t, int32(1), versionsCreated)
 	// mockedDiskLoader has 5 migrations; each must be applied exactly once across all 10 concurrent calls
 	assert.Len(t, store.applied, 5)
+}
+
+type dynamicLoader struct {
+	migrations []types.Migration
+}
+
+func (l *dynamicLoader) GetSourceMigrations() []types.Migration {
+	return l.migrations
+}
+
+func (l *dynamicLoader) HealthCheck() error {
+	return nil
+}
+
+type recordingInMemoryConnector struct {
+	mockedConnector
+	applied           []types.DBMigration
+	lastAction        types.Action
+	lastDryRun        bool
+	lastMigrations    []types.Migration
+	createVerCalls    int
+	createTenantCalls int
+	lockAcquired      int
+	lockReleased      int
+	nextID            int32
+}
+
+func (c *recordingInMemoryConnector) AcquireLock() error {
+	c.lockAcquired++
+	return nil
+}
+
+func (c *recordingInMemoryConnector) ReleaseLock() error {
+	c.lockReleased++
+	return nil
+}
+
+func (c *recordingInMemoryConnector) GetAppliedMigrations() []types.DBMigration {
+	out := make([]types.DBMigration, len(c.applied))
+	copy(out, c.applied)
+	return out
+}
+
+func (c *recordingInMemoryConnector) CreateVersion(versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
+	c.createVerCalls++
+	c.lastAction = action
+	c.lastDryRun = dryRun
+	c.lastMigrations = append([]types.Migration(nil), migrations...)
+	if len(migrations) == 0 {
+		return &types.Summary{}, nil
+	}
+	c.nextID++
+	ver := &types.Version{ID: c.nextID, Name: versionName}
+	for _, m := range migrations {
+		dbm := types.DBMigration{Migration: m, Schema: m.SourceDir}
+		ver.DBMigrations = append(ver.DBMigrations, dbm)
+		if !dryRun {
+			c.applied = append(c.applied, dbm)
+		}
+	}
+	return &types.Summary{VersionID: ver.ID, MigrationsGrandTotal: int32(len(migrations))}, ver
+}
+
+func (c *recordingInMemoryConnector) CreateTenant(tenant string, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
+	c.createTenantCalls++
+	return &types.Summary{Tenants: 1}, &types.Version{ID: 1, Name: versionName}
+}
+
+func TestCreateVersionBlockedOnCheckSumMismatch(t *testing.T) {
+	conn := &recordingInMemoryConnector{
+		applied: []types.DBMigration{
+			{
+				Migration: types.Migration{
+					Name:          "001.sql",
+					SourceDir:     "ref",
+					File:          "ref/001.sql",
+					MigrationType: types.MigrationTypeSingleMigration,
+					Contents:      "create table t (id int)",
+					CheckSum:      "applied-sha",
+				},
+				Schema: "ref",
+			},
+		},
+	}
+	ldr := &dynamicLoader{
+		migrations: []types.Migration{
+			{
+				Name:          "001.sql",
+				SourceDir:     "ref",
+				File:          "ref/001.sql",
+				MigrationType: types.MigrationTypeSingleMigration,
+				Contents:      "create table t (id int) -- tampered",
+				CheckSum:      "source-sha",
+			},
+		},
+	}
+
+	c := New(
+		context.TODO(),
+		&config.Config{},
+		newNoopMetrics(),
+		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) loader.Loader { return ldr },
+		newMockedNotifier,
+	)
+	defer c.Dispose()
+
+	var recovered interface{}
+	func() {
+		defer func() { recovered = recover() }()
+		c.CreateVersion("v2", types.ActionApply, false)
+	}()
+
+	assert.NotNil(t, recovered)
+	msg, ok := recovered.(string)
+	assert.True(t, ok)
+	assert.Contains(t, msg, "Checksum validation failed for 1 migration(s)")
+	assert.Contains(t, msg, "ref/001.sql (applied: applied-sha, source: source-sha)")
+	assert.Contains(t, msg, "action Repair")
+	assert.Equal(t, 0, conn.createVerCalls, "connector.CreateVersion must not be called on checksum mismatch")
+	assert.Equal(t, 1, conn.lockAcquired)
+	assert.Equal(t, 1, conn.lockReleased, "lock must be released when checksum validation fails")
+}
+
+func TestCreateVersionBypassCheckSumValidationWhenDisabled(t *testing.T) {
+	validateFalse := false
+	cfg := &config.Config{ValidateCheckSums: &validateFalse}
+
+	conn := &recordingInMemoryConnector{
+		applied: []types.DBMigration{
+			{
+				Migration: types.Migration{
+					Name:          "001.sql",
+					SourceDir:     "ref",
+					File:          "ref/001.sql",
+					MigrationType: types.MigrationTypeSingleMigration,
+					CheckSum:      "applied-sha",
+				},
+				Schema: "ref",
+			},
+		},
+	}
+	ldr := &dynamicLoader{
+		migrations: []types.Migration{
+			{
+				Name:          "001.sql",
+				SourceDir:     "ref",
+				File:          "ref/001.sql",
+				MigrationType: types.MigrationTypeSingleMigration,
+				CheckSum:      "source-sha",
+			},
+			{
+				Name:          "002.sql",
+				SourceDir:     "ref",
+				File:          "ref/002.sql",
+				MigrationType: types.MigrationTypeSingleMigration,
+				CheckSum:      "sha-002",
+			},
+		},
+	}
+
+	c := New(
+		context.TODO(),
+		cfg,
+		newNoopMetrics(),
+		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) loader.Loader { return ldr },
+		newMockedNotifier,
+	)
+	defer c.Dispose()
+
+	res := c.CreateVersion("v2", types.ActionApply, false)
+	assert.NotNil(t, res.Version)
+	assert.Equal(t, 1, conn.createVerCalls)
+	assert.Len(t, conn.lastMigrations, 1)
+	assert.Equal(t, "ref/002.sql", conn.lastMigrations[0].File)
+}
+
+func TestCreateVersionAllowsModifiedScripts(t *testing.T) {
+	c := New(
+		context.TODO(),
+		&config.Config{},
+		newNoopMetrics(),
+		newDifferentScriptCheckSumMockedConnector,
+		newDifferentScriptCheckSumMockedDiskLoader,
+		newMockedNotifier,
+	)
+	defer c.Dispose()
+
+	res := c.CreateVersion("v-scripts", types.ActionApply, false)
+	assert.NotNil(t, res)
+}
+
+func TestCreateTenantBlockedOnCheckSumMismatch(t *testing.T) {
+	conn := &recordingInMemoryConnector{
+		applied: []types.DBMigration{
+			{
+				Migration: types.Migration{
+					Name:          "001.sql",
+					SourceDir:     "tenants",
+					File:          "tenants/001.sql",
+					MigrationType: types.MigrationTypeTenantMigration,
+					CheckSum:      "applied-sha",
+				},
+				Schema: "abc",
+			},
+		},
+	}
+	ldr := &dynamicLoader{
+		migrations: []types.Migration{
+			{
+				Name:          "001.sql",
+				SourceDir:     "tenants",
+				File:          "tenants/001.sql",
+				MigrationType: types.MigrationTypeTenantMigration,
+				CheckSum:      "tampered-sha",
+			},
+		},
+	}
+
+	c := New(
+		context.TODO(),
+		&config.Config{},
+		newNoopMetrics(),
+		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) loader.Loader { return ldr },
+		newMockedNotifier,
+	)
+	defer c.Dispose()
+
+	assert.Panics(t, func() {
+		c.CreateTenant("new-tenant-ver", types.ActionApply, false, "acme")
+	})
+	assert.Equal(t, 0, conn.createTenantCalls)
+	assert.Equal(t, 1, conn.lockAcquired)
+	assert.Equal(t, 1, conn.lockReleased)
+}
+
+func TestCreateTenantRejectsActionRepair(t *testing.T) {
+	conn := &recordingInMemoryConnector{}
+	c := New(
+		context.TODO(),
+		&config.Config{},
+		newNoopMetrics(),
+		func(context.Context, *config.Config) db.Connector { return conn },
+		newMockedDiskLoader,
+		newMockedNotifier,
+	)
+	defer c.Dispose()
+
+	assert.PanicsWithValue(t, "Action Repair is not supported for createTenant; use createVersion with action Repair instead", func() {
+		c.CreateTenant("repair-tenant", types.ActionRepair, false, "acme")
+	})
+	assert.Equal(t, 0, conn.lockAcquired)
+	assert.Equal(t, 0, conn.createTenantCalls)
+}
+
+func TestCreateVersionRepairLifecycle(t *testing.T) {
+	m1Applied := types.Migration{Name: "001.sql", SourceDir: "ref", File: "ref/001.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "v1", CheckSum: "sha-1"}
+	m2Applied := types.Migration{Name: "002.sql", SourceDir: "ref", File: "ref/002.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "v2", CheckSum: "sha-2"}
+
+	m1Edited := types.Migration{Name: "001.sql", SourceDir: "ref", File: "ref/001.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "v1 -- edited", CheckSum: "sha-1-edited"}
+	m3Pending := types.Migration{Name: "003.sql", SourceDir: "ref", File: "ref/003.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "v3", CheckSum: "sha-3"}
+	s1Script := types.Migration{Name: "script.sql", SourceDir: "ref-scripts", File: "ref-scripts/script.sql", MigrationType: types.MigrationTypeSingleScript, Contents: "refresh", CheckSum: "sha-script-new"}
+
+	conn := &recordingInMemoryConnector{
+		applied: []types.DBMigration{
+			{Migration: m1Applied, Schema: "ref"},
+			{Migration: m2Applied, Schema: "ref"},
+			{Migration: types.Migration{Name: "script.sql", SourceDir: "ref-scripts", File: "ref-scripts/script.sql", MigrationType: types.MigrationTypeSingleScript, CheckSum: "sha-script-old"}, Schema: "ref-scripts"},
+		},
+	}
+	ldr := &dynamicLoader{
+		migrations: []types.Migration{m1Edited, m2Applied, m3Pending, s1Script},
+	}
+
+	c := New(
+		context.TODO(),
+		&config.Config{},
+		newNoopMetrics(),
+		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) loader.Loader { return ldr },
+		newMockedNotifier,
+	)
+	defer c.Dispose()
+
+	// 1. Dry-run Repair previews offending migration without modifying DB state
+	dryRes := c.CreateVersion("repair-dry", types.ActionRepair, true)
+	assert.NotNil(t, dryRes.Version)
+	assert.Equal(t, types.ActionRepair, conn.lastAction)
+	assert.True(t, conn.lastDryRun)
+	assert.Equal(t, []types.Migration{m1Edited}, conn.lastMigrations)
+
+	// Still invalid after dry-run
+	valid, offending := c.VerifySourceMigrationsCheckSums()
+	assert.False(t, valid)
+	assert.Equal(t, []types.Migration{m1Edited}, offending)
+
+	// 2. Real Repair records updated checksum ONLY for offending migration (not m2, m3, or script)
+	repairRes := c.CreateVersion("repair-1", types.ActionRepair, false)
+	assert.NotNil(t, repairRes.Version)
+	assert.Equal(t, "repair-1", repairRes.Version.Name)
+	assert.Equal(t, types.ActionRepair, conn.lastAction)
+	assert.False(t, conn.lastDryRun)
+	assert.Equal(t, []types.Migration{m1Edited}, conn.lastMigrations)
+
+	// 3. Validation now passes!
+	valid, offending = c.VerifySourceMigrationsCheckSums()
+	assert.True(t, valid)
+	assert.Empty(t, offending)
+
+	// 4. Subsequent Repair is a no-op (no version created)
+	noopRes := c.CreateVersion("repair-noop", types.ActionRepair, false)
+	assert.Nil(t, noopRes.Version)
+	assert.Empty(t, conn.lastMigrations)
+
+	// 5. Subsequent Apply now succeeds and applies ONLY pending m3 and script s1
+	applyRes := c.CreateVersion("apply-v2", types.ActionApply, false)
+	assert.NotNil(t, applyRes.Version)
+	assert.Equal(t, types.ActionApply, conn.lastAction)
+	assert.Equal(t, []types.Migration{m3Pending, s1Script}, conn.lastMigrations)
+
+	// 6. Editing m1 a second time is detected again against the repaired checksum
+	m1EditedAgain := m1Edited
+	m1EditedAgain.CheckSum = "sha-1-edited-twice"
+	ldr.migrations[0] = m1EditedAgain
+	valid, offending = c.VerifySourceMigrationsCheckSums()
+	assert.False(t, valid)
+	assert.Equal(t, []types.Migration{m1EditedAgain}, offending)
 }

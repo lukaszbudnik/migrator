@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"github.com/lukaszbudnik/migrator/common"
 	"github.com/lukaszbudnik/migrator/config"
@@ -109,31 +110,50 @@ func (c *coordinator) GetAppliedMigrations() []types.DBMigration {
 	return c.connector.GetAppliedMigrations()
 }
 
-// VerifySourceMigrationsCheckSums verifies if CheckSum of source and applied DB migrations match
-// VerifySourceMigrationsCheckSums allows CheckSum of scripts to be different (they are applied every time and are often updated)
-// returns bool indicating if offending (i.e., modified) disk migrations were found
-// if bool is false the function returns a slice of offending migrations
-// if bool is true the slice of effending migrations is empty
-func (c *coordinator) VerifySourceMigrationsCheckSums() (bool, []types.Migration) {
-	sourceMigrations := c.GetSourceMigrations(nil)
-	appliedMigrations := c.GetAppliedMigrations()
+type checkSumMismatch struct {
+	source  types.Migration
+	applied types.Migration
+}
 
-	flattenedAppliedMigration := c.flattenAppliedMigrations(appliedMigrations)
+func (c *coordinator) verifyCheckSums(sourceMigrations []types.Migration, appliedMigrations []types.DBMigration) (bool, []checkSumMismatch) {
+	flattenedAppliedMigrations := c.flattenAppliedMigrations(appliedMigrations)
+	intersect := c.intersect(sourceMigrations, flattenedAppliedMigrations)
 
-	intersect := c.intersect(sourceMigrations, flattenedAppliedMigration)
-
-	var offendingMigrations []types.Migration
-	var result = true
+	var mismatches []checkSumMismatch
 	for _, t := range intersect {
 		if t.source.MigrationType == types.MigrationTypeSingleScript || t.source.MigrationType == types.MigrationTypeTenantScript {
 			continue
 		}
 		if t.source.CheckSum != t.applied.CheckSum {
-			offendingMigrations = append(offendingMigrations, t.source)
-			result = false
+			mismatches = append(mismatches, checkSumMismatch{source: t.source, applied: t.applied})
 		}
 	}
-	return result, offendingMigrations
+	return len(mismatches) == 0, mismatches
+}
+
+func formatCheckSumError(mismatches []checkSumMismatch) string {
+	details := make([]string, 0, len(mismatches))
+	for _, m := range mismatches {
+		details = append(details, fmt.Sprintf("%s (applied: %s, source: %s)", m.source.File, m.applied.CheckSum, m.source.CheckSum))
+	}
+	return fmt.Sprintf("Checksum validation failed for %d migration(s): %s. Run createVersion with action Repair to update stored checksums, or set validateCheckSums: false in config.", len(mismatches), strings.Join(details, ", "))
+}
+
+// VerifySourceMigrationsCheckSums verifies if CheckSum of source and applied DB migrations match
+// VerifySourceMigrationsCheckSums allows CheckSum of scripts to be different (they are applied every time and are often updated)
+// returns bool indicating if offending (i.e., modified) disk migrations were found
+// if bool is false the function returns a slice of offending migrations
+// if bool is true the slice of offending migrations is empty
+func (c *coordinator) VerifySourceMigrationsCheckSums() (bool, []types.Migration) {
+	sourceMigrations := c.GetSourceMigrations(nil)
+	appliedMigrations := c.GetAppliedMigrations()
+
+	valid, mismatches := c.verifyCheckSums(sourceMigrations, appliedMigrations)
+	offendingMigrations := make([]types.Migration, 0, len(mismatches))
+	for _, m := range mismatches {
+		offendingMigrations = append(offendingMigrations, m.source)
+	}
+	return valid, offendingMigrations
 }
 
 func (c *coordinator) CreateVersion(versionName string, action types.Action, dryRun bool) *types.CreateResults {
@@ -159,6 +179,22 @@ func (c *coordinator) createVersionLocked(versionName string, action types.Actio
 	sourceMigrations := c.GetSourceMigrations(nil)
 	appliedMigrations := c.GetAppliedMigrations()
 
+	if action == types.ActionRepair {
+		_, mismatches := c.verifyCheckSums(sourceMigrations, appliedMigrations)
+		migrationsToRepair := make([]types.Migration, 0, len(mismatches))
+		for _, m := range mismatches {
+			migrationsToRepair = append(migrationsToRepair, m.source)
+		}
+		common.LogInfo(c.ctx, "Found migrations to repair: %d", len(migrationsToRepair))
+		return c.connector.CreateVersion(versionName, action, migrationsToRepair, dryRun)
+	}
+
+	if c.config.ShouldValidateCheckSums() {
+		if valid, mismatches := c.verifyCheckSums(sourceMigrations, appliedMigrations); !valid {
+			panic(formatCheckSumError(mismatches))
+		}
+	}
+
 	migrationsToApply := c.computeMigrationsToApply(sourceMigrations, appliedMigrations)
 	common.LogInfo(c.ctx, "Found migrations to apply: %d", len(migrationsToApply))
 
@@ -176,6 +212,10 @@ func (c *coordinator) CreateTenant(versionName string, action types.Action, dryR
 }
 
 func (c *coordinator) createTenantLocked(versionName string, action types.Action, dryRun bool, tenant string) (*types.Summary, *types.Version) {
+	if action == types.ActionRepair {
+		panic("Action Repair is not supported for createTenant; use createVersion with action Repair instead")
+	}
+
 	if err := c.connector.AcquireLock(); err != nil {
 		panic(fmt.Sprintf("Could not acquire lock: %v", err.Error()))
 	}
@@ -186,6 +226,13 @@ func (c *coordinator) createTenantLocked(versionName string, action types.Action
 	}()
 
 	sourceMigrations := c.GetSourceMigrations(nil)
+
+	if c.config.ShouldValidateCheckSums() {
+		appliedMigrations := c.GetAppliedMigrations()
+		if valid, mismatches := c.verifyCheckSums(sourceMigrations, appliedMigrations); !valid {
+			panic(formatCheckSumError(mismatches))
+		}
+	}
 
 	// filter only tenant schemas
 	migrationsToApply := c.filterTenantMigrations(sourceMigrations)

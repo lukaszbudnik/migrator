@@ -300,7 +300,7 @@ func (mc *mongoDBConnector) GetAppliedMigrations() []types.DBMigration {
 	}
 
 	col := mc.db.Collection(migratorMigrationsTable)
-	cursor, err := col.Find(mc.ctx, bson.M{}, options.Find().SetSort(bson.D{{Key: "name", Value: 1}, {Key: "source_dir", Value: 1}}))
+	cursor, err := col.Find(mc.ctx, bson.M{}, options.Find().SetSort(bson.D{{Key: "name", Value: 1}, {Key: "source_dir", Value: 1}, {Key: "_id", Value: 1}}))
 	if err != nil {
 		common.LogError(mc.ctx, "Failed to get applied migrations: %v", err)
 		return []types.DBMigration{}
