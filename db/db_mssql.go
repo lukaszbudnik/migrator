@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	// blank import for MSSQL driver
 	_ "github.com/microsoft/go-mssqldb"
@@ -17,6 +19,8 @@ const (
 	selectVersionsByFileMSSQLDialectSQL = "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from %v.%v mv left join %v.%v mm on mv.id = mm.version_id where mv.id in (select version_id from %v.%v where filename = @p1) order by vid desc, mid asc"
 	selectVersionByIDMSSQLDialectSQL    = "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from %v.%v mv left join %v.%v mm on mv.id = mm.version_id where mv.id = @p1 order by mid asc"
 	selectMigrationByIDMSSQLDialectSQL  = "select id, name, source_dir, filename, type, db_schema, created, contents, checksum from %v.%v where id = @p1"
+	tryAcquireLockMSSQLDialectSQL       = "SET NOCOUNT ON; DECLARE @result INT; EXEC @result = sp_getapplock @Resource = @p1, @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; SELECT @result;"
+	releaseLockMSSQLDialectSQL          = "SET NOCOUNT ON; DECLARE @result INT; EXEC @result = sp_releaseapplock @Resource = @p1, @LockOwner = 'Session'; SELECT @result;"
 	createTenantsTableMSSQLDialectSQL   = `
 IF NOT EXISTS (select * from information_schema.tables where table_schema = '%v' and table_name = '%v')
 BEGIN
@@ -78,6 +82,11 @@ end
 `
 )
 
+// GetDriverName returns the database/sql driver name for MS SQL Server
+func (md *msSQLDialect) GetDriverName() string {
+	return "sqlserver"
+}
+
 // LastInsertIDSupported instructs migrator if Result.LastInsertId() is supported by the DB driver
 func (md *msSQLDialect) LastInsertIDSupported() bool {
 	return false
@@ -132,4 +141,30 @@ func (md *msSQLDialect) GetVersionByIDSQL() string {
 
 func (md *msSQLDialect) GetMigrationByIDSQL() string {
 	return fmt.Sprintf(selectMigrationByIDMSSQLDialectSQL, migratorSchema, migratorMigrationsTable)
+}
+
+func (md *msSQLDialect) TryAcquireLock(ctx context.Context, conn *sql.Conn) (bool, error) {
+	var result int
+	if err := conn.QueryRowContext(ctx, tryAcquireLockMSSQLDialectSQL, migratorLockName).Scan(&result); err != nil {
+		return false, err
+	}
+	switch {
+	case result >= 0:
+		return true, nil
+	case result == -1:
+		return false, nil
+	default:
+		return false, fmt.Errorf("MSSQL sp_getapplock failed with code %d", result)
+	}
+}
+
+func (md *msSQLDialect) ReleaseLock(ctx context.Context, conn *sql.Conn) error {
+	var result int
+	if err := conn.QueryRowContext(ctx, releaseLockMSSQLDialectSQL, migratorLockName).Scan(&result); err != nil {
+		return err
+	}
+	if result < 0 {
+		return fmt.Errorf("MSSQL sp_releaseapplock failed with code %d", result)
+	}
+	return nil
 }

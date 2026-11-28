@@ -1,5 +1,7 @@
 #!/bin/bash
 
+export PATH="$(go env GOPATH)/bin:$PATH"
+
 which gotestsum &> /dev/null
 if [[ $? -ne 0 ]]; then
   go install gotest.tools/gotestsum@latest

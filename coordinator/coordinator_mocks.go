@@ -111,6 +111,14 @@ type mockedConnector struct {
 func (m *mockedConnector) Dispose() {
 }
 
+func (m *mockedConnector) AcquireLock() error {
+	return nil
+}
+
+func (m *mockedConnector) ReleaseLock() error {
+	return nil
+}
+
 func (m *mockedConnector) CreateTenant(string, string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version) {
 	return &types.Summary{}, &types.Version{}
 }

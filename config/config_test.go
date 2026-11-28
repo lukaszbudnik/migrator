@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"gopkg.in/go-playground/validator.v9"
@@ -119,4 +120,73 @@ logLevel: ABC`
 	_, err := FromBytes([]byte(config))
 	assert.NotNil(t, err)
 	assert.Contains(t, err.Error(), `Error:Field validation for 'LogLevel' failed on the 'logLevel' tag`)
+}
+
+func TestGetLockTimeoutDefault(t *testing.T) {
+	var nilCfg *Config
+	assert.Equal(t, DefaultLockTimeout, nilCfg.GetLockTimeout())
+
+	emptyCfg := &Config{}
+	assert.Equal(t, DefaultLockTimeout, emptyCfg.GetLockTimeout())
+
+	invalidCfg := &Config{LockTimeout: "invalid"}
+	assert.Equal(t, DefaultLockTimeout, invalidCfg.GetLockTimeout())
+
+	nonPositiveCfg := &Config{LockTimeout: "-5s"}
+	assert.Equal(t, DefaultLockTimeout, nonPositiveCfg.GetLockTimeout())
+}
+
+func TestGetLockTimeoutCustom(t *testing.T) {
+	raw := `baseLocation: /opt/app/migrations
+driver: postgres
+dataSource: user=p dbname=db host=localhost
+singleMigrations:
+    - ref
+lockTimeout: 45s`
+
+	cfg, err := FromBytes([]byte(raw))
+	assert.Nil(t, err)
+	assert.Equal(t, "45s", cfg.LockTimeout)
+	assert.Equal(t, 45*time.Second, cfg.GetLockTimeout())
+}
+
+func TestCustomValidatorLockTimeoutError(t *testing.T) {
+	for _, bad := range []string{"abc", "30", "0s", "-10s"} {
+		t.Run(bad, func(t *testing.T) {
+			raw := fmt.Sprintf(`baseLocation: /opt/app/migrations
+driver: postgres
+dataSource: user=p dbname=db host=localhost
+singleMigrations:
+    - ref
+lockTimeout: %s`, bad)
+
+			_, err := FromBytes([]byte(raw))
+			assert.NotNil(t, err)
+			assert.Contains(t, err.Error(), `Error:Field validation for 'LockTimeout' failed on the 'lockTimeout' tag`)
+		})
+	}
+}
+
+func TestLockTimeoutEnvSubstitution(t *testing.T) {
+	raw := `baseLocation: /opt/app/migrations
+driver: postgres
+dataSource: user=p dbname=db host=localhost
+singleMigrations:
+    - ref
+lockTimeout: ${TEST_MIGRATOR_LOCK_TIMEOUT}`
+
+	t.Setenv("TEST_MIGRATOR_LOCK_TIMEOUT", "15s")
+	cfg, err := FromBytes([]byte(raw))
+	assert.Nil(t, err)
+	assert.Equal(t, 15*time.Second, cfg.GetLockTimeout())
+
+	t.Setenv("TEST_MIGRATOR_LOCK_TIMEOUT", "")
+	cfg, err = FromBytes([]byte(raw))
+	assert.Nil(t, err)
+	assert.Equal(t, DefaultLockTimeout, cfg.GetLockTimeout())
+
+	t.Setenv("TEST_MIGRATOR_LOCK_TIMEOUT", "not-a-duration")
+	_, err = FromBytes([]byte(raw))
+	assert.NotNil(t, err)
+	assert.Contains(t, err.Error(), "invalid lockTimeout")
 }

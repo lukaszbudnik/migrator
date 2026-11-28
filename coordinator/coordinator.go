@@ -137,13 +137,7 @@ func (c *coordinator) VerifySourceMigrationsCheckSums() (bool, []types.Migration
 }
 
 func (c *coordinator) CreateVersion(versionName string, action types.Action, dryRun bool) *types.CreateResults {
-	sourceMigrations := c.GetSourceMigrations(nil)
-	appliedMigrations := c.GetAppliedMigrations()
-
-	migrationsToApply := c.computeMigrationsToApply(sourceMigrations, appliedMigrations)
-	common.LogInfo(c.ctx, "Found migrations to apply: %d", len(migrationsToApply))
-
-	summary, version := c.connector.CreateVersion(versionName, action, migrationsToApply, dryRun)
+	summary, version := c.createVersionLocked(versionName, action, dryRun)
 
 	c.recordVersionMetrics(summary)
 
@@ -152,20 +146,52 @@ func (c *coordinator) CreateVersion(versionName string, action types.Action, dry
 	return &types.CreateResults{Summary: summary, Version: version}
 }
 
-func (c *coordinator) CreateTenant(versionName string, action types.Action, dryRun bool, tenant string) *types.CreateResults {
+func (c *coordinator) createVersionLocked(versionName string, action types.Action, dryRun bool) (*types.Summary, *types.Version) {
+	if err := c.connector.AcquireLock(); err != nil {
+		panic(fmt.Sprintf("Could not acquire lock: %v", err.Error()))
+	}
+	defer func() {
+		if err := c.connector.ReleaseLock(); err != nil {
+			common.LogError(c.ctx, "Failed to release lock: %v", err.Error())
+		}
+	}()
+
 	sourceMigrations := c.GetSourceMigrations(nil)
+	appliedMigrations := c.GetAppliedMigrations()
 
-	// filter only tenant schemas
-	migrationsToApply := c.filterTenantMigrations(sourceMigrations)
-	common.LogInfo(c.ctx, "Migrations to apply for new tenant: %d", len(migrationsToApply))
+	migrationsToApply := c.computeMigrationsToApply(sourceMigrations, appliedMigrations)
+	common.LogInfo(c.ctx, "Found migrations to apply: %d", len(migrationsToApply))
 
-	summary, version := c.connector.CreateTenant(tenant, versionName, action, migrationsToApply, dryRun)
+	return c.connector.CreateVersion(versionName, action, migrationsToApply, dryRun)
+}
+
+func (c *coordinator) CreateTenant(versionName string, action types.Action, dryRun bool, tenant string) *types.CreateResults {
+	summary, version := c.createTenantLocked(versionName, action, dryRun, tenant)
 
 	c.recordTenantMetrics(summary)
 
 	c.sendNotification(summary)
 
 	return &types.CreateResults{Summary: summary, Version: version}
+}
+
+func (c *coordinator) createTenantLocked(versionName string, action types.Action, dryRun bool, tenant string) (*types.Summary, *types.Version) {
+	if err := c.connector.AcquireLock(); err != nil {
+		panic(fmt.Sprintf("Could not acquire lock: %v", err.Error()))
+	}
+	defer func() {
+		if err := c.connector.ReleaseLock(); err != nil {
+			common.LogError(c.ctx, "Failed to release lock: %v", err.Error())
+		}
+	}()
+
+	sourceMigrations := c.GetSourceMigrations(nil)
+
+	// filter only tenant schemas
+	migrationsToApply := c.filterTenantMigrations(sourceMigrations)
+	common.LogInfo(c.ctx, "Migrations to apply for new tenant: %d", len(migrationsToApply))
+
+	return c.connector.CreateTenant(tenant, versionName, action, migrationsToApply, dryRun)
 }
 
 func (c *coordinator) HealthCheck() types.HealthResponse {

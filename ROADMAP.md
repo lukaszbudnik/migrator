@@ -38,7 +38,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 
 ## Phase 1 — Correctness fixes
 
-### 1.1 Concurrency lock ⬜
+### 1.1 Concurrency lock ✅
 
 **Problem:** Nothing prevents two concurrent `createVersion` / `createTenant` calls (two pods, two CI jobs, retries) from computing the same diff and applying the same migrations twice.
 
@@ -53,9 +53,9 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - Compute "migrations to apply" **after** acquiring the lock (today the diff is computed in the coordinator before the connector is called — must move or re-check under lock).
 
 **Acceptance criteria:**
-- [ ] Integration test: N parallel `createVersion` calls → each migration applied exactly once.
-- [ ] Lock released on success, failure, and panic.
-- [ ] Works for all 4 drivers.
+- [x] Integration test: N parallel `createVersion` calls → each migration applied exactly once.
+- [x] Lock released on success, failure, and panic.
+- [x] Works for all 4 drivers.
 
 ### 1.2 Enforce checksum validation ⬜
 
@@ -219,3 +219,4 @@ These two are tightly connected and should be designed together.
 | 2026-11-28 | — | Roadmap created after project review | — |
 | 2026-11-28 | 0.1 | README reworked: multi-tenant tagline, mermaid diagram, "Why migrator?", comparison table, new "Core concepts" section, deduplicated install/DB sections, tutorials table, performance demoted, roadmap link | — |
 | 2026-11-28 | 0.2 | Benchmark refresh parked | — |
+| 2026-11-28 | 1.1 | Implemented DB-level concurrency locking across PostgreSQL, MySQL, MSSQL, and MongoDB, configurable `lockTimeout`, coordinator lock-before-diff, fixed shared `config.Driver` mutation race for PostgreSQL, and added unit & integration tests | `feat/concurrency-lock` |

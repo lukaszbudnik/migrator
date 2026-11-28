@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	// blank import for PostgreSQL driver
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -17,6 +19,8 @@ const (
 	selectVersionsByFilePostgreSQLDialectSQL = "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from %v.%v mv left join %v.%v mm on mv.id = mm.version_id where mv.id in (select version_id from %v.%v where filename = $1) order by vid desc, mid asc"
 	selectVersionByIDPostgreSQLDialectSQL    = "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from %v.%v mv left join %v.%v mm on mv.id = mm.version_id where mv.id = $1 order by mid asc"
 	selectMigrationByIDPostgreSQLDialectSQL  = "select id, name, source_dir, filename, type, db_schema, created, contents, checksum from %v.%v where id = $1"
+	tryAcquireLockPostgreSQLDialectSQL       = "select pg_try_advisory_lock($1)"
+	releaseLockPostgreSQLDialectSQL          = "select pg_advisory_unlock($1)"
 	versionsTableSetupPostgreSQLDialectSQL   = `
 do $$
 begin
@@ -40,6 +44,11 @@ end if;
 end $$;
 `
 )
+
+// GetDriverName returns the database/sql driver name for PostgreSQL (pgx)
+func (pd *postgreSQLDialect) GetDriverName() string {
+	return "pgx"
+}
 
 // LastInsertIDSupported instructs migrator if Result.LastInsertId() is supported by the DB driver
 func (pd *postgreSQLDialect) LastInsertIDSupported() bool {
@@ -79,4 +88,23 @@ func (pd *postgreSQLDialect) GetVersionByIDSQL() string {
 
 func (pd *postgreSQLDialect) GetMigrationByIDSQL() string {
 	return fmt.Sprintf(selectMigrationByIDPostgreSQLDialectSQL, migratorSchema, migratorMigrationsTable)
+}
+
+func (pd *postgreSQLDialect) TryAcquireLock(ctx context.Context, conn *sql.Conn) (bool, error) {
+	var acquired bool
+	if err := conn.QueryRowContext(ctx, tryAcquireLockPostgreSQLDialectSQL, migratorAdvisoryLockID).Scan(&acquired); err != nil {
+		return false, err
+	}
+	return acquired, nil
+}
+
+func (pd *postgreSQLDialect) ReleaseLock(ctx context.Context, conn *sql.Conn) error {
+	var released bool
+	if err := conn.QueryRowContext(ctx, releaseLockPostgreSQLDialectSQL, migratorAdvisoryLockID).Scan(&released); err != nil {
+		return err
+	}
+	if !released {
+		return fmt.Errorf("PostgreSQL advisory lock %d was not held by this session", migratorAdvisoryLockID)
+	}
+	return nil
 }

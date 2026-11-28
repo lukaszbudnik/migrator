@@ -8,6 +8,7 @@ import (
 	"github.com/lukaszbudnik/migrator/config"
 	"github.com/lukaszbudnik/migrator/types"
 	"github.com/stretchr/testify/assert"
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func TestMongoDBGetTenants(t *testing.T) {
@@ -244,4 +245,57 @@ func TestMongoDBBackwardCompatibilityTenantSelectSQL(t *testing.T) {
 	// Verify tenant was created
 	tenants := connector.GetTenants()
 	assert.Contains(t, tenants, types.Tenant{Name: tenantName})
+}
+
+func TestMongoDBAcquireAndReleaseLockIntegration(t *testing.T) {
+	configFile := "../test/migrator-mongodb.yaml"
+	cfg1, err := config.FromFile(configFile)
+	assert.Nil(t, err)
+	cfg2, err := config.FromFile(configFile)
+	assert.Nil(t, err)
+	cfg2.LockTimeout = "200ms"
+
+	c1 := New(newTestContext(), cfg1)
+	defer c1.Dispose()
+	c2 := New(newTestContext(), cfg2)
+	defer c2.Dispose()
+
+	assert.Nil(t, c1.AcquireLock())
+
+	err = c2.AcquireLock()
+	assert.NotNil(t, err)
+	assert.Contains(t, err.Error(), "timed out")
+
+	assert.Nil(t, c1.ReleaseLock())
+	assert.Nil(t, c2.AcquireLock())
+	assert.Nil(t, c2.ReleaseLock())
+}
+
+func TestMongoDBExpiredLockTakeoverIntegration(t *testing.T) {
+	configFile := "../test/migrator-mongodb.yaml"
+	cfg, err := config.FromFile(configFile)
+	assert.Nil(t, err)
+	cfg.LockTimeout = "1s"
+
+	connector := New(newTestContext(), cfg)
+	defer connector.Dispose()
+	mc := connector.(*mongoDBConnector)
+	assert.Nil(t, mc.init())
+
+	// Insert an expired stale lock document simulating a crashed instance
+	locksCol := mc.db.Collection(migratorLocksTable)
+	_, _ = locksCol.DeleteMany(mc.ctx, bson.M{"_id": migratorLockName})
+	_, err = locksCol.InsertOne(mc.ctx, bson.M{
+		"_id":        migratorLockName,
+		"owner":      "crashed-pod-owner",
+		"created_at": time.Now().UTC().Add(-2 * time.Minute),
+		"expires_at": time.Now().UTC().Add(-1 * time.Minute),
+	})
+	assert.Nil(t, err)
+
+	// AcquireLock must atomically take over the expired lock
+	assert.Nil(t, mc.AcquireLock())
+	assert.NotEmpty(t, mc.lockOwner)
+	assert.NotEqual(t, "crashed-pod-owner", mc.lockOwner)
+	assert.Nil(t, mc.ReleaseLock())
 }

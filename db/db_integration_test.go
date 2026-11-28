@@ -144,7 +144,7 @@ func TestGetTenantsSQLDefault(t *testing.T) {
 			assert.Nil(t, err)
 
 			dialect := newDialect(config)
-			connector := baseConnector{newTestContext(), config, dialect, nil, false}
+			connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
 			defer connector.Dispose()
 
 			tenantSelectSQL := connector.getTenantSelectSQL()
@@ -320,6 +320,39 @@ func TestGetDBMigrationByIDNotFound(t *testing.T) {
 			dbMigration, err := connector.GetDBMigrationByID(-1)
 			assert.Nil(t, dbMigration)
 			assert.Equal(t, "DB migration not found ID: -1", err.Error())
+		})
+	}
+}
+
+func TestAcquireAndReleaseLockIntegration(t *testing.T) {
+	supportedDatabases := getSupportedDatabases()
+
+	for _, database := range supportedDatabases {
+		t.Run(database, func(t *testing.T) {
+			configFile := fmt.Sprintf("../test/migrator-%s.yaml", database)
+			cfg1, err := config.FromFile(configFile)
+			assert.Nil(t, err)
+			cfg2, err := config.FromFile(configFile)
+			assert.Nil(t, err)
+			cfg2.LockTimeout = "200ms"
+
+			c1 := New(newTestContext(), cfg1)
+			defer c1.Dispose()
+			c2 := New(newTestContext(), cfg2)
+			defer c2.Dispose()
+
+			// c1 acquires the lock
+			assert.Nil(t, c1.AcquireLock())
+
+			// c2 cannot acquire while c1 holds the lock and times out
+			err = c2.AcquireLock()
+			assert.NotNil(t, err)
+			assert.Contains(t, err.Error(), "timed out")
+
+			// once c1 releases the lock, c2 acquires it immediately
+			assert.Nil(t, c1.ReleaseLock())
+			assert.Nil(t, c2.AcquireLock())
+			assert.Nil(t, c2.ReleaseLock())
 		})
 	}
 }

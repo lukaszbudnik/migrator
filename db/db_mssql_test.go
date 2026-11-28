@@ -46,7 +46,7 @@ func TestMSSQLGetTenantInsertSQLDefault(t *testing.T) {
 
 	config.Driver = "sqlserver"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, nil, false}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
 	tenantInsertSQL := connector.getTenantInsertSQL()

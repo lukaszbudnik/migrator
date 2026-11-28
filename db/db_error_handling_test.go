@@ -18,7 +18,7 @@ func TestInitCannotBeginTransactionError(t *testing.T) {
 
 	config := &config.Config{}
 	config.Driver = "sqlmock"
-	connector := baseConnector{newTestContext(), config, nil, db, false}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: nil, db: db, initialised: false}
 
 	mock.ExpectBegin().WillReturnError(errors.New("trouble maker"))
 
@@ -39,7 +39,7 @@ func TestInitCannotCreateMigratorSchema(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, false}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
 
 	mock.ExpectBegin()
 	// don't have to provide full SQL here - patterns at work
@@ -62,7 +62,7 @@ func TestInitCannotCreateMigratorMigrationsTable(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, false}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
 
 	mock.ExpectBegin()
 	// don't have to provide full SQL here - patterns at work
@@ -86,7 +86,7 @@ func TestInitCannotCreateMigratorVersionsTable(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, false}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
 
 	mock.ExpectBegin()
 	// don't have to provide full SQL here - patterns at work
@@ -112,7 +112,7 @@ func TestInitCannotCreateMigratorTenantsTable(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, false}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
 
 	mock.ExpectBegin()
 	// don't have to provide full SQL here - patterns at work
@@ -139,7 +139,7 @@ func TestInitCannotCommitTransaction(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, false}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
 
 	mock.ExpectBegin()
 	// don't have to provide full SQL here - patterns at work
@@ -166,7 +166,7 @@ func TestGetTenantsError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectQuery("select").WillReturnError(errors.New("trouble maker"))
@@ -187,7 +187,7 @@ func TestGetAppliedMigrationsError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectQuery("select").WillReturnError(errors.New("trouble maker"))
@@ -208,7 +208,7 @@ func TestCreateVersionTransactionBeginError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	rows := sqlmock.NewRows([]string{"name"}).AddRow("tenantname")
 	mock.ExpectQuery("select").WillReturnRows(rows)
@@ -234,7 +234,7 @@ func TestCreateVersionInsertVersionPreparedStatementError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tenants := sqlmock.NewRows([]string{"name"}).AddRow("tenantname")
 	mock.ExpectQuery("select").WillReturnRows(tenants)
@@ -262,7 +262,7 @@ func TestCreateVersionInsertMigrationPreparedStatementError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tenants := sqlmock.NewRows([]string{"name"}).AddRow("tenantname")
 	mock.ExpectQuery("select").WillReturnRows(tenants)
@@ -294,7 +294,7 @@ func TestCreateVersionMigrationSQLError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tenants := sqlmock.NewRows([]string{"name"}).AddRow("tenantname")
 	mock.ExpectQuery("select").WillReturnRows(tenants)
@@ -327,7 +327,7 @@ func TestCreateVersionInsertMigrationError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	time := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", time), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", time), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -362,7 +362,7 @@ func TestCreateVersionGetVersionError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", tn), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", tn), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -398,7 +398,7 @@ func TestCreateVersionVersionNotFound(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", tn), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", tn), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -435,7 +435,7 @@ func TestCreateVersionMigrationsCommitError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", tn), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", tn), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -473,7 +473,7 @@ func TestCreateTenantTransactionBeginError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	mock.ExpectBegin().WillReturnError(errors.New("trouble maker tx.Begin()"))
 
@@ -497,7 +497,7 @@ func TestCreateTenantCreateSchemaError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	mock.ExpectBegin()
 	mock.ExpectExec("create schema").WillReturnError(errors.New("trouble maker"))
@@ -523,7 +523,7 @@ func TestCreateTenantInsertTenantPreparedStatementError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	mock.ExpectBegin()
 	mock.ExpectExec("create schema").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -550,7 +550,7 @@ func TestCreateTenantInsertTenantError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tenant := "tenant"
 
@@ -580,7 +580,7 @@ func TestCreateTenantCommitError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", tn), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", tn), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -620,7 +620,7 @@ func TestGetVersionsError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectQuery("select").WillReturnError(errors.New("trouble maker"))
@@ -641,7 +641,7 @@ func TestGetVersionsByFileError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectQuery("select").WillReturnError(errors.New("trouble maker"))
@@ -662,7 +662,7 @@ func TestGetVersionsByIDError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectQuery("select").WillReturnError(errors.New("trouble maker"))
@@ -683,7 +683,7 @@ func TestGetDBMigrationByIDError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
 	dialect := newDialect(config)
-	connector := baseConnector{newTestContext(), config, dialect, db, true}
+	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectQuery("select").WillReturnError(errors.New("trouble maker"))
