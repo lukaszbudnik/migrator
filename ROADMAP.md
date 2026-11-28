@@ -189,7 +189,29 @@ These two are tightly connected and should be designed together.
 
 ---
 
-## Phase 4 — Backlog (to be prioritised)
+## Phase 4 — Multi-cloud storage parity
+
+### 4.1 Google Cloud Storage (GCS) loader ⬜
+
+**Problem:** migrator supports AWS S3 (`s3://`) and Azure Blob Storage, plus Google Cloud SQL for PostgreSQL/MySQL, but cannot yet load source migrations from Google Cloud Storage (`gs://`), leaving GCP users without native bucket support.
+
+**Proposal:**
+- Implement a `gcsLoader` in `loader/` matching `s3Loader` and `azureBlobLoader`:
+  - Triggered when `baseLocation` starts with `gs://` (bucket + optional prefix, e.g. `gs://my-bucket/app/prod/migrations`).
+  - Uses official `cloud.google.com/go/storage` SDK with Google Application Default Credentials (Workload Identity on GKE, service account key, metadata server).
+  - Supports `GetSourceMigrations()` (with SHA-256 checksums and sorting consistent with disk/S3/Azure loaders) and `HealthCheck()`.
+- Add unit tests (mocked GCS client) and opt-in integration tests (matching `S3_BUCKET` / `AZURE_STORAGE_ACCOUNT` env-var pattern, e.g. `GCS_BUCKET`).
+- Document `gs://` in `README.md` (Source migrations + Key Features) and optionally add a GKE / Cloud SQL deployment tutorial.
+
+**Acceptance criteria:**
+- [ ] `baseLocation: gs://<bucket>[/<prefix>]` loads single/tenant migrations and scripts identically to disk, S3, and Azure Blob.
+- [ ] `HealthCheck()` verifies bucket access.
+- [ ] Unit tests + env-gated integration test pass.
+- [ ] Documented in `README.md`.
+
+---
+
+## Phase 5 — Backlog (to be prioritised)
 
 | # | Idea | Notes |
 |---|------|-------|
@@ -204,7 +226,7 @@ These two are tightly connected and should be designed together.
 | B9 | Drift detection / schema diff | Compare actual schema vs expected; flag tenants diverging from each other. |
 | B10 | GitOps integrations | Kubernetes operator/CRD, official GitHub Action, Helm chart. |
 | B11 | More databases | e.g. CockroachDB, YugabyteDB (Postgres-compatible, likely cheap), Oracle, SQLite (great for tests/library use). |
-| B12 | More migration sources | GCS, HTTP, Git, `fs.FS` (overlaps with 3.1). |
+| B12 | More migration sources | HTTP, Git, `fs.FS` (overlaps with 3.1; GCS promoted to 4.1). |
 | B13 | Baseline action | Explicit "baseline at version X" in addition to `Sync`. |
 | B14 | Migration linting | Detect destructive / locking DDL before apply (Atlas-style). |
 | B15 | Comparison vs Atlas | Dedicated doc positioning migrator vs Atlas (most relevant Go-native competitor). |
@@ -223,3 +245,4 @@ These two are tightly connected and should be designed together.
 | 2026-11-28 | 1.2 | Enforced SHA-256 checksum validation on `createVersion` / `createTenant` (`validateCheckSums`, default `true`), exposed GraphQL `validate` query, implemented append-only `Repair` action with audit versions, updated README, and added unit & multi-DB integration tests | `feat/checksum-validation` |
 | 2026-11-28 | 1.3 | Implemented per-`(file, schema)` migration tracking via `PlannedMigration` & `CreateVersionWithPlan`, per-tenant `Apply`/`Sync`/`Repair`, added unit & 4-DB lagging-tenant integration tests, documented enterprise DBA runbook and upgrade path, and removed retired Go Report Card badge | `feat/per-tenant-tracking` |
 | 2026-11-28 | 1.4 | Fixed `init()` to execute DDL on `tx.Exec` with guaranteed `tx.Rollback()` on failure, added double-checked DB locking for safe parallel first-start without blocking steady-state `/health` probes, fixed `GetTenantSelect()` check in `init()`, and added unit & parallel cold-start integration tests | `fix/init-transaction` |
+| 2026-11-28 | CI | Switched Dependabot to monthly grouped updates (AWS SDK, Azure SDK, Go deps, Actions), replaced legacy automerge action with native `dependabot/fetch-metadata` + `gh pr merge --auto`, and promoted GCS loader (`gs://`) to Phase 4.1 | `ci/dependabot-automerge` |
