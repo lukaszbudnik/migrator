@@ -73,7 +73,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] `repair` resolves it and leaves an audit trail.
 - [x] Documented in README.
 
-### 1.3 Per-tenant migration tracking ⬜
+### 1.3 Per-tenant migration tracking ✅
 
 **Problem:** `coordinator.difference()` keys applied migrations by `File` only. If a migration was applied to tenant A, migrator treats it as applied everywhere. Tenants added outside migrator (custom `tenantSelect` table) or tenants that missed migrations never catch up.
 
@@ -85,9 +85,9 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - Consider a DB-side query that returns `(file, schema)` pairs only (no `contents`) to reduce memory — see backlog item on storage bloat.
 
 **Acceptance criteria:**
-- [ ] Tenant inserted directly into the tenants table receives all tenant migrations on the next `createVersion`.
-- [ ] Existing users' data works without migration of the metadata tables (or a documented upgrade path).
-- [ ] Unit + integration tests for "lagging tenant" scenario.
+- [x] Tenant inserted directly into the tenants table receives all tenant migrations on the next `createVersion`.
+- [x] Existing users' data works without migration of the metadata tables (or a documented upgrade path).
+- [x] Unit + integration tests for "lagging tenant" scenario.
 
 ### 1.4 Fix `init()` transaction usage ⬜
 
@@ -221,3 +221,4 @@ These two are tightly connected and should be designed together.
 | 2026-11-28 | 0.2 | Benchmark refresh parked | — |
 | 2026-11-28 | 1.1 | Implemented DB-level concurrency locking across PostgreSQL, MySQL, MSSQL, and MongoDB, configurable `lockTimeout`, coordinator lock-before-diff, fixed shared `config.Driver` mutation race for PostgreSQL, and added unit & integration tests | `feat/concurrency-lock` |
 | 2026-11-28 | 1.2 | Enforced SHA-256 checksum validation on `createVersion` / `createTenant` (`validateCheckSums`, default `true`), exposed GraphQL `validate` query, implemented append-only `Repair` action with audit versions, updated README, and added unit & multi-DB integration tests | `feat/checksum-validation` |
+| 2026-11-28 | 1.3 | Implemented per-`(file, schema)` migration tracking via `PlannedMigration` & `CreateVersionWithPlan`, per-tenant `Apply`/`Sync`/`Repair`, added unit & 4-DB lagging-tenant integration tests, documented enterprise DBA runbook and upgrade path, and removed retired Go Report Card badge | `feat/per-tenant-tracking` |

@@ -1,4 +1,4 @@
-# migrator ![Build](https://github.com/lukaszbudnik/migrator/workflows/Build/badge.svg) ![Docker](https://github.com/lukaszbudnik/migrator/workflows/Docker%20Image%20CI/badge.svg) [![Go Report Card](https://goreportcard.com/badge/github.com/lukaszbudnik/migrator)](https://goreportcard.com/report/github.com/lukaszbudnik/migrator) [![codecov](https://codecov.io/gh/lukaszbudnik/migrator/branch/main/graph/badge.svg)](https://codecov.io/gh/lukaszbudnik/migrator) ![License](https://img.shields.io/badge/license-Apache%202.0-blue)
+# migrator ![Build](https://github.com/lukaszbudnik/migrator/workflows/Build/badge.svg) ![Docker](https://github.com/lukaszbudnik/migrator/workflows/Docker%20Image%20CI/badge.svg) [![codecov](https://codecov.io/gh/lukaszbudnik/migrator/branch/main/graph/badge.svg)](https://codecov.io/gh/lukaszbudnik/migrator) ![License](https://img.shields.io/badge/license-Apache%202.0-blue)
 
 **The DB migration tool built for multi-tenant SaaS.**
 
@@ -217,7 +217,7 @@ migrations/
 
 - **Ordering**: single and tenant migrations are sorted together by file name across all directories, so a timestamp prefix (`YYYYMMDDHHMM.sql`) is the recommended naming convention. Scripts run after migrations.
 - **`{schema}` placeholder**: use it in SQL and migrator replaces it with the target schema (the directory name or the tenant name).
-- **Tenants**: by default, tenants are stored in `migrator.migrator_tenants`. You can point migrator at your own table (see [Custom tenants support](#custom-tenants-support)).
+- **Tenants**: by default, tenants are stored in `migrator.migrator_tenants`. You can point migrator at your own table (see [Custom tenants support](#custom-tenants-support)). Applied migrations are tracked per `(file, schema)` pair, so lagging or externally added tenants automatically catch up on the next `createVersion` (see [Managing external and lagging tenants](#managing-external-and-lagging-tenants)).
 - **Versions**: every `createVersion` / `createTenant` call creates a named version that groups all migrations applied in that run. You can query versions through the API.
 - **Actions**: `Apply` (default) executes pending migrations, `Sync` records migrations as applied without executing them (useful for adopting migrator on an existing database), and `Repair` reconciles stored checksums after deliberate edits to already-applied migrations. All three support `dryRun`.
 - **Checksum validation**: a SHA-256 checksum is stored for every applied migration and verified before `createVersion` and `createTenant` run (scripts are exempt). If an already-applied migration was modified, the run is blocked until reconciled via `Repair` (or disabled with `validateCheckSums: false`). See [Checksum validation and Repair](#checksum-validation-and-repair).
@@ -588,6 +588,31 @@ How `Repair` works:
 
 If you need an escape hatch to bypass checksum validation altogether, set `validateCheckSums: false` in `migrator.yaml`.
 
+### Managing external and lagging tenants
+
+migrator tracks applied tenant migrations per `(file, schema)` pair rather than only by file name. On every `createVersion`, migrator inspects each tenant returned by `tenantSelect` and computes only the migrations missing for that specific tenant — already-up-to-date tenants are untouched.
+
+> **⚠️ Behavioral change on upgrade:** Earlier versions of migrator tracked applied migrations by file name only. If your database contains tenants that were inserted directly into `migrator_tenants` (or your custom `tenantSelect` table) and whose tables were created manually **without** recording rows in `migrator_migrations`, the next `createVersion(action: Apply)` after upgrading will detect those tenants as lagging and attempt to apply all historical tenant migrations to them.
+>
+> **Safe upgrade check for existing installations:** before running `Apply` after upgrading, run `createVersion` with `"action": "Sync"` and `"dryRun": true` to see whether any legacy tenants are missing metadata rows. If so, run `createVersion` with `"action": "Sync"` and `"dryRun": false` once to record only the missing `(file, schema)` rows without executing any SQL/JS, then resume normal `Apply` runs.
+
+#### DBA / operator procedures for externally provisioned tenants
+
+When using migrator's `createTenant` mutation, migrator creates the tenant schema, inserts the tenant entry, and applies all tenant migrations in one call. If an **external system** adds a tenant directly to `migrator_tenants` or your custom `tenantSelect` table instead, follow the procedure matching your situation:
+
+1. **Tenant row added, schema does not exist yet:**
+   - If your initial tenant migration begins with `CREATE SCHEMA IF NOT EXISTS {schema};` (or you use MongoDB, where databases are created implicitly), no manual step is required — the next `createVersion(action: Apply)` creates the schema and applies all tenant migrations.
+   - Otherwise, have your DBA or external provisioning service create the empty schema with the required owner/grants (e.g. `CREATE SCHEMA acme;`), then run `createVersion(action: Apply)`. migrator does not implicitly execute `CREATE SCHEMA` during `createVersion`, preserving least-privilege migration roles.
+2. **Tenant row added, empty schema already exists:**
+   - *(Optional)* Preview the exact plan with `createVersion(action: Apply, dryRun: true)` and inspect `version.dbMigrations { file schema }`.
+   - Run `createVersion(action: Apply)`. migrator applies all tenant migrations to the new tenant only.
+3. **Tenant row added, schema already has all tables (cloned from template, restored from backup, or pre-existing legacy tenant):**
+   - Preview with `createVersion(action: Sync, dryRun: true)` to confirm only the missing `(file, schema)` rows for that tenant will be recorded.
+   - Run `createVersion(action: Sync)` to mark those migrations as applied without executing any statements, then resume normal `Apply` runs.
+4. **Tenant has partially applied migrations:**
+   - **Tracked in `migrator_migrations`** (e.g. migrations `001`–`002` were recorded by migrator, `003`–`004` were missed): no manual step needed — `createVersion(action: Apply)` applies only `003`–`004` to that tenant (previewable with `dryRun: true`).
+   - **Applied manually outside migrator (untracked in `migrator_migrations`):** if your migrations are idempotent (`IF NOT EXISTS`), run `createVersion(action: Apply)`. Otherwise, either run `createVersion(action: Sync)` against the release containing only the manually applied files (`001`–`002`) before deploying latest (`001`–`004`) with `Apply`, or finish applying the remaining files manually and run `createVersion(action: Sync)` once.
+
 ### Final comments
 
 When using migrator please remember that:
@@ -747,7 +772,7 @@ type Summary {
   singleMigrations: Int!
   // number of loaded multi-tenant schema migrations
   tenantMigrations: Int!
-  // number of applied multi-tenant schema migrations (equals to tenants * tenantMigrations)
+  // total number of applied multi-tenant schema migrations across target tenants
   tenantMigrationsTotal: Int!
   // sum of singleMigrations and tenantMigrationsTotal
   migrationsGrandTotal: Int!

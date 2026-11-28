@@ -332,16 +332,33 @@ func (mc *mongoDBConnector) CreateVersion(versionName string, action types.Actio
 		return nil, nil
 	}
 
-	startTime := time.Now()
 	tenants := mc.GetTenants()
+	plan := buildPlanForTenants(migrations, tenants)
+	return mc.CreateVersionWithPlan(versionName, action, plan, int32(len(tenants)), dryRun)
+}
 
+func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version) {
+	if !hasPlannedWork(plan) {
+		return &types.Summary{
+			StartedAt: graphql.Time{Time: time.Now()},
+			Duration:  0,
+			Tenants:   totalTenants,
+		}, nil
+	}
+
+	if err := mc.init(); err != nil {
+		common.LogError(mc.ctx, "Failed to initialize MongoDB: %v", err)
+		return nil, nil
+	}
+
+	startTime := time.Now()
 	summary := &types.Summary{
 		StartedAt: graphql.Time{Time: startTime},
-		Tenants:   int32(len(tenants)),
+		Tenants:   totalTenants,
 	}
 
 	if dryRun {
-		mc.computeSummary(summary, migrations, tenants)
+		mc.computePlanSummary(summary, plan)
 		summary.Duration = time.Since(startTime).Seconds()
 		return summary, nil
 	}
@@ -366,37 +383,32 @@ func (mc *mongoDBConnector) CreateVersion(versionName string, action types.Actio
 		Created: graphql.Time{Time: time.Now()},
 	}
 
-	// Apply migrations
-	for _, migration := range migrations {
-		if migration.MigrationType == types.MigrationTypeSingleMigration || migration.MigrationType == types.MigrationTypeSingleScript {
-			// Use source directory as database name (consistent with SQL implementations)
-			dbName := migration.SourceDir
+	// Apply planned migrations
+	for _, pm := range plan {
+		if len(pm.Schemas) == 0 {
+			continue
+		}
+		migration := pm.Migration
+		for _, dbName := range pm.Schemas {
 			if action == types.ActionApply {
 				mc.executeMigration(migration, dbName)
 			}
 			mc.recordMigration(versionID, migration, dbName, version)
-			if migration.MigrationType == types.MigrationTypeSingleMigration {
-				summary.SingleMigrations++
-			} else {
-				summary.SingleScripts++
-			}
-		} else {
-			for _, tenant := range tenants {
-				if action == types.ActionApply {
-					mc.executeMigration(migration, tenant.Name)
-				}
-				mc.recordMigration(versionID, migration, tenant.Name, version)
-			}
-			if migration.MigrationType == types.MigrationTypeTenantMigration {
-				summary.TenantMigrations++
-			} else {
-				summary.TenantScripts++
-			}
+		}
+		switch migration.MigrationType {
+		case types.MigrationTypeSingleMigration:
+			summary.SingleMigrations++
+		case types.MigrationTypeSingleScript:
+			summary.SingleScripts++
+		case types.MigrationTypeTenantMigration:
+			summary.TenantMigrations++
+			summary.TenantMigrationsTotal += int32(len(pm.Schemas))
+		case types.MigrationTypeTenantScript:
+			summary.TenantScripts++
+			summary.TenantScriptsTotal += int32(len(pm.Schemas))
 		}
 	}
 
-	summary.TenantMigrationsTotal = summary.TenantMigrations * summary.Tenants
-	summary.TenantScriptsTotal = summary.TenantScripts * summary.Tenants
 	summary.MigrationsGrandTotal = summary.SingleMigrations + summary.TenantMigrationsTotal
 	summary.ScriptsGrandTotal = summary.SingleScripts + summary.TenantScriptsTotal
 	summary.Duration = time.Since(startTime).Seconds()
@@ -1156,20 +1168,27 @@ func (mc *mongoDBConnector) docToDBMigration(doc bson.M) types.DBMigration {
 }
 
 func (mc *mongoDBConnector) computeSummary(summary *types.Summary, migrations []types.Migration, tenants []types.Tenant) {
-	for _, migration := range migrations {
-		switch migration.MigrationType {
+	mc.computePlanSummary(summary, buildPlanForTenants(migrations, tenants))
+}
+
+func (mc *mongoDBConnector) computePlanSummary(summary *types.Summary, plan []types.PlannedMigration) {
+	for _, pm := range plan {
+		if len(pm.Schemas) == 0 {
+			continue
+		}
+		switch pm.Migration.MigrationType {
 		case types.MigrationTypeSingleMigration:
 			summary.SingleMigrations++
 		case types.MigrationTypeSingleScript:
 			summary.SingleScripts++
 		case types.MigrationTypeTenantMigration:
 			summary.TenantMigrations++
+			summary.TenantMigrationsTotal += int32(len(pm.Schemas))
 		case types.MigrationTypeTenantScript:
 			summary.TenantScripts++
+			summary.TenantScriptsTotal += int32(len(pm.Schemas))
 		}
 	}
-	summary.TenantMigrationsTotal = summary.TenantMigrations * int32(len(tenants))
-	summary.TenantScriptsTotal = summary.TenantScripts * int32(len(tenants))
 	summary.MigrationsGrandTotal = summary.SingleMigrations + summary.TenantMigrationsTotal
 	summary.ScriptsGrandTotal = summary.SingleScripts + summary.TenantScriptsTotal
 }

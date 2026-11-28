@@ -341,3 +341,66 @@ func TestHealthCheck(t *testing.T) {
 		t.Errorf("there were unfulfilled expectations: %s", err)
 	}
 }
+
+func TestCreateVersionWithPlanSubsetOfTenants(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	assert.Nil(t, err)
+
+	cfg := &config.Config{Driver: "postgres"}
+	d := newDialect(cfg)
+	connector := baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: true}
+
+	m1 := types.Migration{Name: "001.sql", SourceDir: "tenants", File: "tenants/001.sql", MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (1, 'a')", CheckSum: "chk1"}
+	m2 := types.Migration{Name: "002.sql", SourceDir: "tenants", File: "tenants/002.sql", MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (2, 'b')", CheckSum: "chk2"}
+
+	plan := []types.PlannedMigration{
+		{Migration: m1, Schemas: []string{"xyz"}},
+		{Migration: m2, Schemas: []string{"abc", "xyz"}},
+	}
+
+	mock.ExpectBegin()
+	mock.ExpectPrepare("insert into migrator.migrator_versions")
+	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("plan-sha")
+	mock.ExpectPrepare("insert into migrator.migrator_migrations")
+	// m1 applied only to xyz
+	mock.ExpectExec("insert into xyz.settings").WillReturnResult(sqlmock.NewResult(0, 0))
+	txInsert := mock.ExpectPrepare("insert into migrator.migrator_migrations")
+	txInsert.ExpectExec().WithArgs(m1.Name, m1.SourceDir, m1.File, m1.MigrationType, "xyz", m1.Contents, m1.CheckSum, 0).WillReturnResult(sqlmock.NewResult(0, 0))
+	// m2 applied to abc and xyz
+	mock.ExpectExec("insert into abc.settings").WillReturnResult(sqlmock.NewResult(0, 0))
+	txInsert.ExpectExec().WithArgs(m2.Name, m2.SourceDir, m2.File, m2.MigrationType, "abc", m2.Contents, m2.CheckSum, 0).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("insert into xyz.settings").WillReturnResult(sqlmock.NewResult(0, 0))
+	txInsert.ExpectExec().WithArgs(m2.Name, m2.SourceDir, m2.File, m2.MigrationType, "xyz", m2.Contents, m2.CheckSum, 0).WillReturnResult(sqlmock.NewResult(0, 0))
+
+	rows := sqlmock.NewRows([]string{"vid", "vname", "vcreated", "mid", "name", "source_dir", "filename", "type", "db_schema", "created", "contents", "checksum"}).
+		AddRow("1", "plan-sha", time.Now(), "10", m1.Name, m1.SourceDir, m1.File, m1.MigrationType, "xyz", time.Now(), m1.Contents, m1.CheckSum).
+		AddRow("1", "plan-sha", time.Now(), "11", m2.Name, m2.SourceDir, m2.File, m2.MigrationType, "abc", time.Now(), m2.Contents, m2.CheckSum).
+		AddRow("1", "plan-sha", time.Now(), "12", m2.Name, m2.SourceDir, m2.File, m2.MigrationType, "xyz", time.Now(), m2.Contents, m2.CheckSum)
+	mock.ExpectQuery("select").WillReturnRows(rows)
+	mock.ExpectCommit()
+
+	summary, version := connector.CreateVersionWithPlan("plan-sha", types.ActionApply, plan, 2, false)
+	assert.NotNil(t, version)
+	assert.Equal(t, int32(2), summary.Tenants)
+	assert.Equal(t, int32(2), summary.TenantMigrations)
+	assert.Equal(t, int32(3), summary.TenantMigrationsTotal)
+	assert.Equal(t, int32(3), summary.MigrationsGrandTotal)
+	assert.Len(t, version.DBMigrations, 3)
+
+	assert.Nil(t, mock.ExpectationsWereMet())
+}
+
+func TestCreateVersionWithPlanEmptyNoOp(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	assert.Nil(t, err)
+
+	cfg := &config.Config{Driver: "postgres"}
+	d := newDialect(cfg)
+	connector := baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: true}
+
+	// Plan with zero target schemas must not begin a transaction or create a version
+	summary, version := connector.CreateVersionWithPlan("empty-sha", types.ActionApply, []types.PlannedMigration{{Migration: types.Migration{File: "tenants/001.sql"}, Schemas: nil}}, 0, false)
+	assert.Nil(t, version)
+	assert.Equal(t, int32(0), summary.MigrationsGrandTotal)
+	assert.Nil(t, mock.ExpectationsWereMet())
+}

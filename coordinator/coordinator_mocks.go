@@ -127,6 +127,10 @@ func (m *mockedConnector) CreateVersion(string, types.Action, []types.Migration,
 	return &types.Summary{}, &types.Version{}
 }
 
+func (m *mockedConnector) CreateVersionWithPlan(string, types.Action, []types.PlannedMigration, int32, bool) (*types.Summary, *types.Version) {
+	return &types.Summary{}, &types.Version{}
+}
+
 func (m *mockedConnector) GetTenants() []types.Tenant {
 	a := types.Tenant{Name: "a"}
 	b := types.Tenant{Name: "b"}

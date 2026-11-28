@@ -17,79 +17,7 @@ import (
 	"github.com/lukaszbudnik/migrator/types"
 )
 
-func TestMigrationsFlattenMigrationDBs1(t *testing.T) {
-	m1 := types.Migration{Name: "001.sql", SourceDir: "public", File: "public/001.sql", MigrationType: types.MigrationTypeSingleMigration}
-	db1 := types.DBMigration{Migration: m1, Schema: "public", Created: graphql.Time{Time: time.Now()}}
-
-	m2 := types.Migration{Name: "002.sql", SourceDir: "tenants", File: "tenants/002.sql", MigrationType: types.MigrationTypeTenantMigration}
-	db2 := types.DBMigration{Migration: m2, Schema: "abc", Created: graphql.Time{Time: time.Now()}}
-
-	db3 := types.DBMigration{Migration: m2, Schema: "def", Created: graphql.Time{Time: time.Now()}}
-
-	m4 := types.Migration{Name: "003.sql", SourceDir: "ref", File: "ref/003.sql", MigrationType: types.MigrationTypeSingleMigration}
-	db4 := types.DBMigration{Migration: m4, Schema: "ref", Created: graphql.Time{Time: time.Now()}}
-
-	dbs := []types.DBMigration{db1, db2, db3, db4}
-
-	coordinator := &coordinator{
-		connector: newMockedConnector(context.TODO(), nil),
-		loader:    newMockedDiskLoader(context.TODO(), nil),
-		notifier:  newMockedNotifier(context.TODO(), nil),
-	}
-	migrations := coordinator.flattenAppliedMigrations(dbs)
-
-	assert.Equal(t, []types.Migration{m1, m2, m4}, migrations)
-}
-
-func TestMigrationsFlattenMigrationDBs2(t *testing.T) {
-	m2 := types.Migration{Name: "002.sql", SourceDir: "tenants", File: "tenants/002.sql", MigrationType: types.MigrationTypeTenantMigration}
-	db2 := types.DBMigration{Migration: m2, Schema: "abc", Created: graphql.Time{Time: time.Now()}}
-
-	db3 := types.DBMigration{Migration: m2, Schema: "def", Created: graphql.Time{Time: time.Now()}}
-
-	m4 := types.Migration{Name: "003.sql", SourceDir: "ref", File: "ref/003.sql", MigrationType: types.MigrationTypeSingleMigration}
-	db4 := types.DBMigration{Migration: m4, Schema: "ref", Created: graphql.Time{Time: time.Now()}}
-
-	dbs := []types.DBMigration{db2, db3, db4}
-
-	coordinator := &coordinator{}
-	migrations := coordinator.flattenAppliedMigrations(dbs)
-
-	assert.Equal(t, []types.Migration{m2, m4}, migrations)
-}
-
-func TestMigrationsFlattenMigrationDBs3(t *testing.T) {
-	m1 := types.Migration{Name: "001.sql", SourceDir: "public", File: "public/001.sql", MigrationType: types.MigrationTypeSingleMigration}
-	db1 := types.DBMigration{Migration: m1, Schema: "public", Created: graphql.Time{Time: time.Now()}}
-
-	m2 := types.Migration{Name: "002.sql", SourceDir: "tenants", File: "tenants/002.sql", MigrationType: types.MigrationTypeTenantMigration}
-	db2 := types.DBMigration{Migration: m2, Schema: "abc", Created: graphql.Time{Time: time.Now()}}
-
-	db3 := types.DBMigration{Migration: m2, Schema: "def", Created: graphql.Time{Time: time.Now()}}
-
-	m4 := types.Migration{Name: "003.sql", SourceDir: "ref", File: "ref/003.sql", MigrationType: types.MigrationTypeSingleMigration}
-	db4 := types.DBMigration{Migration: m4, Schema: "ref", Created: graphql.Time{Time: time.Now()}}
-
-	m5 := types.Migration{Name: "global-stored-procedure1.sql", SourceDir: "public", File: "public-scripts/global-stored-procedure1.sql", MigrationType: types.MigrationTypeSingleScript}
-	db5 := types.DBMigration{Migration: m5, Schema: "public", Created: graphql.Time{Time: time.Now()}}
-
-	m6 := types.Migration{Name: "global-stored-procedure2.sql", SourceDir: "public", File: "public-scripts/global-stored-procedure2sql", MigrationType: types.MigrationTypeSingleScript}
-	db6 := types.DBMigration{Migration: m6, Schema: "public", Created: graphql.Time{Time: time.Now()}}
-
-	m7 := types.Migration{Name: "002.sql", SourceDir: "tenants-scripts", File: "tenants/002.sql", MigrationType: types.MigrationTypeTenantMigration}
-	db7 := types.DBMigration{Migration: m7, Schema: "abc", Created: graphql.Time{Time: time.Now()}}
-
-	db8 := types.DBMigration{Migration: m7, Schema: "def", Created: graphql.Time{Time: time.Now()}}
-
-	dbs := []types.DBMigration{db1, db2, db3, db4, db5, db6, db7, db8}
-
-	coordinator := &coordinator{}
-	migrations := coordinator.flattenAppliedMigrations(dbs)
-
-	assert.Equal(t, []types.Migration{m1, m2, m4, m5, m6, m7}, migrations)
-}
-
-func TestComputeMigrationsToApply(t *testing.T) {
+func TestComputePlanBasic(t *testing.T) {
 	mdef1 := types.Migration{Name: "a", SourceDir: "a", File: "a", MigrationType: types.MigrationTypeSingleMigration}
 	mdef2 := types.Migration{Name: "b", SourceDir: "b", File: "b", MigrationType: types.MigrationTypeTenantMigration}
 	mdef3 := types.Migration{Name: "c", SourceDir: "c", File: "c", MigrationType: types.MigrationTypeTenantMigration}
@@ -99,29 +27,35 @@ func TestComputeMigrationsToApply(t *testing.T) {
 	mdef7 := types.Migration{Name: "g", SourceDir: "g", File: "g", MigrationType: types.MigrationTypeTenantScript}
 
 	diskMigrations := []types.Migration{mdef1, mdef2, mdef3, mdef4, mdef5, mdef6, mdef7}
-	dbMigrations := []types.DBMigration{{Migration: mdef1, Schema: "a", Created: graphql.Time{Time: time.Now()}}, {Migration: mdef2, Schema: "abc", Created: graphql.Time{Time: time.Now()}}, {Migration: mdef2, Schema: "def", Created: graphql.Time{Time: time.Now()}}, {Migration: mdef5, Schema: "e", Created: graphql.Time{Time: time.Now()}}, {Migration: mdef6, Schema: "f", Created: graphql.Time{Time: time.Now()}}, {Migration: mdef7, Schema: "abc", Created: graphql.Time{Time: time.Now()}}, {Migration: mdef7, Schema: "def", Created: graphql.Time{Time: time.Now()}}}
-
-	coordinator := &coordinator{
-		ctx:       context.TODO(),
-		connector: newMockedConnector(context.TODO(), nil),
-		loader:    newMockedDiskLoader(context.TODO(), nil),
-		notifier:  newMockedNotifier(context.TODO(), nil),
+	dbMigrations := []types.DBMigration{
+		{Migration: mdef1, Schema: "a", Created: graphql.Time{Time: time.Now()}},
+		{Migration: mdef2, Schema: "abc", Created: graphql.Time{Time: time.Now()}},
+		{Migration: mdef2, Schema: "def", Created: graphql.Time{Time: time.Now()}},
+		{Migration: mdef5, Schema: "e", Created: graphql.Time{Time: time.Now()}},
+		{Migration: mdef6, Schema: "f", Created: graphql.Time{Time: time.Now()}},
+		{Migration: mdef7, Schema: "abc", Created: graphql.Time{Time: time.Now()}},
+		{Migration: mdef7, Schema: "def", Created: graphql.Time{Time: time.Now()}},
 	}
-	migrations := coordinator.computeMigrationsToApply(diskMigrations, dbMigrations)
+	tenants := []types.Tenant{{Name: "abc"}, {Name: "def"}}
 
-	// that should be 5 now...
-	assert.Len(t, migrations, 5)
+	c := &coordinator{ctx: context.TODO()}
+	plan := c.computePlan(diskMigrations, dbMigrations, tenants)
 
-	// 2 migrations
-	assert.Equal(t, "c", migrations[0].File)
-	assert.Equal(t, "d", migrations[1].File)
-	// 3 scripts
-	assert.Equal(t, "e", migrations[2].File)
-	assert.Equal(t, "f", migrations[3].File)
-	assert.Equal(t, "g", migrations[4].File)
+	// 2 pending migrations (c for abc/def, d for d) + 3 scripts (e, f, g for abc/def)
+	assert.Len(t, plan, 5)
+	assert.Equal(t, "c", plan[0].Migration.File)
+	assert.Equal(t, []string{"abc", "def"}, plan[0].Schemas)
+	assert.Equal(t, "d", plan[1].Migration.File)
+	assert.Equal(t, []string{"d"}, plan[1].Schemas)
+	assert.Equal(t, "e", plan[2].Migration.File)
+	assert.Equal(t, []string{"e"}, plan[2].Schemas)
+	assert.Equal(t, "f", plan[3].Migration.File)
+	assert.Equal(t, []string{"f"}, plan[3].Schemas)
+	assert.Equal(t, "g", plan[4].Migration.File)
+	assert.Equal(t, []string{"abc", "def"}, plan[4].Schemas)
 }
 
-func TestComputeMigrationsToApplyDifferentTimestamps(t *testing.T) {
+func TestComputePlanDifferentTimestamps(t *testing.T) {
 	// use case:
 	// development done in parallel, 2 devs fork from main
 	// dev1 adds migrations on Monday
@@ -137,27 +71,71 @@ func TestComputeMigrationsToApplyDifferentTimestamps(t *testing.T) {
 
 	dev1 := types.Migration{Name: "20181119", SourceDir: "tenants", File: "tenants/20181119", MigrationType: types.MigrationTypeTenantMigration}
 	dev1p1 := types.Migration{Name: "201811190", SourceDir: "public", File: "public/201811190", MigrationType: types.MigrationTypeSingleMigration}
-	dev1p2 := types.Migration{Name: "20181191", SourceDir: "public", File: "public/201811191", MigrationType: types.MigrationTypeSingleMigration}
+	dev1p2 := types.Migration{Name: "20181191", SourceDir: "public", File: "public/20181191", MigrationType: types.MigrationTypeSingleMigration}
 
 	dev2 := types.Migration{Name: "20181120", SourceDir: "tenants", File: "tenants/20181120", MigrationType: types.MigrationTypeTenantMigration}
 	dev2p := types.Migration{Name: "20181120", SourceDir: "public", File: "public/20181120", MigrationType: types.MigrationTypeSingleMigration}
 
 	diskMigrations := []types.Migration{mdef1, mdef2, mdef3, dev1, dev1p1, dev1p2, dev2, dev2p}
-	dbMigrations := []types.DBMigration{{Migration: mdef1, Schema: "abc", Created: graphql.Time{Time: time.Now()}}, {Migration: mdef1, Schema: "def", Created: graphql.Time{Time: time.Now()}}, {Migration: mdef2, Schema: "public", Created: graphql.Time{Time: time.Now()}}, {Migration: mdef3, Schema: "public", Created: graphql.Time{Time: time.Now()}}, {Migration: dev2, Schema: "abc", Created: graphql.Time{Time: time.Now()}}, {Migration: dev2, Schema: "def", Created: graphql.Time{Time: time.Now()}}, {Migration: dev2p, Schema: "public", Created: graphql.Time{Time: time.Now()}}}
-
-	coordinator := &coordinator{
-		ctx:       context.TODO(),
-		connector: newMockedConnector(context.TODO(), nil),
-		loader:    newMockedDiskLoader(context.TODO(), nil),
-		notifier:  newMockedNotifier(context.TODO(), nil),
+	dbMigrations := []types.DBMigration{
+		{Migration: mdef1, Schema: "abc", Created: graphql.Time{Time: time.Now()}},
+		{Migration: mdef1, Schema: "def", Created: graphql.Time{Time: time.Now()}},
+		{Migration: mdef2, Schema: "public", Created: graphql.Time{Time: time.Now()}},
+		{Migration: mdef3, Schema: "public", Created: graphql.Time{Time: time.Now()}},
+		{Migration: dev2, Schema: "abc", Created: graphql.Time{Time: time.Now()}},
+		{Migration: dev2, Schema: "def", Created: graphql.Time{Time: time.Now()}},
+		{Migration: dev2p, Schema: "public", Created: graphql.Time{Time: time.Now()}},
 	}
-	migrations := coordinator.computeMigrationsToApply(diskMigrations, dbMigrations)
+	tenants := []types.Tenant{{Name: "abc"}, {Name: "def"}}
 
-	assert.Len(t, migrations, 3)
+	c := &coordinator{ctx: context.TODO()}
+	plan := c.computePlan(diskMigrations, dbMigrations, tenants)
 
-	assert.Equal(t, dev1.File, migrations[0].File)
-	assert.Equal(t, dev1p1.File, migrations[1].File)
-	assert.Equal(t, dev1p2.File, migrations[2].File)
+	assert.Len(t, plan, 3)
+	assert.Equal(t, dev1.File, plan[0].Migration.File)
+	assert.Equal(t, []string{"abc", "def"}, plan[0].Schemas)
+	assert.Equal(t, dev1p1.File, plan[1].Migration.File)
+	assert.Equal(t, []string{"public"}, plan[1].Schemas)
+	assert.Equal(t, dev1p2.File, plan[2].Migration.File)
+	assert.Equal(t, []string{"public"}, plan[2].Schemas)
+}
+
+func TestComputePlanLaggingAndPartiallyMigratedTenants(t *testing.T) {
+	t1 := types.Migration{Name: "001.sql", SourceDir: "tenants", File: "tenants/001.sql", MigrationType: types.MigrationTypeTenantMigration}
+	t2 := types.Migration{Name: "002.sql", SourceDir: "tenants", File: "tenants/002.sql", MigrationType: types.MigrationTypeTenantMigration}
+	t3 := types.Migration{Name: "003.sql", SourceDir: "tenants", File: "tenants/003.sql", MigrationType: types.MigrationTypeTenantMigration}
+
+	// abc has t1 and t2; def only has t1; xyz was inserted externally and has none
+	applied := []types.DBMigration{
+		{Migration: t1, Schema: "abc"},
+		{Migration: t2, Schema: "abc"},
+		{Migration: t1, Schema: "def"},
+	}
+	tenants := []types.Tenant{{Name: "abc"}, {Name: "def"}, {Name: "xyz"}}
+
+	c := &coordinator{ctx: context.TODO()}
+	plan := c.computePlan([]types.Migration{t1, t2, t3}, applied, tenants)
+
+	assert.Len(t, plan, 3)
+	assert.Equal(t, t1.File, plan[0].Migration.File)
+	assert.Equal(t, []string{"xyz"}, plan[0].Schemas)
+	assert.Equal(t, t2.File, plan[1].Migration.File)
+	assert.Equal(t, []string{"def", "xyz"}, plan[1].Schemas)
+	assert.Equal(t, t3.File, plan[2].Migration.File)
+	assert.Equal(t, []string{"abc", "def", "xyz"}, plan[2].Schemas)
+}
+
+func TestComputePlanZeroTenants(t *testing.T) {
+	s1 := types.Migration{Name: "001.sql", SourceDir: "ref", File: "ref/001.sql", MigrationType: types.MigrationTypeSingleMigration}
+	t1 := types.Migration{Name: "002.sql", SourceDir: "tenants", File: "tenants/002.sql", MigrationType: types.MigrationTypeTenantMigration}
+	ts1 := types.Migration{Name: "003.sql", SourceDir: "tenants-scripts", File: "tenants-scripts/003.sql", MigrationType: types.MigrationTypeTenantScript}
+
+	c := &coordinator{ctx: context.TODO()}
+	plan := c.computePlan([]types.Migration{s1, t1, ts1}, nil, []types.Tenant{})
+
+	assert.Len(t, plan, 1)
+	assert.Equal(t, s1.File, plan[0].Migration.File)
+	assert.Equal(t, []string{"ref"}, plan[0].Schemas)
 }
 
 func TestFilterTenantMigrations(t *testing.T) {
@@ -167,7 +145,7 @@ func TestFilterTenantMigrations(t *testing.T) {
 
 	dev1 := types.Migration{Name: "20181119", SourceDir: "tenants", File: "tenants/20181119", MigrationType: types.MigrationTypeTenantMigration}
 	dev1p1 := types.Migration{Name: "201811190", SourceDir: "public", File: "public/201811190", MigrationType: types.MigrationTypeSingleMigration}
-	dev1p2 := types.Migration{Name: "20181191", SourceDir: "public", File: "public/201811191", MigrationType: types.MigrationTypeSingleMigration}
+	dev1p2 := types.Migration{Name: "20181191", SourceDir: "public", File: "public/20181191", MigrationType: types.MigrationTypeSingleMigration}
 
 	dev2 := types.Migration{Name: "20181120", SourceDir: "tenants", File: "tenants/20181120", MigrationType: types.MigrationTypeTenantMigration}
 	dev2p := types.Migration{Name: "20181120", SourceDir: "public", File: "public/20181120", MigrationType: types.MigrationTypeSingleMigration}
@@ -195,30 +173,6 @@ func TestFilterTenantMigrations(t *testing.T) {
 	assert.Equal(t, types.MigrationTypeTenantMigration, migrations[2].MigrationType)
 	assert.Equal(t, script.File, migrations[3].File)
 	assert.Equal(t, types.MigrationTypeTenantScript, migrations[3].MigrationType)
-}
-
-func TestIntersect(t *testing.T) {
-	mdef1 := types.Migration{Name: "20181111", SourceDir: "tenants", File: "tenants/20181111", MigrationType: types.MigrationTypeTenantMigration}
-	mdef2 := types.Migration{Name: "20181111", SourceDir: "public", File: "public/20181111", MigrationType: types.MigrationTypeSingleMigration}
-	mdef3 := types.Migration{Name: "20181112", SourceDir: "public", File: "public/20181112", MigrationType: types.MigrationTypeSingleMigration}
-
-	dev1 := types.Migration{Name: "20181119", SourceDir: "tenants", File: "tenants/20181119", MigrationType: types.MigrationTypeTenantMigration}
-	dev1p1 := types.Migration{Name: "201811190", SourceDir: "public", File: "public/201811190", MigrationType: types.MigrationTypeSingleMigration}
-	dev1p2 := types.Migration{Name: "20181191", SourceDir: "public", File: "public/201811191", MigrationType: types.MigrationTypeSingleMigration}
-
-	dev2 := types.Migration{Name: "20181120", SourceDir: "tenants", File: "tenants/20181120", MigrationType: types.MigrationTypeTenantMigration}
-	dev2p := types.Migration{Name: "20181120", SourceDir: "public", File: "public/20181120", MigrationType: types.MigrationTypeSingleMigration}
-
-	diskMigrations := []types.Migration{mdef1, mdef2, mdef3, dev1, dev1p1, dev1p2, dev2, dev2p}
-	dbMigrations := []types.Migration{mdef1, mdef2, mdef3, dev2, dev2p}
-
-	coordinator := &coordinator{}
-	intersect := coordinator.intersect(diskMigrations, dbMigrations)
-	assert.Len(t, intersect, 5)
-	for i := range intersect {
-		assert.Equal(t, intersect[i].source, intersect[i].applied)
-		assert.Equal(t, intersect[i].source, dbMigrations[i])
-	}
 }
 
 func TestVerifySourceMigrationsCheckSumsOK(t *testing.T) {
@@ -445,6 +399,14 @@ func (m *lockTrackingConnector) CreateVersion(versionName string, action types.A
 	return m.mockedConnector.CreateVersion(versionName, action, migrations, dryRun)
 }
 
+func (m *lockTrackingConnector) CreateVersionWithPlan(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version) {
+	m.record("CreateVersion")
+	if m.panicOnCreateVer {
+		panic("boom in CreateVersion")
+	}
+	return m.mockedConnector.CreateVersionWithPlan(versionName, action, plan, totalTenants, dryRun)
+}
+
 func (m *lockTrackingConnector) CreateTenant(tenant string, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
 	m.record("CreateTenant")
 	if m.panicOnCreateTenant {
@@ -614,9 +576,9 @@ func (c *sharedInMemoryConnector) GetAppliedMigrations() []types.DBMigration {
 	return out
 }
 
-func (c *sharedInMemoryConnector) CreateVersion(versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
-	if len(migrations) == 0 {
-		return &types.Summary{}, nil
+func (c *sharedInMemoryConnector) CreateVersionWithPlan(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version) {
+	if len(plan) == 0 {
+		return &types.Summary{Tenants: totalTenants}, nil
 	}
 	// Simulate work while holding the DB lock so concurrent callers contend on the lock
 	time.Sleep(15 * time.Millisecond)
@@ -624,10 +586,14 @@ func (c *sharedInMemoryConnector) CreateVersion(versionName string, action types
 	c.store.stateMu.Lock()
 	defer c.store.stateMu.Unlock()
 	c.store.nextID++
-	for _, m := range migrations {
-		c.store.applied = append(c.store.applied, types.DBMigration{Migration: m, Schema: m.SourceDir})
+	total := int32(0)
+	for _, pm := range plan {
+		for _, schema := range pm.Schemas {
+			c.store.applied = append(c.store.applied, types.DBMigration{Migration: pm.Migration, Schema: schema})
+			total++
+		}
 	}
-	return &types.Summary{MigrationsGrandTotal: int32(len(migrations))}, &types.Version{ID: c.store.nextID, Name: versionName}
+	return &types.Summary{Tenants: totalTenants, MigrationsGrandTotal: total}, &types.Version{ID: c.store.nextID, Name: versionName}
 }
 
 func TestConcurrentCreateVersionAppliesEachMigrationOnce(t *testing.T) {
@@ -666,8 +632,8 @@ func TestConcurrentCreateVersionAppliesEachMigrationOnce(t *testing.T) {
 	wg.Wait()
 
 	assert.Equal(t, int32(1), versionsCreated)
-	// mockedDiskLoader has 5 migrations; each must be applied exactly once across all 10 concurrent calls
-	assert.Len(t, store.applied, 5)
+	// mockedDiskLoader has 4 single migrations + 1 tenant migration * 3 tenants (a, b, c) = 7 applied records total
+	assert.Len(t, store.applied, 7)
 }
 
 type dynamicLoader struct {
@@ -684,15 +650,24 @@ func (l *dynamicLoader) HealthCheck() error {
 
 type recordingInMemoryConnector struct {
 	mockedConnector
+	tenants           []types.Tenant
 	applied           []types.DBMigration
 	lastAction        types.Action
 	lastDryRun        bool
 	lastMigrations    []types.Migration
+	lastPlan          []types.PlannedMigration
 	createVerCalls    int
 	createTenantCalls int
 	lockAcquired      int
 	lockReleased      int
 	nextID            int32
+}
+
+func (c *recordingInMemoryConnector) GetTenants() []types.Tenant {
+	if c.tenants != nil {
+		return c.tenants
+	}
+	return c.mockedConnector.GetTenants()
 }
 
 func (c *recordingInMemoryConnector) AcquireLock() error {
@@ -711,24 +686,32 @@ func (c *recordingInMemoryConnector) GetAppliedMigrations() []types.DBMigration 
 	return out
 }
 
-func (c *recordingInMemoryConnector) CreateVersion(versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
+func (c *recordingInMemoryConnector) CreateVersionWithPlan(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version) {
 	c.createVerCalls++
 	c.lastAction = action
 	c.lastDryRun = dryRun
-	c.lastMigrations = append([]types.Migration(nil), migrations...)
-	if len(migrations) == 0 {
-		return &types.Summary{}, nil
+	c.lastPlan = append([]types.PlannedMigration(nil), plan...)
+	c.lastMigrations = make([]types.Migration, 0, len(plan))
+	for _, pm := range plan {
+		c.lastMigrations = append(c.lastMigrations, pm.Migration)
+	}
+	if len(plan) == 0 {
+		return &types.Summary{Tenants: totalTenants}, nil
 	}
 	c.nextID++
 	ver := &types.Version{ID: c.nextID, Name: versionName}
-	for _, m := range migrations {
-		dbm := types.DBMigration{Migration: m, Schema: m.SourceDir}
-		ver.DBMigrations = append(ver.DBMigrations, dbm)
-		if !dryRun {
-			c.applied = append(c.applied, dbm)
+	total := int32(0)
+	for _, pm := range plan {
+		for _, schema := range pm.Schemas {
+			dbm := types.DBMigration{Migration: pm.Migration, Schema: schema}
+			ver.DBMigrations = append(ver.DBMigrations, dbm)
+			if !dryRun {
+				c.applied = append(c.applied, dbm)
+			}
+			total++
 		}
 	}
-	return &types.Summary{VersionID: ver.ID, MigrationsGrandTotal: int32(len(migrations))}, ver
+	return &types.Summary{VersionID: ver.ID, Tenants: totalTenants, MigrationsGrandTotal: total}, ver
 }
 
 func (c *recordingInMemoryConnector) CreateTenant(tenant string, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
@@ -997,4 +980,64 @@ func TestCreateVersionRepairLifecycle(t *testing.T) {
 	valid, offending = c.VerifySourceMigrationsCheckSums()
 	assert.False(t, valid)
 	assert.Equal(t, []types.Migration{m1EditedAgain}, offending)
+}
+
+func TestCreateVersionLaggingTenantCatchUpAndRepairIsolation(t *testing.T) {
+	t1 := types.Migration{Name: "001.sql", SourceDir: "tenants", File: "tenants/001.sql", MigrationType: types.MigrationTypeTenantMigration, Contents: "t1", CheckSum: "sha-t1"}
+	t2 := types.Migration{Name: "002.sql", SourceDir: "tenants", File: "tenants/002.sql", MigrationType: types.MigrationTypeTenantMigration, Contents: "t2", CheckSum: "sha-t2"}
+
+	// abc and def already applied t1; xyz was inserted externally and has none
+	conn := &recordingInMemoryConnector{
+		tenants: []types.Tenant{{Name: "abc"}, {Name: "def"}, {Name: "xyz"}},
+		applied: []types.DBMigration{
+			{Migration: t1, Schema: "abc"},
+			{Migration: t1, Schema: "def"},
+		},
+	}
+
+	// Edit t1 checksum before xyz catches up
+	t1Edited := t1
+	t1Edited.Contents = "t1 -- edited"
+	t1Edited.CheckSum = "sha-t1-edited"
+
+	ldr := &dynamicLoader{migrations: []types.Migration{t1Edited, t2}}
+
+	c := New(
+		context.TODO(),
+		&config.Config{},
+		newNoopMetrics(),
+		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) loader.Loader { return ldr },
+		newMockedNotifier,
+	)
+	defer c.Dispose()
+
+	// 1. Repair must only repair abc & def (where t1 was actually applied), NOT xyz!
+	repairRes := c.CreateVersion("repair-t1", types.ActionRepair, false)
+	assert.NotNil(t, repairRes.Version)
+	assert.Len(t, conn.lastPlan, 1)
+	assert.Equal(t, t1Edited.File, conn.lastPlan[0].Migration.File)
+	assert.Equal(t, []string{"abc", "def"}, conn.lastPlan[0].Schemas)
+
+	// 2. Next Apply applies t1 (edited) ONLY to xyz, and t2 to abc, def, xyz!
+	applyRes := c.CreateVersion("catchup-apply", types.ActionApply, false)
+	assert.NotNil(t, applyRes.Version)
+	assert.Len(t, conn.lastPlan, 2)
+	assert.Equal(t, t1Edited.File, conn.lastPlan[0].Migration.File)
+	assert.Equal(t, []string{"xyz"}, conn.lastPlan[0].Schemas)
+	assert.Equal(t, t2.File, conn.lastPlan[1].Migration.File)
+	assert.Equal(t, []string{"abc", "def", "xyz"}, conn.lastPlan[1].Schemas)
+
+	// 3. Another external pre-populated tenant "legacy" added -> Sync records ONLY missing rows for "legacy"
+	conn.tenants = append(conn.tenants, types.Tenant{Name: "legacy"})
+	syncRes := c.CreateVersion("sync-legacy", types.ActionSync, false)
+	assert.NotNil(t, syncRes.Version)
+	assert.Equal(t, types.ActionSync, conn.lastAction)
+	assert.Len(t, conn.lastPlan, 2)
+	assert.Equal(t, []string{"legacy"}, conn.lastPlan[0].Schemas)
+	assert.Equal(t, []string{"legacy"}, conn.lastPlan[1].Schemas)
+
+	// 4. Subsequent Apply is now a no-op
+	noopRes := c.CreateVersion("noop", types.ActionApply, false)
+	assert.Nil(t, noopRes.Version)
 }
