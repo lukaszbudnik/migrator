@@ -1,32 +1,114 @@
 name: Automerge
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ["Build"]
+    types: [completed]
 
 permissions:
   contents: write
   pull-requests: write
 
 jobs:
-  automerge:
+  automerge-owner:
+    name: Automerge (Owner PR)
     runs-on: ubuntu-latest
-    if: ${{ github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' }}
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.actor == 'lukaszbudnik' &&
+      github.event.pull_request.user.login == 'lukaszbudnik' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
     steps:
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@v3
-        with:
-          github-token: "${{ secrets.GITHUB_TOKEN }}"
-
-      - name: Approve and enable auto-merge for minor and patch updates
-        if: >-
-          steps.metadata.outputs.package-ecosystem != 'github-actions' &&
-          (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-           steps.metadata.outputs.update-type == 'version-update:semver-minor')
-        run: |
-          gh pr review --approve "$PR_URL"
-          gh pr merge --auto --merge "$PR_URL"
+      - name: Enable auto-merge for non-workflow owner PRs
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh pr view "$PR_URL" --json files --jq '[.files[].path | startswith(".github/workflows/")] | any' | grep -qx 'true'; then
+            echo "Skipping auto-merge: PR modifies .github/workflows/* (GITHUB_TOKEN lacks workflows permission)."
+            exit 0
+          fi
+
+          if [ "$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')" = "true" ]; then
+            echo "Auto-merge is already enabled."
+            exit 0
+          fi
+
+          if [ "$(gh pr view "$PR_URL" --json mergeStateStatus --jq '.mergeStateStatus')" = "CLEAN" ]; then
+            gh pr merge --merge "$PR_URL"
+          else
+            gh pr merge --auto --merge "$PR_URL"
+          fi
+
+  automerge-dependabot:
+    name: Automerge (Dependabot PR)
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
+    steps:
+      - name: Approve and enable auto-merge for minor and patch non-workflow Dependabot PRs
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PR_JSON=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$HEAD_BRANCH&base=main")
+          PR_COUNT=$(echo "$PR_JSON" | jq 'length')
+          if [ "$PR_COUNT" -ne 1 ]; then
+            echo "Expected 1 open PR for branch $HEAD_BRANCH, found $PR_COUNT; skipping."
+            exit 0
+          fi
+
+          PR_NUMBER=$(echo "$PR_JSON" | jq -r '.[0].number')
+          PR_URL=$(echo "$PR_JSON" | jq -r '.[0].html_url')
+          PR_AUTHOR=$(echo "$PR_JSON" | jq -r '.[0].user.login')
+          PR_SHA=$(echo "$PR_JSON" | jq -r '.[0].head.sha')
+          PR_DRAFT=$(echo "$PR_JSON" | jq -r '.[0].draft')
+
+          if [ "$PR_AUTHOR" != "dependabot[bot]" ] || [ "$PR_SHA" != "$HEAD_SHA" ] || [ "$PR_DRAFT" = "true" ]; then
+            echo "Guard check failed (author=$PR_AUTHOR, draft=$PR_DRAFT); skipping."
+            exit 0
+          fi
+
+          if gh pr view "$PR_URL" --json files --jq '[.files[].path | startswith(".github/workflows/")] | any' | grep -qx 'true'; then
+            echo "Skipping auto-merge: Dependabot PR modifies .github/workflows/*."
+            exit 0
+          fi
+
+          COMMIT_MSGS=$(gh api "repos/$REPO/pulls/$PR_NUMBER/commits" --jq '.[].commit.message')
+          UPDATE_TYPES=$(echo "$COMMIT_MSGS" | grep -E '^[[:space:]]*update-type:' | awk '{print $2}' | sort -u || true)
+          if [ -z "$UPDATE_TYPES" ]; then
+            echo "No Dependabot update-type metadata found in commits; skipping."
+            exit 0
+          fi
+
+          echo "Detected update types: $UPDATE_TYPES"
+          while IFS= read -r ut; do
+            if [ "$ut" != "version-update:semver-patch" ] && [ "$ut" != "version-update:semver-minor" ]; then
+              echo "Skipping auto-merge for non-minor/patch update type: $ut"
+              exit 0
+            fi
+          done <<< "$UPDATE_TYPES"
+
+          gh pr review --approve "$PR_URL"
+
+          if [ "$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')" = "true" ]; then
+            echo "Auto-merge is already enabled."
+            exit 0
+          fi
+
+          if [ "$(gh pr view "$PR_URL" --json mergeStateStatus --jq '.mergeStateStatus')" = "CLEAN" ]; then
+            gh pr merge --merge "$PR_URL"
+          else
+            gh pr merge --auto --merge "$PR_URL"
+          fi
