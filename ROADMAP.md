@@ -28,10 +28,10 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] Comparison table present and factually verified.
 - [x] No duplicated sections; README noticeably shorter above the fold. *(optional `docs/` split tracked in backlog B16)*
 
-### 0.2 Refresh benchmarks ⏸️ (parked)
+### 0.2 Refresh benchmarks ✅
 
-- Re-run against current Flyway / Liquibase (and optionally Atlas, golang-migrate) versions.
-- Document hardware, versions, and methodology; make scripts reproducible (Docker-based).
+- [x] Re-run against current Flyway (`13.13.0`), Liquibase (`5.0.4`), Atlas (`v1.4.3`), and golang-migrate (`v4.20.1`) versions on PostgreSQL `17.12`.
+- [x] Document hardware, versions, caveats, and methodology in [PERFORMANCE.md](PERFORMANCE.md); provide 100% Docker-based reproducible benchmark runner (`test/performance/run-benchmarks.sh`).
 
 ---
 
@@ -246,3 +246,4 @@ These two are tightly connected and should be designed together.
 | 2026-11-28 | 1.3 | Implemented per-`(file, schema)` migration tracking via `PlannedMigration` & `CreateVersionWithPlan`, per-tenant `Apply`/`Sync`/`Repair`, added unit & 4-DB lagging-tenant integration tests, documented enterprise DBA runbook and upgrade path, and removed retired Go Report Card badge | `feat/per-tenant-tracking` |
 | 2026-11-28 | 1.4 | Fixed `init()` to execute DDL on `tx.Exec` with guaranteed `tx.Rollback()` on failure, added double-checked DB locking for safe parallel first-start without blocking steady-state `/health` probes, fixed `GetTenantSelect()` check in `init()`, and added unit & parallel cold-start integration tests | `fix/init-transaction` |
 | 2026-11-28 | CI | Switched Dependabot to monthly grouped updates (AWS SDK, Azure SDK, Go deps, Actions), replaced legacy automerge action with native `dependabot/fetch-metadata` + `gh pr merge --auto`, and promoted GCS loader (`gs://`) to Phase 4.1 | `ci/dependabot-automerge` |
+| 2026-12-03 | 0.2 | Replaced legacy local benchmark scripts with 100% Dockerized benchmark runner (`test/performance/run-benchmarks.sh`), re-ran single-schema (10k+10k), multi-tenant comparison (100×10+10), and migrator scale (200k/250k) suites against Flyway 13.13.0, Liquibase 5.0.4, Atlas v1.4.3, and golang-migrate v4.20.1 on PostgreSQL 17.12, and refreshed `PERFORMANCE.md` and `README.md` | `perf/refresh-benchmarks` |
