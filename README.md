@@ -34,7 +34,7 @@ migrator makes tenants a first-class concept:
 - **📡 Service, not just a CLI**: a GraphQL API to apply migrations, inspect versions, and query source and applied migrations, with built-in Prometheus metrics, health checks, and webhook notifications.
 - **☁️ Cloud-native sources**: read migrations from a local disk, AWS S3, or Azure Blob Storage.
 - **🔁 Easy adoption**: `Sync` existing migrations from a legacy framework and switch without re-running anything.
-- **🚀 Fast and lightweight**: a single Go binary in a 30MB image. It applies 10k migrations in ~30s, see [PERFORMANCE.md](PERFORMANCE.md).
+- **🚀 Fast and lightweight**: a single Go binary in a 30MB image. Applies 10k migrations in ~3s and 100 tenants × 10 migrations in ~0.2s on PostgreSQL 17, see [PERFORMANCE.md](PERFORMANCE.md).
 - **🆓 Apache 2.0**: fully open source, no paid tier.
 
 ## ⚖️ How it compares
@@ -923,7 +923,7 @@ In-depth tutorials:
 
 ## ⚡ Performance
 
-migrator is a single Go binary with a small memory footprint. In benchmarks it applied 10k migrations roughly 10-35x faster than Flyway and Liquibase while using a fraction of the memory, and it handles multi-tenant runs of 20k-50k migrations per version. The benchmarks were last run in 2021, so treat them as indicative. See [PERFORMANCE.md](PERFORMANCE.md) for details and scripts to reproduce them.
+migrator is a single Go binary with a small memory footprint. In reproducible Docker benchmarks (PostgreSQL 17.12, Apple M4, 2026), it applied 10k single-schema migrations in **3.1s** (3–71× faster than golang-migrate, Liquibase 5, Atlas, and Flyway 13), rolled out 100 tenants × 10 migrations in **0.21s** (13–500× faster than looping single-schema CLIs), and sustained ~5,000 migrations/second across 250k multi-tenant migrations. See [PERFORMANCE.md](PERFORMANCE.md) for full methodology, caveats, and one-command Docker reproduction scripts.
 
 ## 🗺️ Roadmap
 
