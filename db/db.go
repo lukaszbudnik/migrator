@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/graph-gophers/graphql-go"
@@ -71,6 +72,7 @@ const (
 	defaultLockRetryInterval  = 50 * time.Millisecond
 	defaultLockReleaseTimeout = 5 * time.Second
 	defaultMongoLockTTL       = 30 * time.Second
+	metadataUpgradeColumns    = 3 // migrator_versions.status, migrator_migrations.status, migrator_migrations.error
 )
 
 // connect opens and verifies a database connection pool if not yet connected
@@ -105,10 +107,11 @@ func (bc *baseConnector) isMetadataReady() (bool, error) {
 		return false, nil
 	}
 	includeTenants := bc.config.GetTenantSelect() == ""
-	expectedCount := 2
+	expectedTables := 2
 	if includeTenants {
-		expectedCount = 3
+		expectedTables = 3
 	}
+	expectedCount := expectedTables + metadataUpgradeColumns
 	var count int
 	if err := bc.db.QueryRow(bc.dialect.GetCheckInitTablesSQL(includeTenants)).Scan(&count); err != nil {
 		return false, err
@@ -116,7 +119,7 @@ func (bc *baseConnector) isMetadataReady() (bool, error) {
 	return count >= expectedCount, nil
 }
 
-// init initialises migrator by making sure proper schema/table are created
+// init initialises migrator by making sure proper schema/table and metadata columns are created
 func (bc *baseConnector) init() error {
 	if bc.initialised {
 		return nil
@@ -125,8 +128,8 @@ func (bc *baseConnector) init() error {
 		return err
 	}
 
-	// Fast path: if all metadata tables already exist, mark initialised without acquiring the DB lock
-	// or running DDL, so read-only calls (/health, versions, tenants) never block behind an active migration.
+	// Fast path: if all metadata tables and upgrade columns already exist, mark initialised without acquiring the DB lock
+	// or running DDL, so read-only calls (/health, versions, tenants, pending, status) never block behind an active migration.
 	if bc.dialect != nil {
 		ready, err := bc.isMetadataReady()
 		if err != nil {
@@ -138,7 +141,7 @@ func (bc *baseConnector) init() error {
 		}
 	}
 
-	// Slow path (first startup or upgrade): serialize metadata initialisation under the DB lock.
+	// Slow path (first startup or seamless schema upgrade): serialize metadata initialisation under the DB lock.
 	if bc.dialect != nil && !bc.hasLock() {
 		if err := bc.AcquireLock(); err != nil {
 			return fmt.Errorf("could not acquire lock for initialisation: %v", err)
@@ -206,6 +209,13 @@ func (bc *baseConnector) initMetadataInTx() error {
 		createTenantsTable := bc.dialect.GetCreateTenantsTableSQL()
 		if _, err := tx.Exec(createTenantsTable); err != nil {
 			return fmt.Errorf("could not create default tenants table: %v", err)
+		}
+	}
+
+	// seamlessly upgrade pre-1.5 metadata tables with status and error columns
+	for _, upgradeSQL := range bc.dialect.GetUpgradeMetadataSQL() {
+		if _, err := tx.Exec(upgradeSQL); err != nil {
+			return fmt.Errorf("could not upgrade migrator metadata tables: %v", err)
 		}
 	}
 
@@ -411,8 +421,6 @@ func (bc *baseConnector) GetVersionByID(ID int32) (*types.Version, error) {
 	}
 	defer rows.Close()
 
-	// readVersions is generic and returns a slice of Version objects
-	// we are querying by ID and are interested in only the first one
 	versions := bc.readVersions(rows)
 
 	if len(versions) == 0 {
@@ -431,8 +439,6 @@ func (bc *baseConnector) getVersionByIDInTx(tx *sql.Tx, ID int32) *types.Version
 	}
 	defer rows.Close()
 
-	// readVersions is generic and returns a slice of Version objects
-	// we are querying by ID and are interested in only the first one
 	versions := bc.readVersions(rows)
 
 	// when running in transaction version must be found
@@ -451,36 +457,60 @@ func (bc *baseConnector) readVersions(rows *sql.Rows) []types.Version {
 		var (
 			vid           int64
 			vname         string
+			vstatus       sql.NullString
 			vcreated      time.Time
-			mid           int64
-			name          string
-			sourceDir     string
-			filename      string
-			migrationType types.MigrationType
-			schema        string
-			created       time.Time
-			contents      string
-			checksum      string
+			mid           sql.NullInt64
+			name          sql.NullString
+			sourceDir     sql.NullString
+			filename      sql.NullString
+			migrationType sql.NullInt64
+			schema        sql.NullString
+			created       sql.NullTime
+			contents      sql.NullString
+			checksum      sql.NullString
+			mstatus       sql.NullString
+			merror        sql.NullString
 		)
 
-		if err := rows.Scan(&vid, &vname, &vcreated, &mid, &name, &sourceDir, &filename, &migrationType, &schema, &created, &contents, &checksum); err != nil {
+		if err := rows.Scan(&vid, &vname, &vstatus, &vcreated, &mid, &name, &sourceDir, &filename, &migrationType, &schema, &created, &contents, &checksum, &mstatus, &merror); err != nil {
 			panic(fmt.Sprintf("Could not read versions: %v", err))
 		}
 		if versionsMap[vid] == nil {
-			version := types.Version{ID: int32(vid), Name: vname, Created: graphql.Time{Time: vcreated}}
+			version := types.Version{
+				ID:           int32(vid),
+				Name:         vname,
+				Status:       types.NormalizeVersionStatus(vstatus.String),
+				Created:      graphql.Time{Time: vcreated},
+				DBMigrations: []types.DBMigration{},
+			}
 			versionsMap[vid] = &version
 		}
 
 		version := versionsMap[vid]
-		migration := types.Migration{Name: name, SourceDir: sourceDir, File: filename, MigrationType: migrationType, Contents: contents, CheckSum: checksum}
-		version.DBMigrations = append(version.DBMigrations, types.DBMigration{Migration: migration, ID: int32(mid), Schema: schema, Created: graphql.Time{Time: created}})
+		if mid.Valid {
+			migration := types.Migration{
+				Name:          name.String,
+				SourceDir:     sourceDir.String,
+				File:          filename.String,
+				MigrationType: types.MigrationType(migrationType.Int64),
+				Contents:      contents.String,
+				CheckSum:      checksum.String,
+			}
+			version.DBMigrations = append(version.DBMigrations, types.DBMigration{
+				Migration: migration,
+				ID:        int32(mid.Int64),
+				VersionID: int32(vid),
+				Schema:    schema.String,
+				Status:    types.NormalizeMigrationStatus(mstatus.String),
+				Error:     merror.String,
+				Created:   graphql.Time{Time: created.Time},
+			})
+		}
 	}
 
-	// map to versions
 	for _, v := range versionsMap {
 		versions = append(versions, *v)
 	}
-	// since we used map above sort by version
 	sort.Slice(versions, func(i, j int) bool {
 		return versions[i].ID > versions[j].ID
 	})
@@ -504,6 +534,7 @@ func (bc *baseConnector) GetDBMigrationByID(ID int32) (*types.DBMigration, error
 
 	var (
 		id            int64
+		versionID     sql.NullInt64
 		name          string
 		sourceDir     string
 		filename      string
@@ -512,17 +543,27 @@ func (bc *baseConnector) GetDBMigrationByID(ID int32) (*types.DBMigration, error
 		created       time.Time
 		contents      string
 		checksum      string
+		status        sql.NullString
+		errMsg        sql.NullString
 	)
-	if err = rows.Scan(&id, &name, &sourceDir, &filename, &migrationType, &schema, &created, &contents, &checksum); err != nil {
+	if err = rows.Scan(&id, &versionID, &name, &sourceDir, &filename, &migrationType, &schema, &created, &contents, &checksum, &status, &errMsg); err != nil {
 		panic(fmt.Sprintf("Could not read DB migration: %v", err.Error()))
 	}
 	m := types.Migration{Name: name, SourceDir: sourceDir, File: filename, MigrationType: migrationType, Contents: contents, CheckSum: checksum}
-	db := types.DBMigration{Migration: m, ID: int32(id), Schema: schema, Created: graphql.Time{Time: created}}
+	dbm := types.DBMigration{
+		Migration: m,
+		ID:        int32(id),
+		VersionID: int32(versionID.Int64),
+		Schema:    schema,
+		Status:    types.NormalizeMigrationStatus(status.String),
+		Error:     errMsg.String,
+		Created:   graphql.Time{Time: created},
+	}
 
-	return &db, nil
+	return &dbm, nil
 }
 
-// GetAppliedMigrations returns a list of all applied DB migrations
+// GetAppliedMigrations returns a list of all successfully applied DB migrations (excluding failed rows)
 func (bc *baseConnector) GetAppliedMigrations() []types.DBMigration {
 	bc.initOrPanic()
 
@@ -538,6 +579,8 @@ func (bc *baseConnector) GetAppliedMigrations() []types.DBMigration {
 
 	for rows.Next() {
 		var (
+			id            int64
+			versionID     sql.NullInt64
 			name          string
 			sourceDir     string
 			filename      string
@@ -546,12 +589,22 @@ func (bc *baseConnector) GetAppliedMigrations() []types.DBMigration {
 			created       time.Time
 			contents      string
 			checksum      string
+			status        sql.NullString
+			errMsg        sql.NullString
 		)
-		if err = rows.Scan(&name, &sourceDir, &filename, &migrationType, &schema, &created, &contents, &checksum); err != nil {
+		if err = rows.Scan(&id, &versionID, &name, &sourceDir, &filename, &migrationType, &schema, &created, &contents, &checksum, &status, &errMsg); err != nil {
 			panic(fmt.Sprintf("Could not read DB migration: %v", err.Error()))
 		}
 		mdef := types.Migration{Name: name, SourceDir: sourceDir, File: filename, MigrationType: migrationType, Contents: contents, CheckSum: checksum}
-		dbMigrations = append(dbMigrations, types.DBMigration{Migration: mdef, Schema: schema, Created: graphql.Time{Time: created}})
+		dbMigrations = append(dbMigrations, types.DBMigration{
+			Migration: mdef,
+			ID:        int32(id),
+			VersionID: int32(versionID.Int64),
+			Schema:    schema,
+			Status:    types.NormalizeMigrationStatus(status.String),
+			Error:     errMsg.String,
+			Created:   graphql.Time{Time: created},
+		})
 	}
 	return dbMigrations
 }
@@ -583,10 +636,123 @@ func hasPlannedWork(plan []types.PlannedMigration) bool {
 	return false
 }
 
+type plannedItem struct {
+	planIdx   int
+	migration types.Migration
+}
+
+type schemaTask struct {
+	schema string
+	items  []plannedItem
+}
+
+// splitPlanIntoSchemaTasks groups planned migrations by schema while preserving deterministic
+// schema discovery order and exact source file ordering per schema.
+func splitPlanIntoSchemaTasks(plan []types.PlannedMigration) ([]schemaTask, []schemaTask) {
+	singleIndex := map[string]int{}
+	tenantIndex := map[string]int{}
+	var singleTasks []schemaTask
+	var tenantTasks []schemaTask
+
+	for planIdx, pm := range plan {
+		if len(pm.Schemas) == 0 {
+			continue
+		}
+		item := plannedItem{planIdx: planIdx, migration: pm.Migration}
+		isTenant := pm.Migration.MigrationType == types.MigrationTypeTenantMigration || pm.Migration.MigrationType == types.MigrationTypeTenantScript
+		for _, schema := range pm.Schemas {
+			if isTenant {
+				idx, exists := tenantIndex[schema]
+				if !exists {
+					idx = len(tenantTasks)
+					tenantIndex[schema] = idx
+					tenantTasks = append(tenantTasks, schemaTask{schema: schema})
+				}
+				tenantTasks[idx].items = append(tenantTasks[idx].items, item)
+			} else {
+				idx, exists := singleIndex[schema]
+				if !exists {
+					idx = len(singleTasks)
+					singleIndex[schema] = idx
+					singleTasks = append(singleTasks, schemaTask{schema: schema})
+				}
+				singleTasks[idx].items = append(singleTasks[idx].items, item)
+			}
+		}
+	}
+	return singleTasks, tenantTasks
+}
+
+func computeFinalVersionStatus(appliedTotal int32, failedCount int32) types.VersionStatus {
+	if failedCount == 0 {
+		return types.VersionStatusCompleted
+	}
+	if appliedTotal > 0 {
+		return types.VersionStatusPartial
+	}
+	return types.VersionStatusFailed
+}
+
+func buildDryRunResults(versionName string, totalTenants int32, plan []types.PlannedMigration) (*types.Summary, *types.Version) {
+	now := time.Now()
+	summary := &types.Summary{
+		Status:    types.VersionStatusCompleted,
+		StartedAt: graphql.Time{Time: now},
+		Tenants:   totalTenants,
+	}
+	version := &types.Version{
+		Name:         versionName,
+		Status:       types.VersionStatusCompleted,
+		Created:      graphql.Time{Time: now},
+		DBMigrations: []types.DBMigration{},
+	}
+
+	var syntheticID int32 = 1
+	for _, pm := range plan {
+		if len(pm.Schemas) == 0 {
+			continue
+		}
+		m := pm.Migration
+		for _, s := range pm.Schemas {
+			version.DBMigrations = append(version.DBMigrations, types.DBMigration{
+				Migration: m,
+				ID:        syntheticID,
+				Schema:    s,
+				Status:    types.MigrationStatusApplied,
+				Created:   graphql.Time{Time: now},
+			})
+			syntheticID++
+		}
+		switch m.MigrationType {
+		case types.MigrationTypeSingleMigration:
+			summary.SingleMigrations++
+		case types.MigrationTypeSingleScript:
+			summary.SingleScripts++
+		case types.MigrationTypeTenantMigration:
+			summary.TenantMigrations++
+			summary.TenantMigrationsTotal += int32(len(pm.Schemas))
+		case types.MigrationTypeTenantScript:
+			summary.TenantScripts++
+			summary.TenantScriptsTotal += int32(len(pm.Schemas))
+		}
+	}
+	summary.MigrationsGrandTotal = summary.SingleMigrations + summary.TenantMigrationsTotal
+	summary.ScriptsGrandTotal = summary.SingleScripts + summary.TenantScriptsTotal
+	summary.Duration = time.Since(now).Seconds()
+	return summary, version
+}
+
+type migrationExecFailure struct {
+	migration types.Migration
+	schema    string
+	err       error
+}
+
 // CreateVersion creates new DB version and applies passed migrations across all tenants
 func (bc *baseConnector) CreateVersion(versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
 	if len(migrations) == 0 {
 		return &types.Summary{
+			Status:    types.VersionStatusCompleted,
 			StartedAt: graphql.Time{Time: time.Now()},
 			Duration:  0,
 		}, nil
@@ -601,6 +767,7 @@ func (bc *baseConnector) CreateVersion(versionName string, action types.Action, 
 func (bc *baseConnector) CreateVersionWithPlan(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version) {
 	if !hasPlannedWork(plan) {
 		return &types.Summary{
+			Status:    types.VersionStatusCompleted,
 			StartedAt: graphql.Time{Time: time.Now()},
 			Duration:  0,
 			Tenants:   totalTenants,
@@ -609,34 +776,382 @@ func (bc *baseConnector) CreateVersionWithPlan(versionName string, action types.
 
 	bc.initOrPanic()
 
+	mode := bc.config.GetTransactionMode()
+	if mode == config.TransactionModeVersion {
+		if bc.config.GetTenantConcurrency() > 1 {
+			common.LogWarn(bc.ctx, "tenantConcurrency=%d is ignored when transactionMode=version; use transactionMode=tenant or migration for parallel tenant execution", bc.config.GetTenantConcurrency())
+		}
+		return bc.createVersionSingleTx(versionName, action, plan, totalTenants, dryRun)
+	}
+
+	if dryRun {
+		common.LogInfo(bc.ctx, "Running in dry-run mode (transactionMode=%s), skipping DB execution", mode)
+		return buildDryRunResults(versionName, totalTenants, plan)
+	}
+
+	return bc.createVersionGranular(versionName, action, plan, totalTenants, mode)
+}
+
+func (bc *baseConnector) createVersionSingleTx(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version) {
 	tx, err := bc.db.Begin()
 	if err != nil {
 		panic(fmt.Sprintf("Could not start transaction: %v", err.Error()))
 	}
 
+	var failedExec *migrationExecFailure
+	committed := false
 	defer func() {
 		r := recover()
-		if r == nil {
+		if r == nil && failedExec == nil {
 			if dryRun {
 				common.LogInfo(bc.ctx, "Running in dry-run mode, calling rollback")
-				tx.Rollback()
+				_ = tx.Rollback()
 			} else {
 				common.LogInfo(bc.ctx, "Running %v, committing transaction", action)
 				if err := tx.Commit(); err != nil {
 					panic(fmt.Sprintf("Could not commit transaction: %v", err.Error()))
 				}
+				committed = true
 			}
-		} else {
-			common.LogInfo(bc.ctx, "Recovered in CreateVersion. Transaction rollback.")
-			tx.Rollback()
-			panic(r)
+			return
 		}
+		if !committed {
+			common.LogInfo(bc.ctx, "Recovered in CreateVersion. Transaction rollback.")
+			_ = tx.Rollback()
+		}
+		if failedExec != nil {
+			if !dryRun {
+				bc.recordFailedAuditVersion(versionName, failedExec.migration, failedExec.schema, failedExec.err.Error())
+			}
+			panic(fmt.Sprintf("SQL migration %v failed with error: %v", failedExec.migration.File, failedExec.err.Error()))
+		}
+		panic(r)
 	}()
 
-	results := bc.applyPlanInTx(tx, versionName, action, totalTenants, plan)
+	results, execFail := bc.applyPlanInTx(tx, versionName, action, totalTenants, plan)
+	if execFail != nil {
+		failedExec = execFail
+		return nil, nil
+	}
 	version := bc.getVersionByIDInTx(tx, results.VersionID)
 
 	return results, version
+}
+
+func (bc *baseConnector) insertVersionStandalone(versionName string, status types.VersionStatus) int32 {
+	versionInsertSQL := bc.dialect.GetVersionInsertSQL()
+	var versionID int64
+	if bc.dialect.LastInsertIDSupported() {
+		result, err := bc.db.Exec(versionInsertSQL, versionName, string(status))
+		if err != nil {
+			panic(fmt.Sprintf("Failed to create version record: %v", err.Error()))
+		}
+		versionID, err = result.LastInsertId()
+		if err != nil {
+			panic(fmt.Sprintf("Failed to read inserted version ID: %v", err.Error()))
+		}
+	} else {
+		if err := bc.db.QueryRow(versionInsertSQL, versionName, string(status)).Scan(&versionID); err != nil {
+			panic(fmt.Sprintf("Failed to create version record: %v", err.Error()))
+		}
+	}
+	return int32(versionID)
+}
+
+func (bc *baseConnector) updateVersionStatusStandalone(versionID int32, status types.VersionStatus) {
+	if _, err := bc.db.Exec(bc.dialect.GetVersionUpdateStatusSQL(), string(status), versionID); err != nil {
+		common.LogError(bc.ctx, "Failed to update version %d status to %s: %v", versionID, status, err)
+	}
+}
+
+func (bc *baseConnector) insertFailedMigrationStandalone(versionID int32, m types.Migration, schema string, errMsg string) {
+	insertSQL := bc.dialect.GetMigrationInsertSQL()
+	if _, err := bc.db.Exec(insertSQL, m.Name, m.SourceDir, m.File, m.MigrationType, schema, m.Contents, m.CheckSum, versionID, string(types.MigrationStatusFailed), errMsg); err != nil {
+		common.LogError(bc.ctx, "Failed to record failed migration %s on schema %s: %v", m.File, schema, err)
+	}
+}
+
+// recordFailedAuditVersion persists a standalone 'failed' version and migration row after a rolled-back
+// version-mode transaction so operators can inspect the exact DB error via GraphQL versions and status.
+func (bc *baseConnector) recordFailedAuditVersion(versionName string, m types.Migration, schema string, errMsg string) {
+	versionInsertSQL := bc.dialect.GetVersionInsertSQL()
+	var versionID int64
+	if bc.dialect.LastInsertIDSupported() {
+		res, err := bc.db.Exec(versionInsertSQL, versionName, string(types.VersionStatusFailed))
+		if err != nil {
+			common.LogWarn(bc.ctx, "Could not record failed audit version %s: %v", versionName, err)
+			return
+		}
+		versionID, err = res.LastInsertId()
+		if err != nil {
+			common.LogWarn(bc.ctx, "Could not retrieve failed audit version ID for %s: %v", versionName, err)
+			return
+		}
+	} else {
+		if err := bc.db.QueryRow(versionInsertSQL, versionName, string(types.VersionStatusFailed)).Scan(&versionID); err != nil {
+			common.LogWarn(bc.ctx, "Could not record failed audit version %s: %v", versionName, err)
+			return
+		}
+	}
+	bc.insertFailedMigrationStandalone(int32(versionID), m, schema, errMsg)
+}
+
+type schemaRunOutcome struct {
+	schema    string
+	isTenant  bool
+	applied   []plannedItem
+	failedMig *types.Migration
+	failedErr error
+}
+
+func (bc *baseConnector) executeSchemaTask(versionID int32, action types.Action, mode string, task schemaTask, isTenant bool) schemaRunOutcome {
+	outcome := schemaRunOutcome{schema: task.schema, isTenant: isTenant}
+	if len(task.items) == 0 {
+		return outcome
+	}
+	schemaPlaceHolder := bc.getSchemaPlaceHolder()
+	insertMigrationSQL := bc.dialect.GetMigrationInsertSQL()
+
+	if mode == config.TransactionModeTenant {
+		tx, err := bc.db.Begin()
+		if err != nil {
+			m := task.items[0].migration
+			outcome.failedMig = &m
+			outcome.failedErr = fmt.Errorf("could not start transaction for schema %s: %w", task.schema, err)
+			bc.insertFailedMigrationStandalone(versionID, m, task.schema, outcome.failedErr.Error())
+			return outcome
+		}
+
+		var appliedInTx []plannedItem
+		for _, item := range task.items {
+			m := item.migration
+			common.LogDebug(bc.ctx, "Applying migration type: %d, schema: %s, file: %s (mode=tenant)", m.MigrationType, task.schema, m.File)
+			if action == types.ActionApply {
+				contents := strings.ReplaceAll(m.Contents, schemaPlaceHolder, task.schema)
+				if _, err := tx.Exec(contents); err != nil {
+					_ = tx.Rollback()
+					mCopy := m
+					outcome.failedMig = &mCopy
+					outcome.failedErr = err
+					bc.insertFailedMigrationStandalone(versionID, mCopy, task.schema, err.Error())
+					return outcome
+				}
+			}
+			if _, err := tx.Exec(insertMigrationSQL, m.Name, m.SourceDir, m.File, m.MigrationType, task.schema, m.Contents, m.CheckSum, versionID, string(types.MigrationStatusApplied), ""); err != nil {
+				_ = tx.Rollback()
+				mCopy := m
+				outcome.failedMig = &mCopy
+				outcome.failedErr = fmt.Errorf("failed to record migration metadata: %w", err)
+				bc.insertFailedMigrationStandalone(versionID, mCopy, task.schema, outcome.failedErr.Error())
+				return outcome
+			}
+			appliedInTx = append(appliedInTx, item)
+		}
+
+		if err := tx.Commit(); err != nil {
+			_ = tx.Rollback()
+			last := task.items[len(task.items)-1].migration
+			outcome.failedMig = &last
+			outcome.failedErr = fmt.Errorf("could not commit transaction for schema %s: %w", task.schema, err)
+			bc.insertFailedMigrationStandalone(versionID, last, task.schema, outcome.failedErr.Error())
+			return outcome
+		}
+		outcome.applied = appliedInTx
+		return outcome
+	}
+
+	// mode == config.TransactionModeMigration: one transaction per migration file per schema
+	for _, item := range task.items {
+		m := item.migration
+		common.LogDebug(bc.ctx, "Applying migration type: %d, schema: %s, file: %s (mode=migration)", m.MigrationType, task.schema, m.File)
+		tx, err := bc.db.Begin()
+		if err != nil {
+			mCopy := m
+			outcome.failedMig = &mCopy
+			outcome.failedErr = fmt.Errorf("could not start transaction: %w", err)
+			bc.insertFailedMigrationStandalone(versionID, mCopy, task.schema, outcome.failedErr.Error())
+			return outcome
+		}
+
+		if action == types.ActionApply {
+			contents := strings.ReplaceAll(m.Contents, schemaPlaceHolder, task.schema)
+			if _, err := tx.Exec(contents); err != nil {
+				_ = tx.Rollback()
+				mCopy := m
+				outcome.failedMig = &mCopy
+				outcome.failedErr = err
+				bc.insertFailedMigrationStandalone(versionID, mCopy, task.schema, err.Error())
+				return outcome
+			}
+		}
+
+		if _, err := tx.Exec(insertMigrationSQL, m.Name, m.SourceDir, m.File, m.MigrationType, task.schema, m.Contents, m.CheckSum, versionID, string(types.MigrationStatusApplied), ""); err != nil {
+			_ = tx.Rollback()
+			mCopy := m
+			outcome.failedMig = &mCopy
+			outcome.failedErr = fmt.Errorf("failed to record migration metadata: %w", err)
+			bc.insertFailedMigrationStandalone(versionID, mCopy, task.schema, outcome.failedErr.Error())
+			return outcome
+		}
+
+		if err := tx.Commit(); err != nil {
+			_ = tx.Rollback()
+			mCopy := m
+			outcome.failedMig = &mCopy
+			outcome.failedErr = fmt.Errorf("could not commit transaction: %w", err)
+			bc.insertFailedMigrationStandalone(versionID, mCopy, task.schema, outcome.failedErr.Error())
+			return outcome
+		}
+
+		outcome.applied = append(outcome.applied, item)
+	}
+	return outcome
+}
+
+func aggregateOutcomesIntoSummary(summary *types.Summary, outcomes []schemaRunOutcome) *migrationExecFailure {
+	seenTenantMigPlanIdx := map[int]bool{}
+	seenTenantScriptPlanIdx := map[int]bool{}
+	var firstFailure *migrationExecFailure
+
+	for _, o := range outcomes {
+		for _, item := range o.applied {
+			m := item.migration
+			switch m.MigrationType {
+			case types.MigrationTypeSingleMigration:
+				summary.SingleMigrations++
+			case types.MigrationTypeSingleScript:
+				summary.SingleScripts++
+			case types.MigrationTypeTenantMigration:
+				summary.TenantMigrationsTotal++
+				if !seenTenantMigPlanIdx[item.planIdx] {
+					seenTenantMigPlanIdx[item.planIdx] = true
+					summary.TenantMigrations++
+				}
+			case types.MigrationTypeTenantScript:
+				summary.TenantScriptsTotal++
+				if !seenTenantScriptPlanIdx[item.planIdx] {
+					seenTenantScriptPlanIdx[item.planIdx] = true
+					summary.TenantScripts++
+				}
+			}
+		}
+		if o.failedMig != nil {
+			summary.FailedMigrations++
+			if o.isTenant {
+				summary.FailedTenants++
+			}
+			if firstFailure == nil {
+				firstFailure = &migrationExecFailure{
+					migration: *o.failedMig,
+					schema:    o.schema,
+					err:       o.failedErr,
+				}
+			}
+		}
+	}
+
+	summary.MigrationsGrandTotal = summary.SingleMigrations + summary.TenantMigrationsTotal
+	summary.ScriptsGrandTotal = summary.SingleScripts + summary.TenantScriptsTotal
+	summary.Status = computeFinalVersionStatus(summary.MigrationsGrandTotal+summary.ScriptsGrandTotal, summary.FailedMigrations)
+	return firstFailure
+}
+
+func (bc *baseConnector) createVersionGranular(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, mode string) (*types.Summary, *types.Version) {
+	startedAt := time.Now()
+	versionID := bc.insertVersionStandalone(versionName, types.VersionStatusInProgress)
+
+	singleTasks, tenantTasks := splitPlanIntoSchemaTasks(plan)
+	var allOutcomes []schemaRunOutcome
+
+	// Phase 1: Single-schema migrations always execute sequentially before tenant fan-out.
+	singleFailed := false
+	for _, task := range singleTasks {
+		outcome := bc.executeSchemaTask(versionID, action, mode, task, false)
+		allOutcomes = append(allOutcomes, outcome)
+		if outcome.failedMig != nil {
+			singleFailed = true
+			break
+		}
+	}
+
+	// Phase 2: Tenant migrations execute sequentially or in a bounded worker pool.
+	if !singleFailed && len(tenantTasks) > 0 {
+		stopOnFailure := bc.config.GetOnTenantFailure() == config.OnTenantFailureStop
+		concurrency := bc.config.GetTenantConcurrency()
+		if concurrency <= 1 || len(tenantTasks) == 1 {
+			for _, task := range tenantTasks {
+				outcome := bc.executeSchemaTask(versionID, action, mode, task, true)
+				allOutcomes = append(allOutcomes, outcome)
+				if outcome.failedMig != nil && stopOnFailure {
+					break
+				}
+			}
+		} else {
+			if concurrency > len(tenantTasks) {
+				concurrency = len(tenantTasks)
+			}
+			var stopFlag atomic.Bool
+			taskCh := make(chan int, len(tenantTasks))
+			for i := range tenantTasks {
+				taskCh <- i
+			}
+			close(taskCh)
+
+			tenantOutcomes := make([]schemaRunOutcome, len(tenantTasks))
+			ran := make([]bool, len(tenantTasks))
+			var wg sync.WaitGroup
+			for w := 0; w < concurrency; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range taskCh {
+						if stopOnFailure && stopFlag.Load() {
+							return
+						}
+						outcome := bc.executeSchemaTask(versionID, action, mode, tenantTasks[idx], true)
+						tenantOutcomes[idx] = outcome
+						ran[idx] = true
+						if outcome.failedMig != nil && stopOnFailure {
+							stopFlag.Store(true)
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			for i := range tenantOutcomes {
+				if ran[i] {
+					allOutcomes = append(allOutcomes, tenantOutcomes[i])
+				}
+			}
+		}
+	}
+
+	summary := &types.Summary{
+		VersionID: versionID,
+		StartedAt: graphql.Time{Time: startedAt},
+		Tenants:   totalTenants,
+	}
+	firstFailure := aggregateOutcomesIntoSummary(summary, allOutcomes)
+	summary.Duration = time.Since(startedAt).Seconds()
+
+	bc.updateVersionStatusStandalone(versionID, summary.Status)
+
+	version, err := bc.GetVersionByID(versionID)
+	if err != nil {
+		version = &types.Version{
+			ID:           versionID,
+			Name:         versionName,
+			Status:       summary.Status,
+			Created:      graphql.Time{Time: startedAt},
+			DBMigrations: []types.DBMigration{},
+		}
+	}
+
+	if firstFailure != nil && bc.config.GetOnTenantFailure() == config.OnTenantFailureStop {
+		panic(fmt.Sprintf("SQL migration %v on schema %s failed with error: %v (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err.Error(), versionID, summary.Status))
+	}
+
+	return summary, version
 }
 
 // CreateTenant creates new tenant and applies passed tenant migrations
@@ -644,29 +1159,63 @@ func (bc *baseConnector) CreateTenant(tenant string, versionName string, action 
 	bc.initOrPanic()
 
 	tenantInsertSQL := bc.getTenantInsertSQL()
+	mode := bc.config.GetTransactionMode()
+
+	if mode == config.TransactionModeMigration && !dryRun {
+		createSchema := bc.dialect.GetCreateSchemaSQL(tenant)
+		if _, err := bc.db.Exec(createSchema); err != nil {
+			panic(fmt.Sprintf("Create schema failed: %v", err))
+		}
+		if _, err := bc.db.Exec(tenantInsertSQL, tenant); err != nil {
+			panic(fmt.Sprintf("Failed to add tenant entry: %v", err))
+		}
+		plan := buildPlanForTenants(migrations, []types.Tenant{{Name: tenant}})
+		if !hasPlannedWork(plan) {
+			versionID := bc.insertVersionStandalone(versionName, types.VersionStatusCompleted)
+			version, _ := bc.GetVersionByID(versionID)
+			return &types.Summary{
+				VersionID: versionID,
+				Status:    types.VersionStatusCompleted,
+				StartedAt: graphql.Time{Time: time.Now()},
+				Tenants:   1,
+			}, version
+		}
+		return bc.createVersionGranular(versionName, action, plan, 1, mode)
+	}
 
 	tx, err := bc.db.Begin()
 	if err != nil {
 		panic(fmt.Sprintf("Could not start transaction: %v", err.Error()))
 	}
 
+	var failedExec *migrationExecFailure
+	committed := false
 	defer func() {
 		r := recover()
-		if r == nil {
+		if r == nil && failedExec == nil {
 			if dryRun {
 				common.LogInfo(bc.ctx, "Running in dry-run mode, calling rollback")
-				tx.Rollback()
+				_ = tx.Rollback()
 			} else {
 				common.LogInfo(bc.ctx, "Running %v action, committing transaction", action)
 				if err := tx.Commit(); err != nil {
 					panic(fmt.Sprintf("Could not commit transaction: %v", err.Error()))
 				}
+				committed = true
 			}
-		} else {
-			common.LogInfo(bc.ctx, "Recovered in CreateTenant. Transaction rollback.")
-			tx.Rollback()
-			panic(r)
+			return
 		}
+		if !committed {
+			common.LogInfo(bc.ctx, "Recovered in CreateTenant. Transaction rollback.")
+			_ = tx.Rollback()
+		}
+		if failedExec != nil {
+			if !dryRun {
+				bc.recordFailedAuditVersion(versionName, failedExec.migration, failedExec.schema, failedExec.err.Error())
+			}
+			panic(fmt.Sprintf("SQL migration %v failed with error: %v", failedExec.migration.File, failedExec.err.Error()))
+		}
+		panic(r)
 	}()
 
 	createSchema := bc.dialect.GetCreateSchemaSQL(tenant)
@@ -686,7 +1235,11 @@ func (bc *baseConnector) CreateTenant(tenant string, versionName string, action 
 
 	tenantStruct := types.Tenant{Name: tenant}
 	plan := buildPlanForTenants(migrations, []types.Tenant{tenantStruct})
-	results := bc.applyPlanInTx(tx, versionName, action, 1, plan)
+	results, execFail := bc.applyPlanInTx(tx, versionName, action, 1, plan)
+	if execFail != nil {
+		failedExec = execFail
+		return nil, nil
+	}
 
 	version := bc.getVersionByIDInTx(tx, results.VersionID)
 
@@ -697,11 +1250,8 @@ func (bc *baseConnector) CreateTenant(tenant string, versionName string, action 
 // or, if absent, returns default Dialect-specific migrator tenant insert SQL
 func (bc *baseConnector) getTenantInsertSQL() string {
 	var tenantInsertSQL string
-	// if set explicitly in config use it
-	// otherwise use default value provided by Dialect implementation
 	tenantInsert := bc.config.GetTenantInsert()
 	if tenantInsert != "" {
-		// Log warning if using deprecated field
 		if bc.config.IsUsingDeprecatedTenantInsertSQL() {
 			common.LogWarn(bc.ctx, "tenantInsertSQL is deprecated since v2025.1.0 and will be removed in v2027.0.0. Use tenantInsert instead.")
 		}
@@ -724,9 +1274,9 @@ func (bc *baseConnector) getSchemaPlaceHolder() string {
 	return schemaPlaceHolder
 }
 
-func (bc *baseConnector) applyPlanInTx(tx *sql.Tx, versionName string, action types.Action, totalTenants int32, plan []types.PlannedMigration) *types.Summary {
-
+func (bc *baseConnector) applyPlanInTx(tx *sql.Tx, versionName string, action types.Action, totalTenants int32, plan []types.PlannedMigration) (*types.Summary, *migrationExecFailure) {
 	results := &types.Summary{
+		Status:    types.VersionStatusCompleted,
 		StartedAt: graphql.Time{Time: time.Now()},
 		Tenants:   totalTenants,
 	}
@@ -747,10 +1297,10 @@ func (bc *baseConnector) applyPlanInTx(tx *sql.Tx, versionName string, action ty
 	}
 	stmt := tx.Stmt(versionInsert)
 	if bc.dialect.LastInsertIDSupported() {
-		result, _ := stmt.Exec(versionName)
+		result, _ := stmt.Exec(versionName, string(types.VersionStatusCompleted))
 		versionID, _ = result.LastInsertId()
 	} else {
-		stmt.QueryRow(versionName).Scan(&versionID)
+		stmt.QueryRow(versionName, string(types.VersionStatusCompleted)).Scan(&versionID)
 	}
 
 	insertMigrationSQL := bc.dialect.GetMigrationInsertSQL()
@@ -770,11 +1320,11 @@ func (bc *baseConnector) applyPlanInTx(tx *sql.Tx, versionName string, action ty
 			if action == types.ActionApply {
 				contents := strings.Replace(m.Contents, schemaPlaceHolder, s, -1)
 				if _, err = tx.Exec(contents); err != nil {
-					panic(fmt.Sprintf("SQL migration %v failed with error: %v", m.File, err.Error()))
+					return nil, &migrationExecFailure{migration: m, schema: s, err: err}
 				}
 			}
 
-			if _, err = tx.Stmt(insert).Exec(m.Name, m.SourceDir, m.File, m.MigrationType, s, m.Contents, m.CheckSum, versionID); err != nil {
+			if _, err = tx.Stmt(insert).Exec(m.Name, m.SourceDir, m.File, m.MigrationType, s, m.Contents, m.CheckSum, versionID, string(types.MigrationStatusApplied), ""); err != nil {
 				panic(fmt.Sprintf("Failed to add migration entry: %v", err.Error()))
 			}
 		}
@@ -797,12 +1347,13 @@ func (bc *baseConnector) applyPlanInTx(tx *sql.Tx, versionName string, action ty
 
 	results.VersionID = int32(versionID)
 
-	return results
+	return results, nil
 }
 
+// HealthCheck verifies database connectivity and ensures metadata tables are initialised
 func (bc *baseConnector) HealthCheck() error {
-	if err := bc.init(); err != nil {
-		return err
+	if !bc.initialised {
+		return bc.init()
 	}
 	return bc.db.Ping()
 }

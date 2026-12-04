@@ -101,7 +101,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] No unused tx, no leaked connection on failure.
 - [x] Parallel first-start of multiple instances succeeds.
 
-### 1.5 Partial-failure safety (MySQL/MongoDB) + per-tenant transactions ⬜
+### 1.5 Partial-failure safety (MySQL/MongoDB) + per-tenant transactions ✅
 
 These two are tightly connected and should be designed together.
 
@@ -121,30 +121,30 @@ These two are tightly connected and should be designed together.
 - Document per-driver guarantees clearly in README.
 
 **Acceptance criteria:**
-- [ ] MySQL test: failure on migration k of n → metadata reflects exactly k-1 applied; rerun applies only the remainder.
-- [ ] Postgres test: `tenant` mode isolates a failing tenant; others succeed.
-- [ ] Version status visible via GraphQL.
+- [x] MySQL test: failure on migration k of n → metadata reflects exactly k-1 applied; rerun applies only the remainder.
+- [x] Postgres test: `tenant` mode isolates a failing tenant; others succeed.
+- [x] Version status visible via GraphQL.
 
 ---
 
 ## Phase 2 — Status & pending
 
-### 2.1 Pending migrations query ⬜
+### 2.1 Pending migrations query ✅
 
 **Proposal:**
 - GraphQL `pending` query returning, per schema/tenant, the migrations that would be applied (no `contents` by default).
 - Filters: tenant, migration type, source dir.
 - Essentially a cheap, read-only dry run (no tx, no DB writes).
 
-### 2.2 Status overview ⬜
+### 2.2 Status overview ✅
 
 **Proposal:**
 - GraphQL `status` query: per tenant → applied count, pending count, last version, checksum issues, last failure (from 1.5).
 - Aggregate summary for dashboards; Prometheus gauges for pending migrations and tenants out of date.
 
 **Acceptance criteria (2.1 + 2.2):**
-- [ ] Operator can answer "which tenants are behind and by what?" with a single query.
-- [ ] Metrics exported for alerting.
+- [x] Operator can answer "which tenants are behind and by what?" with a single query.
+- [x] Metrics exported for alerting.
 
 ---
 
@@ -247,3 +247,4 @@ These two are tightly connected and should be designed together.
 | 2026-11-28 | 1.4 | Fixed `init()` to execute DDL on `tx.Exec` with guaranteed `tx.Rollback()` on failure, added double-checked DB locking for safe parallel first-start without blocking steady-state `/health` probes, fixed `GetTenantSelect()` check in `init()`, and added unit & parallel cold-start integration tests | `fix/init-transaction` |
 | 2026-11-28 | CI | Switched Dependabot to monthly grouped updates (AWS SDK, Azure SDK, Go deps, Actions), replaced legacy automerge action with native `dependabot/fetch-metadata` + `gh pr merge --auto`, and promoted GCS loader (`gs://`) to Phase 4.1 | `ci/dependabot-automerge` |
 | 2026-12-03 | 0.2 | Replaced legacy local benchmark scripts with 100% Dockerized benchmark runner (`test/performance/run-benchmarks.sh`), re-ran single-schema (10k+10k), multi-tenant comparison (100×10+10), and migrator scale (200k/250k) suites against Flyway 13.13.0, Liquibase 5.0.4, Atlas v1.4.3, and golang-migrate v4.20.1 on PostgreSQL 17.12, and refreshed `PERFORMANCE.md` and `README.md` | `perf/refresh-benchmarks` |
+| 2026-12-04 | 1.5, 2.1, 2.2 | Added `transactionMode` (`version`/`tenant`/`migration`, defaulting to `migration` on MySQL/MongoDB and `version` on PostgreSQL/MSSQL), `onTenantFailure` (`stop`/`continue`), `tenantConcurrency`, auto-upgrading version/migration `status` and `error` metadata columns across all 4 DBs (including MongoDB error propagation and rolled-back `version`-mode audit errors), GraphQL `pending` and `status` queries, Prometheus alerting gauges (`pending_migrations`, `tenants_out_of_date`, `tenants_failed`), README operator docs, and full unit/4-DB/HTTP integration tests | `feat/tx-modes-and-status` |

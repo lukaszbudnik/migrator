@@ -45,7 +45,9 @@ create table if not exists migrator.migrator_migrations (
   db_schema varchar(200) not null,
   created timestamp default now(),
 	contents text,
-	checksum varchar(64)
+	checksum varchar(64),
+	status varchar(20) not null default 'applied',
+	error text
 )
 `
 
@@ -84,7 +86,7 @@ func TestBaseDialectGetVersionsSelectSQL(t *testing.T) {
 
 	versionsSelectSQL := dialect.GetVersionsSelectSQL()
 
-	expected := "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from migrator.migrator_versions mv left join migrator.migrator_migrations mm on mv.id = mm.version_id order by vid desc, mid asc"
+	expected := "select mv.id as vid, mv.name as vname, mv.status as vstatus, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum, mm.status as mstatus, mm.error from migrator.migrator_versions mv left join migrator.migrator_migrations mm on mv.id = mm.version_id order by vid desc, mid asc"
 
 	assert.Equal(t, expected, versionsSelectSQL)
 }
@@ -94,11 +96,11 @@ func TestBaseDialectGetCheckInitTablesSQL(t *testing.T) {
 	d := newDialect(cfg)
 
 	assert.Equal(t,
-		"select count(*) from information_schema.tables where table_schema = 'migrator' and table_name in ('migrator_migrations', 'migrator_versions', 'migrator_tenants')",
+		"select (select count(*) from information_schema.tables where table_schema = 'migrator' and table_name in ('migrator_migrations', 'migrator_versions', 'migrator_tenants')) + (select count(*) from information_schema.columns where table_schema = 'migrator' and ((table_name = 'migrator_versions' and column_name = 'status') or (table_name = 'migrator_migrations' and column_name in ('status', 'error'))))",
 		d.GetCheckInitTablesSQL(true),
 	)
 	assert.Equal(t,
-		"select count(*) from information_schema.tables where table_schema = 'migrator' and table_name in ('migrator_migrations', 'migrator_versions')",
+		"select (select count(*) from information_schema.tables where table_schema = 'migrator' and table_name in ('migrator_migrations', 'migrator_versions')) + (select count(*) from information_schema.columns where table_schema = 'migrator' and ((table_name = 'migrator_versions' and column_name = 'status') or (table_name = 'migrator_migrations' and column_name in ('status', 'error'))))",
 		d.GetCheckInitTablesSQL(false),
 	)
 }

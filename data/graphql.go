@@ -28,6 +28,16 @@ enum Action {
   // recording an audit version without executing any migration statements or applying pending migrations
   Repair
 }
+enum VersionStatus {
+  in_progress
+  completed
+  failed
+  partial
+}
+enum MigrationStatus {
+  applied
+  failed
+}
 scalar Time
 interface Migration {
   name: String!
@@ -54,6 +64,8 @@ type DBMigration implements Migration {
   contents: String!
   checkSum: String!
   schema: String!
+  status: MigrationStatus!
+  error: String!
   created: Time!
 }
 type Tenant {
@@ -62,6 +74,7 @@ type Tenant {
 type Version {
   id: Int!
   name: String!
+  status: VersionStatus!
   created: Time!
   dbMigrations: [DBMigration!]!
 }
@@ -70,6 +83,48 @@ input SourceMigrationFilters {
   sourceDir: String
   file: String
   migrationType: MigrationType
+}
+input PendingMigrationFilters {
+  tenant: String
+  sourceDir: String
+  migrationType: MigrationType
+}
+type PendingMigration {
+  schema: String!
+  name: String!
+  migrationType: MigrationType!
+  sourceDir: String!
+  file: String!
+  checkSum: String!
+}
+type FailureInfo {
+  versionId: Int!
+  versionName: String!
+  file: String!
+  error: String!
+  created: Time!
+}
+type TenantStatus {
+  tenant: String!
+  appliedCount: Int!
+  pendingCount: Int!
+  upToDate: Boolean!
+  lastVersionId: Int
+  lastVersionName: String
+  checksumMismatches: [String!]!
+  lastFailure: FailureInfo
+}
+type StatusOverview {
+  totalTenants: Int!
+  upToDateTenants: Int!
+  outOfDateTenants: Int!
+  failedTenants: Int!
+  totalPendingMigrations: Int!
+  checksumValid: Boolean!
+  lastVersionId: Int
+  lastVersionName: String
+  lastVersionStatus: VersionStatus
+  tenants: [TenantStatus!]!
 }
 input VersionInput {
   versionName: String!
@@ -83,12 +138,18 @@ input TenantInput {
   dryRun: Boolean = false
 }
 type Summary {
+  // lifecycle status of this version run (completed, partial, failed, in_progress)
+  status: VersionStatus!
   // date time operation started
   startedAt: Time!
   // how long the operation took in seconds
   duration: Float!
   // number of tenants in the system
   tenants: Int!
+  // number of tenants that failed during this run
+  failedTenants: Int!
+  // number of migration executions that failed during this run
+  failedMigrations: Int!
   // number of loaded and applied single schema migrations
   singleMigrations: Int!
   // number of loaded multi-tenant schema migrations
@@ -145,6 +206,11 @@ type Query {
   tenants(): [Tenant!]!
   // validates source migration checksums against applied DB migrations
   validate(): ValidationResult!
+  // returns pending migrations per schema/tenant without SQL contents (read-only, no DB writes)
+  pending(filters: PendingMigrationFilters): [PendingMigration!]!
+  // returns fleet-wide and per-tenant migration status overview and refreshes Prometheus status gauges
+  // optional tenant filter narrows the tenants list while overview totals reflect the full fleet
+  status(tenant: String): StatusOverview!
 }
 type Mutation {
   // creates new DB version by applying all eligible DB migrations & scripts
@@ -214,6 +280,28 @@ func (r *RootResolver) Validate() (types.ValidationResult, error) {
 		Valid:               valid,
 		OffendingMigrations: offending,
 	}, nil
+}
+
+// Pending resolves pending migrations per schema/tenant without SQL contents
+func (r *RootResolver) Pending(args struct {
+	Filters *coordinator.PendingMigrationFilters
+}) ([]types.PendingMigration, error) {
+	pending := r.Coordinator.GetPendingMigrations(args.Filters)
+	if pending == nil {
+		pending = []types.PendingMigration{}
+	}
+	return pending, nil
+}
+
+// Status resolves fleet-wide and per-tenant migration status overview
+func (r *RootResolver) Status(args struct {
+	Tenant *string
+}) (types.StatusOverview, error) {
+	overview := r.Coordinator.GetStatus(args.Tenant)
+	if overview.Tenants == nil {
+		overview.Tenants = []types.TenantStatus{}
+	}
+	return overview, nil
 }
 
 // CreateVersion creates new DB version

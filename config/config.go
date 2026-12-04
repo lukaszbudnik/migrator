@@ -14,6 +14,18 @@ import (
 const (
 	// DefaultLockTimeout is the default maximum duration to wait when acquiring a database lock
 	DefaultLockTimeout = 30 * time.Second
+
+	// TransactionModeVersion executes an entire version in a single transaction (default for PostgreSQL and MSSQL)
+	TransactionModeVersion = "version"
+	// TransactionModeTenant executes all planned migrations for each schema in its own transaction
+	TransactionModeTenant = "tenant"
+	// TransactionModeMigration executes each individual migration file per schema in its own transaction (default for MySQL and MongoDB)
+	TransactionModeMigration = "migration"
+
+	// OnTenantFailureStop halts the rollout on the first failing schema/migration (default)
+	OnTenantFailureStop = "stop"
+	// OnTenantFailureContinue isolates failing schemas and continues applying migrations to remaining healthy tenants
+	OnTenantFailureContinue = "continue"
 )
 
 // Config represents Migrator's yaml configuration file
@@ -38,6 +50,41 @@ type Config struct {
 	LogLevel          string   `yaml:"logLevel,omitempty" validate:"logLevel"`
 	LockTimeout       string   `yaml:"lockTimeout,omitempty" validate:"lockTimeout"`
 	ValidateCheckSums *bool    `yaml:"validateCheckSums,omitempty"`
+	TransactionMode   string   `yaml:"transactionMode,omitempty" validate:"transactionMode"`
+	OnTenantFailure   string   `yaml:"onTenantFailure,omitempty" validate:"onTenantFailure"`
+	TenantConcurrency int      `yaml:"tenantConcurrency,omitempty" validate:"gte=0"`
+}
+
+// GetTransactionMode returns the effective transaction mode (explicit config value, or driver-appropriate default:
+// "migration" for MySQL/MongoDB where DDL cannot be rolled back atomically across statements, "version" for PostgreSQL/MSSQL).
+func (c *Config) GetTransactionMode() string {
+	if c != nil {
+		if m := strings.ToLower(strings.TrimSpace(c.TransactionMode)); m != "" {
+			return m
+		}
+		if c.Driver == "mysql" || c.Driver == "mongodb" {
+			return TransactionModeMigration
+		}
+	}
+	return TransactionModeVersion
+}
+
+// GetOnTenantFailure returns the configured tenant failure policy ("stop" or "continue"), defaulting to "stop".
+func (c *Config) GetOnTenantFailure() string {
+	if c != nil {
+		if p := strings.ToLower(strings.TrimSpace(c.OnTenantFailure)); p != "" {
+			return p
+		}
+	}
+	return OnTenantFailureStop
+}
+
+// GetTenantConcurrency returns the maximum number of tenant schemas migrated in parallel (defaults to 1 = sequential).
+func (c *Config) GetTenantConcurrency() int {
+	if c != nil && c.TenantConcurrency > 0 {
+		return c.TenantConcurrency
+	}
+	return 1
 }
 
 // ShouldValidateCheckSums returns true unless validateCheckSums is explicitly set to false
@@ -127,6 +174,8 @@ func FromBytes(contents []byte) (*Config, error) {
 	validate := validator.New()
 	validate.RegisterValidation("logLevel", validateLogLevel)
 	validate.RegisterValidation("lockTimeout", validateLockTimeout)
+	validate.RegisterValidation("transactionMode", validateTransactionMode)
+	validate.RegisterValidation("onTenantFailure", validateOnTenantFailure)
 	if err := validate.Struct(config); err != nil {
 		return nil, err
 	}
@@ -137,6 +186,14 @@ func FromBytes(contents []byte) (*Config, error) {
 		if d, err := time.ParseDuration(strings.TrimSpace(config.LockTimeout)); err != nil || d <= 0 {
 			return nil, fmt.Errorf("invalid lockTimeout %q: must be a positive duration (e.g. 30s, 1m)", config.LockTimeout)
 		}
+	}
+	if m := strings.ToLower(strings.TrimSpace(config.TransactionMode)); m != "" &&
+		m != TransactionModeVersion && m != TransactionModeTenant && m != TransactionModeMigration {
+		return nil, fmt.Errorf("invalid transactionMode %q: must be one of version, tenant, migration", config.TransactionMode)
+	}
+	if p := strings.ToLower(strings.TrimSpace(config.OnTenantFailure)); p != "" &&
+		p != OnTenantFailureStop && p != OnTenantFailureContinue {
+		return nil, fmt.Errorf("invalid onTenantFailure %q: must be one of stop, continue", config.OnTenantFailure)
 	}
 
 	return &config, nil
@@ -189,4 +246,20 @@ func validateLockTimeout(fl validator.FieldLevel) bool {
 	}
 	d, err := time.ParseDuration(value)
 	return err == nil && d > 0
+}
+
+func validateTransactionMode(fl validator.FieldLevel) bool {
+	value := strings.ToLower(strings.TrimSpace(fl.Field().String()))
+	if value == "" || (strings.Contains(value, "${") && strings.Contains(value, "}")) {
+		return true
+	}
+	return value == TransactionModeVersion || value == TransactionModeTenant || value == TransactionModeMigration
+}
+
+func validateOnTenantFailure(fl validator.FieldLevel) bool {
+	value := strings.ToLower(strings.TrimSpace(fl.Field().String()))
+	if value == "" || (strings.Contains(value, "${") && strings.Contains(value, "}")) {
+		return true
+	}
+	return value == OnTenantFailureStop || value == OnTenantFailureContinue
 }

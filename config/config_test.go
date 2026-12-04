@@ -235,3 +235,104 @@ validateCheckSums: true`
 	assert.NotNil(t, cfg.ValidateCheckSums)
 	assert.True(t, cfg.ShouldValidateCheckSums())
 }
+
+func TestGetTransactionModeDefaultsAndOverrides(t *testing.T) {
+	var nilCfg *Config
+	assert.Equal(t, TransactionModeVersion, nilCfg.GetTransactionMode())
+
+	assert.Equal(t, TransactionModeVersion, (&Config{Driver: "postgres"}).GetTransactionMode())
+	assert.Equal(t, TransactionModeVersion, (&Config{Driver: "pgx"}).GetTransactionMode())
+	assert.Equal(t, TransactionModeVersion, (&Config{Driver: "sqlserver"}).GetTransactionMode())
+	assert.Equal(t, TransactionModeMigration, (&Config{Driver: "mysql"}).GetTransactionMode())
+	assert.Equal(t, TransactionModeMigration, (&Config{Driver: "mongodb"}).GetTransactionMode())
+
+	// Explicit escape hatch overrides driver default
+	assert.Equal(t, TransactionModeVersion, (&Config{Driver: "mysql", TransactionMode: "version"}).GetTransactionMode())
+	assert.Equal(t, TransactionModeTenant, (&Config{Driver: "postgres", TransactionMode: "TENANT"}).GetTransactionMode())
+	assert.Equal(t, TransactionModeMigration, (&Config{Driver: "sqlserver", TransactionMode: "migration"}).GetTransactionMode())
+
+	raw := `baseLocation: /opt/app/migrations
+driver: postgres
+dataSource: user=p dbname=db host=localhost
+singleMigrations:
+    - ref
+transactionMode: tenant
+onTenantFailure: continue
+tenantConcurrency: 4`
+
+	cfg, err := FromBytes([]byte(raw))
+	assert.Nil(t, err)
+	assert.Equal(t, TransactionModeTenant, cfg.GetTransactionMode())
+	assert.Equal(t, OnTenantFailureContinue, cfg.GetOnTenantFailure())
+	assert.Equal(t, 4, cfg.GetTenantConcurrency())
+}
+
+func TestTransactionModeAndOnTenantFailureValidationErrors(t *testing.T) {
+	badTx := `baseLocation: /opt/app/migrations
+driver: postgres
+dataSource: user=p dbname=db host=localhost
+singleMigrations:
+    - ref
+transactionMode: invalid_mode`
+	_, err := FromBytes([]byte(badTx))
+	assert.NotNil(t, err)
+	assert.Contains(t, err.Error(), "TransactionMode")
+
+	badPolicy := `baseLocation: /opt/app/migrations
+driver: postgres
+dataSource: user=p dbname=db host=localhost
+singleMigrations:
+    - ref
+onTenantFailure: skip`
+	_, err = FromBytes([]byte(badPolicy))
+	assert.NotNil(t, err)
+	assert.Contains(t, err.Error(), "OnTenantFailure")
+
+	badConc := `baseLocation: /opt/app/migrations
+driver: postgres
+dataSource: user=p dbname=db host=localhost
+singleMigrations:
+    - ref
+tenantConcurrency: -2`
+	_, err = FromBytes([]byte(badConc))
+	assert.NotNil(t, err)
+	assert.Contains(t, err.Error(), "TenantConcurrency")
+}
+
+func TestTransactionModeAndOnTenantFailureEnvSubstitution(t *testing.T) {
+	raw := `baseLocation: /opt/app/migrations
+driver: postgres
+dataSource: user=p dbname=db host=localhost
+singleMigrations:
+    - ref
+transactionMode: ${TEST_MIGRATOR_TX_MODE}
+onTenantFailure: ${TEST_MIGRATOR_ON_FAILURE}`
+
+	t.Setenv("TEST_MIGRATOR_TX_MODE", "tenant")
+	t.Setenv("TEST_MIGRATOR_ON_FAILURE", "continue")
+	cfg, err := FromBytes([]byte(raw))
+	assert.Nil(t, err)
+	assert.Equal(t, TransactionModeTenant, cfg.GetTransactionMode())
+	assert.Equal(t, OnTenantFailureContinue, cfg.GetOnTenantFailure())
+
+	t.Setenv("TEST_MIGRATOR_TX_MODE", "bogus")
+	_, err = FromBytes([]byte(raw))
+	assert.NotNil(t, err)
+	assert.Contains(t, err.Error(), "invalid transactionMode")
+
+	t.Setenv("TEST_MIGRATOR_TX_MODE", "tenant")
+	t.Setenv("TEST_MIGRATOR_ON_FAILURE", "bogus")
+	_, err = FromBytes([]byte(raw))
+	assert.NotNil(t, err)
+	assert.Contains(t, err.Error(), "invalid onTenantFailure")
+}
+
+func TestOnTenantFailureAndTenantConcurrencyDefaults(t *testing.T) {
+	var nilCfg *Config
+	assert.Equal(t, OnTenantFailureStop, nilCfg.GetOnTenantFailure())
+	assert.Equal(t, 1, nilCfg.GetTenantConcurrency())
+
+	emptyCfg := &Config{}
+	assert.Equal(t, OnTenantFailureStop, emptyCfg.GetOnTenantFailure())
+	assert.Equal(t, 1, emptyCfg.GetTenantConcurrency())
+}

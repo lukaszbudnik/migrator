@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/graph-gophers/graphql-go"
@@ -25,6 +27,7 @@ type mongoDBConnector struct {
 	client            *mongo.Client
 	db                *mongo.Database
 	initialised       bool
+	seqMu             sync.Mutex
 	lockMu            sync.Mutex
 	lockOwner         string
 	lockTTL           time.Duration
@@ -227,22 +230,24 @@ func (mc *mongoDBConnector) GetVersions() []types.Version {
 	}
 	defer cursor.Close(mc.ctx)
 
-	var versions []types.Version
+	versions := []types.Version{}
 	for cursor.Next(mc.ctx) {
 		var doc bson.M
 		if err := cursor.Decode(&doc); err != nil {
 			continue
 		}
 
-		versionID := doc["_id"].(int32)
+		versionID := bsonInt32(doc, "_id")
 		version := types.Version{
-			ID:      versionID,
-			Name:    doc["name"].(string),
-			Created: graphql.Time{Time: mc.convertToTime(doc["created"])},
+			ID:           versionID,
+			Name:         bsonString(doc, "name"),
+			Status:       types.NormalizeVersionStatus(bsonString(doc, "status")),
+			Created:      graphql.Time{Time: mc.convertToTime(doc["created"])},
+			DBMigrations: []types.DBMigration{},
 		}
 
 		// Get migrations for this version
-		migCursor, err := migrationsCol.Find(mc.ctx, bson.M{"version_id": versionID})
+		migCursor, err := migrationsCol.Find(mc.ctx, bson.M{"version_id": versionID}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
 		if err == nil {
 			for migCursor.Next(mc.ctx) {
 				var migDoc bson.M
@@ -279,15 +284,19 @@ func (mc *mongoDBConnector) GetVersionsByFile(file string) []types.Version {
 		if err := cursor.Decode(&doc); err != nil {
 			continue
 		}
-		versionIDs[doc["version_id"].(int32)] = true
+		versionIDs[bsonInt32(doc, "version_id")] = true
 	}
 
-	var versions []types.Version
+	versions := []types.Version{}
 	for versionID := range versionIDs {
 		if version, err := mc.GetVersionByID(versionID); err == nil {
 			versions = append(versions, *version)
 		}
 	}
+
+	sort.Slice(versions, func(i, j int) bool {
+		return versions[i].ID > versions[j].ID
+	})
 
 	return versions
 }
@@ -305,13 +314,15 @@ func (mc *mongoDBConnector) GetVersionByID(ID int32) (*types.Version, error) {
 	}
 
 	version := &types.Version{
-		ID:      doc["_id"].(int32),
-		Name:    doc["name"].(string),
-		Created: graphql.Time{Time: mc.convertToTime(doc["created"])},
+		ID:           bsonInt32(doc, "_id"),
+		Name:         bsonString(doc, "name"),
+		Status:       types.NormalizeVersionStatus(bsonString(doc, "status")),
+		Created:      graphql.Time{Time: mc.convertToTime(doc["created"])},
+		DBMigrations: []types.DBMigration{},
 	}
 
 	migrationsCol := mc.db.Collection(migratorMigrationsTable)
-	cursor, err := migrationsCol.Find(mc.ctx, bson.M{"version_id": ID})
+	cursor, err := migrationsCol.Find(mc.ctx, bson.M{"version_id": ID}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
 	if err == nil {
 		defer cursor.Close(mc.ctx)
 		for cursor.Next(mc.ctx) {
@@ -349,14 +360,16 @@ func (mc *mongoDBConnector) GetAppliedMigrations() []types.DBMigration {
 	}
 
 	col := mc.db.Collection(migratorMigrationsTable)
-	cursor, err := col.Find(mc.ctx, bson.M{}, options.Find().SetSort(bson.D{{Key: "name", Value: 1}, {Key: "source_dir", Value: 1}, {Key: "_id", Value: 1}}))
+	// Exclude failed rows while remaining backward-compatible with legacy documents that have no status field
+	filter := bson.M{"status": bson.M{"$ne": string(types.MigrationStatusFailed)}}
+	cursor, err := col.Find(mc.ctx, filter, options.Find().SetSort(bson.D{{Key: "name", Value: 1}, {Key: "source_dir", Value: 1}, {Key: "_id", Value: 1}}))
 	if err != nil {
 		common.LogError(mc.ctx, "Failed to get applied migrations: %v", err)
 		return []types.DBMigration{}
 	}
 	defer cursor.Close(mc.ctx)
 
-	var migrations []types.DBMigration
+	migrations := []types.DBMigration{}
 	for cursor.Next(mc.ctx) {
 		var doc bson.M
 		if err := cursor.Decode(&doc); err != nil {
@@ -371,6 +384,7 @@ func (mc *mongoDBConnector) GetAppliedMigrations() []types.DBMigration {
 func (mc *mongoDBConnector) CreateVersion(versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
 	if len(migrations) == 0 {
 		return &types.Summary{
+			Status:    types.VersionStatusCompleted,
 			StartedAt: graphql.Time{Time: time.Now()},
 			Duration:  0,
 		}, nil
@@ -386,9 +400,43 @@ func (mc *mongoDBConnector) CreateVersion(versionName string, action types.Actio
 	return mc.CreateVersionWithPlan(versionName, action, plan, int32(len(tenants)), dryRun)
 }
 
+func (mc *mongoDBConnector) updateVersionStatus(versionID int32, status types.VersionStatus) {
+	versionsCol := mc.db.Collection(migratorVersionsTable)
+	if _, err := versionsCol.UpdateOne(mc.ctx, bson.M{"_id": versionID}, bson.M{"$set": bson.M{"status": string(status)}}); err != nil {
+		common.LogError(mc.ctx, "Failed to update MongoDB version %d status to %s: %v", versionID, status, err)
+	}
+}
+
+func (mc *mongoDBConnector) executeMongoSchemaTask(versionID int32, action types.Action, task schemaTask, isTenant bool) schemaRunOutcome {
+	outcome := schemaRunOutcome{schema: task.schema, isTenant: isTenant}
+	for _, item := range task.items {
+		m := item.migration
+		if action == types.ActionApply {
+			if err := mc.executeMigration(m, task.schema); err != nil {
+				mCopy := m
+				outcome.failedMig = &mCopy
+				outcome.failedErr = err
+				if recErr := mc.recordMigration(versionID, mCopy, task.schema, types.MigrationStatusFailed, err.Error()); recErr != nil {
+					common.LogError(mc.ctx, "Failed to record failed MongoDB migration %s on %s: %v", mCopy.File, task.schema, recErr)
+				}
+				return outcome
+			}
+		}
+		if err := mc.recordMigration(versionID, m, task.schema, types.MigrationStatusApplied, ""); err != nil {
+			mCopy := m
+			outcome.failedMig = &mCopy
+			outcome.failedErr = fmt.Errorf("failed to record migration metadata: %w", err)
+			return outcome
+		}
+		outcome.applied = append(outcome.applied, item)
+	}
+	return outcome
+}
+
 func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version) {
 	if !hasPlannedWork(plan) {
 		return &types.Summary{
+			Status:    types.VersionStatusCompleted,
 			StartedAt: graphql.Time{Time: time.Now()},
 			Duration:  0,
 			Tenants:   totalTenants,
@@ -400,25 +448,24 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action typ
 		return nil, nil
 	}
 
-	startTime := time.Now()
-	summary := &types.Summary{
-		StartedAt: graphql.Time{Time: startTime},
-		Tenants:   totalTenants,
-	}
-
 	if dryRun {
-		mc.computePlanSummary(summary, plan)
-		summary.Duration = time.Since(startTime).Seconds()
-		return summary, nil
+		return buildDryRunResults(versionName, totalTenants, plan)
 	}
 
-	// Create version
+	if mc.config.GetTransactionMode() != config.TransactionModeMigration {
+		common.LogWarn(mc.ctx, "MongoDB DDL operations are non-transactional; recording each migration individually (requested transactionMode=%s)", mc.config.GetTransactionMode())
+	}
+
+	startTime := time.Now()
+
+	// Create version in_progress
 	versionsCol := mc.db.Collection(migratorVersionsTable)
 	versionID := mc.getNextSequence("version_id")
 	versionDoc := bson.M{
 		"_id":     versionID,
 		"name":    versionName,
-		"created": time.Now(),
+		"status":  string(types.VersionStatusInProgress),
+		"created": startTime,
 	}
 	_, err := versionsCol.InsertOne(mc.ctx, versionDoc)
 	if err != nil {
@@ -426,42 +473,96 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action typ
 		return nil, nil
 	}
 
-	version := &types.Version{
-		ID:      versionID,
-		Name:    versionName,
-		Created: graphql.Time{Time: time.Now()},
+	singleTasks, tenantTasks := splitPlanIntoSchemaTasks(plan)
+	var allOutcomes []schemaRunOutcome
+
+	// Phase 1: Single-schema migrations run sequentially before tenant fan-out
+	singleFailed := false
+	for _, task := range singleTasks {
+		outcome := mc.executeMongoSchemaTask(versionID, action, task, false)
+		allOutcomes = append(allOutcomes, outcome)
+		if outcome.failedMig != nil {
+			singleFailed = true
+			break
+		}
 	}
 
-	// Apply planned migrations
-	for _, pm := range plan {
-		if len(pm.Schemas) == 0 {
-			continue
-		}
-		migration := pm.Migration
-		for _, dbName := range pm.Schemas {
-			if action == types.ActionApply {
-				mc.executeMigration(migration, dbName)
+	// Phase 2: Tenant migrations run sequentially or with bounded concurrency
+	if !singleFailed && len(tenantTasks) > 0 {
+		stopOnFailure := mc.config.GetOnTenantFailure() == config.OnTenantFailureStop
+		concurrency := mc.config.GetTenantConcurrency()
+		if concurrency <= 1 || len(tenantTasks) == 1 {
+			for _, task := range tenantTasks {
+				outcome := mc.executeMongoSchemaTask(versionID, action, task, true)
+				allOutcomes = append(allOutcomes, outcome)
+				if outcome.failedMig != nil && stopOnFailure {
+					break
+				}
 			}
-			mc.recordMigration(versionID, migration, dbName, version)
-		}
-		switch migration.MigrationType {
-		case types.MigrationTypeSingleMigration:
-			summary.SingleMigrations++
-		case types.MigrationTypeSingleScript:
-			summary.SingleScripts++
-		case types.MigrationTypeTenantMigration:
-			summary.TenantMigrations++
-			summary.TenantMigrationsTotal += int32(len(pm.Schemas))
-		case types.MigrationTypeTenantScript:
-			summary.TenantScripts++
-			summary.TenantScriptsTotal += int32(len(pm.Schemas))
+		} else {
+			if concurrency > len(tenantTasks) {
+				concurrency = len(tenantTasks)
+			}
+			var stopFlag atomic.Bool
+			taskCh := make(chan int, len(tenantTasks))
+			for i := range tenantTasks {
+				taskCh <- i
+			}
+			close(taskCh)
+
+			tenantOutcomes := make([]schemaRunOutcome, len(tenantTasks))
+			ran := make([]bool, len(tenantTasks))
+			var wg sync.WaitGroup
+			for w := 0; w < concurrency; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range taskCh {
+						if stopOnFailure && stopFlag.Load() {
+							return
+						}
+						outcome := mc.executeMongoSchemaTask(versionID, action, tenantTasks[idx], true)
+						tenantOutcomes[idx] = outcome
+						ran[idx] = true
+						if outcome.failedMig != nil && stopOnFailure {
+							stopFlag.Store(true)
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			for i := range tenantOutcomes {
+				if ran[i] {
+					allOutcomes = append(allOutcomes, tenantOutcomes[i])
+				}
+			}
 		}
 	}
 
-	summary.MigrationsGrandTotal = summary.SingleMigrations + summary.TenantMigrationsTotal
-	summary.ScriptsGrandTotal = summary.SingleScripts + summary.TenantScriptsTotal
+	summary := &types.Summary{
+		VersionID: versionID,
+		StartedAt: graphql.Time{Time: startTime},
+		Tenants:   totalTenants,
+	}
+	firstFailure := aggregateOutcomesIntoSummary(summary, allOutcomes)
 	summary.Duration = time.Since(startTime).Seconds()
-	summary.VersionID = versionID
+
+	mc.updateVersionStatus(versionID, summary.Status)
+
+	version, err := mc.GetVersionByID(versionID)
+	if err != nil {
+		version = &types.Version{
+			ID:           versionID,
+			Name:         versionName,
+			Status:       summary.Status,
+			Created:      graphql.Time{Time: startTime},
+			DBMigrations: []types.DBMigration{},
+		}
+	}
+
+	if firstFailure != nil && mc.config.GetOnTenantFailure() == config.OnTenantFailureStop {
+		panic(fmt.Sprintf("MongoDB migration %v on database %s failed with error: %v (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err.Error(), versionID, summary.Status))
+	}
 
 	return summary, version
 }
@@ -472,47 +573,39 @@ func (mc *mongoDBConnector) CreateTenant(tenantName string, versionName string, 
 		return nil, nil
 	}
 
-	startTime := time.Now()
-
-	summary := &types.Summary{
-		StartedAt: graphql.Time{Time: startTime},
-		Tenants:   1,
+	var tenantMigrations []types.Migration
+	for _, m := range migrations {
+		if m.MigrationType == types.MigrationTypeTenantMigration || m.MigrationType == types.MigrationTypeTenantScript {
+			tenantMigrations = append(tenantMigrations, m)
+		}
 	}
 
 	if dryRun {
-		for _, migration := range migrations {
-			if migration.MigrationType == types.MigrationTypeTenantMigration {
-				summary.TenantMigrations++
-			} else if migration.MigrationType == types.MigrationTypeTenantScript {
-				summary.TenantScripts++
-			}
-		}
-		summary.TenantMigrationsTotal = summary.TenantMigrations
-		summary.TenantScriptsTotal = summary.TenantScripts
-		summary.MigrationsGrandTotal = summary.TenantMigrationsTotal
-		summary.ScriptsGrandTotal = summary.TenantScriptsTotal
-		summary.Duration = time.Since(startTime).Seconds()
-		return summary, nil
+		plan := buildPlanForTenants(tenantMigrations, []types.Tenant{{Name: tenantName}})
+		return buildDryRunResults(versionName, 1, plan)
 	}
+
+	startTime := time.Now()
 
 	// Create tenant
 	collectionName := mc.getTenantCollectionName()
 	fieldName := mc.getTenantFieldName()
 	tenantsCol := mc.db.Collection(collectionName)
-	tenantDoc := bson.M{fieldName: tenantName, "created": time.Now()}
+	tenantDoc := bson.M{fieldName: tenantName, "created": startTime}
 	_, err := tenantsCol.InsertOne(mc.ctx, tenantDoc)
 	if err != nil {
 		common.LogError(mc.ctx, "Failed to create tenant: %v", err)
 		return nil, nil
 	}
 
-	// Create version
+	// Create version in_progress
 	versionsCol := mc.db.Collection(migratorVersionsTable)
 	versionID := mc.getNextSequence("version_id")
 	versionDoc := bson.M{
 		"_id":     versionID,
 		"name":    versionName,
-		"created": time.Now(),
+		"status":  string(types.VersionStatusInProgress),
+		"created": startTime,
 	}
 	_, err = versionsCol.InsertOne(mc.ctx, versionDoc)
 	if err != nil {
@@ -520,33 +613,35 @@ func (mc *mongoDBConnector) CreateTenant(tenantName string, versionName string, 
 		return nil, nil
 	}
 
-	version := &types.Version{
-		ID:      versionID,
-		Name:    versionName,
-		Created: graphql.Time{Time: time.Now()},
+	items := make([]plannedItem, 0, len(tenantMigrations))
+	for i, m := range tenantMigrations {
+		items = append(items, plannedItem{planIdx: i, migration: m})
 	}
+	outcome := mc.executeMongoSchemaTask(versionID, action, schemaTask{schema: tenantName, items: items}, true)
+	summary := &types.Summary{
+		VersionID: versionID,
+		StartedAt: graphql.Time{Time: startTime},
+		Tenants:   1,
+	}
+	firstFailure := aggregateOutcomesIntoSummary(summary, []schemaRunOutcome{outcome})
+	summary.Duration = time.Since(startTime).Seconds()
 
-	// Apply tenant migrations
-	for _, migration := range migrations {
-		if migration.MigrationType == types.MigrationTypeTenantMigration || migration.MigrationType == types.MigrationTypeTenantScript {
-			if action == types.ActionApply {
-				mc.executeMigration(migration, tenantName)
-			}
-			mc.recordMigration(versionID, migration, tenantName, version)
-			if migration.MigrationType == types.MigrationTypeTenantMigration {
-				summary.TenantMigrations++
-			} else {
-				summary.TenantScripts++
-			}
+	mc.updateVersionStatus(versionID, summary.Status)
+
+	version, err := mc.GetVersionByID(versionID)
+	if err != nil {
+		version = &types.Version{
+			ID:           versionID,
+			Name:         versionName,
+			Status:       summary.Status,
+			Created:      graphql.Time{Time: startTime},
+			DBMigrations: []types.DBMigration{},
 		}
 	}
 
-	summary.TenantMigrationsTotal = summary.TenantMigrations
-	summary.TenantScriptsTotal = summary.TenantScripts
-	summary.MigrationsGrandTotal = summary.TenantMigrationsTotal
-	summary.ScriptsGrandTotal = summary.TenantScriptsTotal
-	summary.Duration = time.Since(startTime).Seconds()
-	summary.VersionID = versionID
+	if firstFailure != nil && mc.config.GetOnTenantFailure() == config.OnTenantFailureStop {
+		panic(fmt.Sprintf("MongoDB migration %v on database %s failed with error: %v (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err.Error(), versionID, summary.Status))
+	}
 
 	return summary, version
 }
@@ -807,7 +902,7 @@ func (mc *mongoDBConnector) convertToTime(v interface{}) time.Time {
 	}
 }
 
-func (mc *mongoDBConnector) executeMigration(migration types.Migration, dbName string) {
+func (mc *mongoDBConnector) executeMigration(migration types.Migration, dbName string) error {
 	targetDB := mc.client.Database(dbName)
 
 	// Replace schema placeholder
@@ -828,8 +923,10 @@ func (mc *mongoDBConnector) executeMigration(migration types.Migration, dbName s
 
 		if err := mc.executeMongoDBCommand(targetDB, line); err != nil {
 			common.LogError(mc.ctx, "Failed to execute command in migration %s (database %s): %v", migration.File, dbName, err)
+			return err
 		}
 	}
+	return nil
 }
 
 // executeMongoDBCommand parses and executes a MongoDB command
@@ -1153,7 +1250,7 @@ func (mc *mongoDBConnector) jsToJSON(js string) string {
 	return builder.String()
 }
 
-func (mc *mongoDBConnector) recordMigration(versionID int32, migration types.Migration, schema string, version *types.Version) {
+func (mc *mongoDBConnector) recordMigration(versionID int32, migration types.Migration, schema string, status types.MigrationStatus, errMsg string) error {
 	col := mc.db.Collection(migratorMigrationsTable)
 	migrationID := mc.getNextSequence("migration_id")
 
@@ -1168,24 +1265,22 @@ func (mc *mongoDBConnector) recordMigration(versionID int32, migration types.Mig
 		"contents":   migration.Contents,
 		"checksum":   migration.CheckSum,
 		"version_id": versionID,
+		"status":     string(status),
+		"error":      errMsg,
 	}
 
 	_, err := col.InsertOne(mc.ctx, doc)
 	if err != nil {
 		common.LogError(mc.ctx, "Failed to record migration: %v", err)
-		return
+		return err
 	}
-
-	dbMigration := types.DBMigration{
-		Migration: migration,
-		ID:        migrationID,
-		Schema:    schema,
-		Created:   graphql.Time{Time: time.Now()},
-	}
-	version.DBMigrations = append(version.DBMigrations, dbMigration)
+	return nil
 }
 
 func (mc *mongoDBConnector) getNextSequence(name string) int32 {
+	mc.seqMu.Lock()
+	defer mc.seqMu.Unlock()
+
 	col := mc.db.Collection("migrator_counters")
 	filter := bson.M{"_id": name}
 	update := bson.M{"$inc": bson.M{"seq": 1}}
@@ -1197,22 +1292,48 @@ func (mc *mongoDBConnector) getNextSequence(name string) int32 {
 		return 1
 	}
 
-	return result["seq"].(int32)
+	return bsonInt32(result, "seq")
+}
+
+func bsonString(doc bson.M, key string) string {
+	if v, ok := doc[key]; ok && v != nil {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func bsonInt32(doc bson.M, key string) int32 {
+	if v, ok := doc[key]; ok && v != nil {
+		switch n := v.(type) {
+		case int32:
+			return n
+		case int64:
+			return int32(n)
+		case int:
+			return int32(n)
+		}
+	}
+	return 0
 }
 
 func (mc *mongoDBConnector) docToDBMigration(doc bson.M) types.DBMigration {
 	return types.DBMigration{
 		Migration: types.Migration{
-			Name:          doc["name"].(string),
-			SourceDir:     doc["source_dir"].(string),
-			File:          doc["filename"].(string),
-			MigrationType: types.MigrationType(doc["type"].(int32)),
-			Contents:      doc["contents"].(string),
-			CheckSum:      doc["checksum"].(string),
+			Name:          bsonString(doc, "name"),
+			SourceDir:     bsonString(doc, "source_dir"),
+			File:          bsonString(doc, "filename"),
+			MigrationType: types.MigrationType(bsonInt32(doc, "type")),
+			Contents:      bsonString(doc, "contents"),
+			CheckSum:      bsonString(doc, "checksum"),
 		},
-		ID:      doc["_id"].(int32),
-		Schema:  doc["db_schema"].(string),
-		Created: graphql.Time{Time: mc.convertToTime(doc["created"])},
+		ID:        bsonInt32(doc, "_id"),
+		VersionID: bsonInt32(doc, "version_id"),
+		Schema:    bsonString(doc, "db_schema"),
+		Status:    types.NormalizeMigrationStatus(bsonString(doc, "status")),
+		Error:     bsonString(doc, "error"),
+		Created:   graphql.Time{Time: mc.convertToTime(doc["created"])},
 	}
 }
 

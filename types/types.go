@@ -67,10 +67,49 @@ type Tenant struct {
 	Name string `json:"name"`
 }
 
+// VersionStatus represents the lifecycle state of a migrator version run
+type VersionStatus string
+
+const (
+	VersionStatusInProgress VersionStatus = "in_progress"
+	VersionStatusCompleted  VersionStatus = "completed"
+	VersionStatusFailed     VersionStatus = "failed"
+	VersionStatusPartial    VersionStatus = "partial"
+)
+
+// NormalizeVersionStatus maps empty/legacy values to VersionStatusCompleted
+func NormalizeVersionStatus(s string) VersionStatus {
+	switch VersionStatus(s) {
+	case VersionStatusInProgress, VersionStatusCompleted, VersionStatusFailed, VersionStatusPartial:
+		return VersionStatus(s)
+	default:
+		return VersionStatusCompleted
+	}
+}
+
+// MigrationStatus represents the execution state of an individual migration record
+type MigrationStatus string
+
+const (
+	MigrationStatusApplied MigrationStatus = "applied"
+	MigrationStatusFailed  MigrationStatus = "failed"
+)
+
+// NormalizeMigrationStatus maps empty/legacy values to MigrationStatusApplied
+func NormalizeMigrationStatus(s string) MigrationStatus {
+	switch MigrationStatus(s) {
+	case MigrationStatusApplied, MigrationStatusFailed:
+		return MigrationStatus(s)
+	default:
+		return MigrationStatusApplied
+	}
+}
+
 // Version contains information about migrator versions
 type Version struct {
 	ID           int32         `json:"id"`
 	Name         string        `json:"name"`
+	Status       VersionStatus `json:"status"`
 	Created      graphql.Time  `json:"created"`
 	DBMigrations []DBMigration `json:"dbMigrations"`
 }
@@ -88,9 +127,12 @@ type Migration struct {
 // DBMigration embeds Migration and adds DB-specific fields
 type DBMigration struct {
 	Migration
-	ID      int32        `json:"id"`
-	Schema  string       `json:"schema"`
-	Created graphql.Time `json:"created"`
+	ID        int32           `json:"id"`
+	VersionID int32           `json:"versionId,omitempty"`
+	Schema    string          `json:"schema"`
+	Status    MigrationStatus `json:"status"`
+	Error     string          `json:"error,omitempty"`
+	Created   graphql.Time    `json:"created"`
 }
 
 // PlannedMigration pairs a migration with the exact target schemas it should run against
@@ -99,20 +141,68 @@ type PlannedMigration struct {
 	Schemas   []string
 }
 
+// PendingMigration represents a single pending migration for a specific target schema (without SQL contents)
+type PendingMigration struct {
+	Schema        string        `json:"schema"`
+	Name          string        `json:"name"`
+	MigrationType MigrationType `json:"migrationType"`
+	SourceDir     string        `json:"sourceDir"`
+	File          string        `json:"file"`
+	CheckSum      string        `json:"checkSum"`
+}
+
+// FailureInfo describes the most recent unresolved migration failure for a schema/tenant
+type FailureInfo struct {
+	VersionID   int32        `json:"versionId"`
+	VersionName string       `json:"versionName"`
+	File        string       `json:"file"`
+	Error       string       `json:"error"`
+	Created     graphql.Time `json:"created"`
+}
+
+// TenantStatus summarizes migration state for a single tenant schema
+type TenantStatus struct {
+	Tenant             string       `json:"tenant"`
+	AppliedCount       int32        `json:"appliedCount"`
+	PendingCount       int32        `json:"pendingCount"`
+	UpToDate           bool         `json:"upToDate"`
+	LastVersionID      *int32       `json:"lastVersionId,omitempty"`
+	LastVersionName    *string      `json:"lastVersionName,omitempty"`
+	ChecksumMismatches []string     `json:"checksumMismatches"`
+	LastFailure        *FailureInfo `json:"lastFailure,omitempty"`
+}
+
+// StatusOverview provides an aggregate dashboard overview across all tenants
+type StatusOverview struct {
+	TotalTenants           int32          `json:"totalTenants"`
+	UpToDateTenants        int32          `json:"upToDateTenants"`
+	OutOfDateTenants       int32          `json:"outOfDateTenants"`
+	FailedTenants          int32          `json:"failedTenants"`
+	TotalPendingMigrations int32          `json:"totalPendingMigrations"`
+	ChecksumValid          bool           `json:"checksumValid"`
+	LastVersionID          *int32         `json:"lastVersionId,omitempty"`
+	LastVersionName        *string        `json:"lastVersionName,omitempty"`
+	LastVersionStatus      *VersionStatus `json:"lastVersionStatus,omitempty"`
+	Tenants                []TenantStatus `json:"tenants"`
+}
+
 // Summary contains summary information about executed migrations
 type Summary struct {
-	VersionID             int32        `json:"versionId"`
-	StartedAt             graphql.Time `json:"startedAt"`
-	Duration              float64      `json:"duration"`
-	Tenants               int32        `json:"tenants"`
-	SingleMigrations      int32        `json:"singleMigrations"`
-	TenantMigrations      int32        `json:"tenantMigrations"`
-	TenantMigrationsTotal int32        `json:"tenantMigrationsTotal"` // tenant migrations for all tenants
-	MigrationsGrandTotal  int32        `json:"migrationsGrandTotal"`  // total number of all migrations applied
-	SingleScripts         int32        `json:"singleScripts"`
-	TenantScripts         int32        `json:"tenantScripts"`
-	TenantScriptsTotal    int32        `json:"tenantScriptsTotal"` // tenant scripts for all tenants
-	ScriptsGrandTotal     int32        `json:"scriptsGrandTotal"`  // total number of all scripts applied
+	VersionID             int32         `json:"versionId"`
+	Status                VersionStatus `json:"status"`
+	StartedAt             graphql.Time  `json:"startedAt"`
+	Duration              float64       `json:"duration"`
+	Tenants               int32         `json:"tenants"`
+	FailedTenants         int32         `json:"failedTenants"`
+	FailedMigrations      int32         `json:"failedMigrations"`
+	SingleMigrations      int32         `json:"singleMigrations"`
+	TenantMigrations      int32         `json:"tenantMigrations"`
+	TenantMigrationsTotal int32         `json:"tenantMigrationsTotal"` // tenant migrations for all tenants
+	MigrationsGrandTotal  int32         `json:"migrationsGrandTotal"`  // total number of all migrations applied
+	SingleScripts         int32         `json:"singleScripts"`
+	TenantScripts         int32         `json:"tenantScripts"`
+	TenantScriptsTotal    int32         `json:"tenantScriptsTotal"` // tenant scripts for all tenants
+	ScriptsGrandTotal     int32         `json:"scriptsGrandTotal"`  // total number of all scripts applied
 }
 
 // CreateResults contains results of CreateVersion or CreateTenant

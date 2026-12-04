@@ -13,12 +13,13 @@ type msSQLDialect struct {
 }
 
 const (
-	insertMigrationMSSQLDialectSQL      = "insert into %v.%v (name, source_dir, filename, type, db_schema, contents, checksum, version_id) values (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8)"
+	insertMigrationMSSQLDialectSQL      = "insert into %v.%v (name, source_dir, filename, type, db_schema, contents, checksum, version_id, status, error) values (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10)"
 	insertTenantMSSQLDialectSQL         = "insert into %v.%v (name) values (@p1)"
-	insertVersionMSSQLSQLDialectSQL     = "insert into %v.%v (name) output inserted.id values (@p1)"
-	selectVersionsByFileMSSQLDialectSQL = "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from %v.%v mv left join %v.%v mm on mv.id = mm.version_id where mv.id in (select version_id from %v.%v where filename = @p1) order by vid desc, mid asc"
-	selectVersionByIDMSSQLDialectSQL    = "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from %v.%v mv left join %v.%v mm on mv.id = mm.version_id where mv.id = @p1 order by mid asc"
-	selectMigrationByIDMSSQLDialectSQL  = "select id, name, source_dir, filename, type, db_schema, created, contents, checksum from %v.%v where id = @p1"
+	insertVersionMSSQLSQLDialectSQL     = "insert into %v.%v (name, status) output inserted.id values (@p1, @p2)"
+	updateVersionStatusMSSQLDialectSQL  = "update %v.%v set status = @p1 where id = @p2"
+	selectVersionsByFileMSSQLDialectSQL = "select mv.id as vid, mv.name as vname, mv.status as vstatus, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum, mm.status as mstatus, mm.error from %v.%v mv left join %v.%v mm on mv.id = mm.version_id where mv.id in (select version_id from %v.%v where filename = @p1) order by vid desc, mid asc"
+	selectVersionByIDMSSQLDialectSQL    = "select mv.id as vid, mv.name as vname, mv.status as vstatus, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum, mm.status as mstatus, mm.error from %v.%v mv left join %v.%v mm on mv.id = mm.version_id where mv.id = @p1 order by mid asc"
+	selectMigrationByIDMSSQLDialectSQL  = "select id, version_id, name, source_dir, filename, type, db_schema, created, contents, checksum, status, error from %v.%v where id = @p1"
 	tryAcquireLockMSSQLDialectSQL       = "SET NOCOUNT ON; DECLARE @result INT; EXEC @result = sp_getapplock @Resource = @p1, @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; SELECT @result;"
 	releaseLockMSSQLDialectSQL          = "SET NOCOUNT ON; DECLARE @result INT; EXEC @result = sp_releaseapplock @Resource = @p1, @LockOwner = 'Session'; SELECT @result;"
 	createTenantsTableMSSQLDialectSQL   = `
@@ -43,7 +44,9 @@ BEGIN
     db_schema varchar(200) not null,
     created datetime default CURRENT_TIMESTAMP,
 		contents text,
-		checksum varchar(64)
+		checksum varchar(64),
+		status varchar(20) not null default 'applied',
+		error nvarchar(max)
   );
 END
 `
@@ -60,6 +63,7 @@ begin
   create table [%v].%v (
     id int identity (1,1) primary key,
     name varchar(200) not null,
+    status varchar(20) not null default 'completed',
     created datetime default CURRENT_TIMESTAMP
   );
   -- workaround for MSSQL not finding a newly created column
@@ -79,6 +83,14 @@ begin
   select @cn = name from sys.default_constraints where parent_object_id = object_id('[%v].%v') and name like '%%ver%%';
   EXEC ('alter table [%v].%v drop constraint ' + @cn);
 end
+`
+	upgradeMetadataMSSQLDialectSQL = `
+IF COL_LENGTH('%v.%v', 'status') IS NULL
+  ALTER TABLE [%v].%v ADD status varchar(20) NOT NULL DEFAULT 'completed';
+IF COL_LENGTH('%v.%v', 'status') IS NULL
+  ALTER TABLE [%v].%v ADD status varchar(20) NOT NULL DEFAULT 'applied';
+IF COL_LENGTH('%v.%v', 'error') IS NULL
+  ALTER TABLE [%v].%v ADD error nvarchar(max) NULL;
 `
 )
 
@@ -127,8 +139,17 @@ func (md *msSQLDialect) GetVersionInsertSQL() string {
 	return fmt.Sprintf(insertVersionMSSQLSQLDialectSQL, migratorSchema, migratorVersionsTable)
 }
 
+func (md *msSQLDialect) GetVersionUpdateStatusSQL() string {
+	return fmt.Sprintf(updateVersionStatusMSSQLDialectSQL, migratorSchema, migratorVersionsTable)
+}
+
 func (md *msSQLDialect) GetCreateVersionsTableSQL() []string {
 	return []string{fmt.Sprintf(versionsTableSetupMSSQLDialectSQL, migratorSchema, migratorVersionsTable, migratorSchema, migratorVersionsTable, migratorSchema, migratorMigrationsTable, migratorSchema, migratorMigrationsTable, migratorSchema, migratorVersionsTable, migratorSchema, migratorMigrationsTable, migratorSchema, migratorMigrationsTable, migratorSchema, migratorVersionsTable, migratorSchema, migratorMigrationsTable, migratorSchema, migratorMigrationsTable, migratorSchema, migratorMigrationsTable)}
+}
+
+// GetUpgradeMetadataSQL idempotently adds status and error columns to existing MSSQL migrator metadata tables.
+func (md *msSQLDialect) GetUpgradeMetadataSQL() []string {
+	return []string{fmt.Sprintf(upgradeMetadataMSSQLDialectSQL, migratorSchema, migratorVersionsTable, migratorSchema, migratorVersionsTable, migratorSchema, migratorMigrationsTable, migratorSchema, migratorMigrationsTable, migratorSchema, migratorMigrationsTable, migratorSchema, migratorMigrationsTable)}
 }
 
 func (md *msSQLDialect) GetVersionsByFileSQL() string {
