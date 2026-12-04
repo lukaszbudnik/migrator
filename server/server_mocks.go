@@ -33,11 +33,11 @@ func (m *mockedCoordinator) Dispose() {
 }
 
 func (m *mockedCoordinator) CreateTenant(string, types.Action, bool, string) *types.CreateResults {
-	return &types.CreateResults{Summary: &types.Summary{}, Version: &types.Version{}}
+	return &types.CreateResults{Summary: &types.Summary{Status: types.VersionStatusCompleted}, Version: &types.Version{Status: types.VersionStatusCompleted}}
 }
 
 func (m *mockedCoordinator) CreateVersion(string, types.Action, bool) *types.CreateResults {
-	return &types.CreateResults{Summary: &types.Summary{}, Version: &types.Version{}}
+	return &types.CreateResults{Summary: &types.Summary{Status: types.VersionStatusCompleted}, Version: &types.Version{Status: types.VersionStatusCompleted}}
 }
 
 func (m *mockedCoordinator) GetSourceMigrations(_ *coordinator.SourceMigrationFilters) []types.Migration {
@@ -98,6 +98,14 @@ func (m *mockedCoordinator) GetVersionsByFile(file string) []types.Version {
 // part of interface but not used in server tests - tested in data package
 func (m *mockedCoordinator) GetVersionByID(ID int32) (*types.Version, error) {
 	return nil, nil
+}
+
+func (m *mockedCoordinator) GetPendingMigrations(*coordinator.PendingMigrationFilters) []types.PendingMigration {
+	return []types.PendingMigration{}
+}
+
+func (m *mockedCoordinator) GetStatus(*string) types.StatusOverview {
+	return types.StatusOverview{ChecksumValid: true, Tenants: []types.TenantStatus{}}
 }
 
 func (m *mockedCoordinator) VerifySourceMigrationsCheckSums() (bool, []types.Migration) {

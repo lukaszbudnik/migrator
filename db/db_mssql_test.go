@@ -37,7 +37,7 @@ func TestMSSQLGetMigrationInsertSQL(t *testing.T) {
 
 	insertMigrationSQL := dialect.GetMigrationInsertSQL()
 
-	assert.Equal(t, "insert into migrator.migrator_migrations (name, source_dir, filename, type, db_schema, contents, checksum, version_id) values (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8)", insertMigrationSQL)
+	assert.Equal(t, "insert into migrator.migrator_migrations (name, source_dir, filename, type, db_schema, contents, checksum, version_id, status, error) values (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10)", insertMigrationSQL)
 }
 
 func TestMSSQLGetTenantInsertSQLDefault(t *testing.T) {
@@ -100,7 +100,9 @@ BEGIN
     db_schema varchar(200) not null,
     created datetime default CURRENT_TIMESTAMP,
 		contents text,
-		checksum varchar(64)
+		checksum varchar(64),
+		status varchar(20) not null default 'applied',
+		error nvarchar(max)
   );
 END
 `
@@ -148,7 +150,7 @@ func TestMSSQLGetVersionInsertSQL(t *testing.T) {
 
 	versionInsertSQL := dialect.GetVersionInsertSQL()
 
-	assert.Equal(t, "insert into migrator.migrator_versions (name) output inserted.id values (@p1)", versionInsertSQL)
+	assert.Equal(t, "insert into migrator.migrator_versions (name, status) output inserted.id values (@p1, @p2)", versionInsertSQL)
 }
 
 func TestMSSQLGetCreateVersionsTableSQL(t *testing.T) {
@@ -168,6 +170,7 @@ begin
   create table [migrator].migrator_versions (
     id int identity (1,1) primary key,
     name varchar(200) not null,
+    status varchar(20) not null default 'completed',
     created datetime default CURRENT_TIMESTAMP
   );
   -- workaround for MSSQL not finding a newly created column
@@ -201,7 +204,7 @@ func TestMSSQLGetVersionsByFileSQL(t *testing.T) {
 
 	versionsByFile := dialect.GetVersionsByFileSQL()
 
-	assert.Equal(t, "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from migrator.migrator_versions mv left join migrator.migrator_migrations mm on mv.id = mm.version_id where mv.id in (select version_id from migrator.migrator_migrations where filename = @p1) order by vid desc, mid asc", versionsByFile)
+	assert.Equal(t, "select mv.id as vid, mv.name as vname, mv.status as vstatus, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum, mm.status as mstatus, mm.error from migrator.migrator_versions mv left join migrator.migrator_migrations mm on mv.id = mm.version_id where mv.id in (select version_id from migrator.migrator_migrations where filename = @p1) order by vid desc, mid asc", versionsByFile)
 }
 
 func TestMSSQLGetVersionByIDSQL(t *testing.T) {
@@ -213,7 +216,7 @@ func TestMSSQLGetVersionByIDSQL(t *testing.T) {
 
 	versionByID := dialect.GetVersionByIDSQL()
 
-	assert.Equal(t, "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from migrator.migrator_versions mv left join migrator.migrator_migrations mm on mv.id = mm.version_id where mv.id = @p1 order by mid asc", versionByID)
+	assert.Equal(t, "select mv.id as vid, mv.name as vname, mv.status as vstatus, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum, mm.status as mstatus, mm.error from migrator.migrator_versions mv left join migrator.migrator_migrations mm on mv.id = mm.version_id where mv.id = @p1 order by mid asc", versionByID)
 }
 
 func TestMSSQLGetMigrationByIDSQL(t *testing.T) {
@@ -225,5 +228,5 @@ func TestMSSQLGetMigrationByIDSQL(t *testing.T) {
 
 	migrationByID := dialect.GetMigrationByIDSQL()
 
-	assert.Equal(t, "select id, name, source_dir, filename, type, db_schema, created, contents, checksum from migrator.migrator_migrations where id = @p1", migrationByID)
+	assert.Equal(t, "select id, version_id, name, source_dir, filename, type, db_schema, created, contents, checksum, status, error from migrator.migrator_migrations where id = @p1", migrationByID)
 }

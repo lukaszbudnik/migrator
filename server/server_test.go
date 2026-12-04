@@ -106,6 +106,9 @@ func TestCreateRouterAndPrometheus(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "text/plain; version=0.0.4; charset=utf-8; escaping=underscores", w.Result().Header.Get("Content-Type"))
 	assert.Contains(t, w.Body.String(), "migrator_gin_info")
+	assert.Contains(t, w.Body.String(), "migrator_gin_pending_migrations")
+	assert.Contains(t, w.Body.String(), "migrator_gin_tenants_out_of_date")
+	assert.Contains(t, w.Body.String(), "migrator_gin_tenants_failed")
 }
 
 // /health

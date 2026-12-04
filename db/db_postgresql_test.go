@@ -35,7 +35,7 @@ func TestPostgreSQLGetMigrationInsertSQL(t *testing.T) {
 
 	insertMigrationSQL := dialect.GetMigrationInsertSQL()
 
-	assert.Equal(t, "insert into migrator.migrator_migrations (name, source_dir, filename, type, db_schema, contents, checksum, version_id) values ($1, $2, $3, $4, $5, $6, $7, $8)", insertMigrationSQL)
+	assert.Equal(t, "insert into migrator.migrator_migrations (name, source_dir, filename, type, db_schema, contents, checksum, version_id, status, error) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)", insertMigrationSQL)
 }
 
 func TestPostgreSQLGetTenantInsertSQLDefault(t *testing.T) {
@@ -61,7 +61,7 @@ func TestPostgreSQLGetVersionInsertSQL(t *testing.T) {
 
 	versionInsertSQL := dialect.GetVersionInsertSQL()
 
-	assert.Equal(t, "insert into migrator.migrator_versions (name) values ($1) returning id", versionInsertSQL)
+	assert.Equal(t, "insert into migrator.migrator_versions (name, status) values ($1, $2) returning id", versionInsertSQL)
 }
 
 func TestPostgreSQLGetCreateVersionsTableSQL(t *testing.T) {
@@ -81,12 +81,13 @@ if not exists (select * from information_schema.tables where table_schema = 'mig
   create table migrator.migrator_versions (
     id serial primary key,
     name varchar(200) not null,
+    status varchar(20) not null default 'completed',
     created timestamp with time zone default now()
   );
   alter table migrator.migrator_migrations add column version_id integer;
   create index migrator_versions_version_id_idx on migrator.migrator_migrations (version_id);
   if exists (select * from migrator.migrator_migrations) then
-    insert into migrator.migrator_versions (name) values ('Initial version');
+    insert into migrator.migrator_versions (name, status) values ('Initial version', 'completed');
     -- initial version_id sequence is always 1
     update migrator.migrator_migrations set version_id = 1;
   end if;
@@ -109,7 +110,7 @@ func TestPostgreSQLGetVersionsByFileSQL(t *testing.T) {
 
 	versionsByFile := dialect.GetVersionsByFileSQL()
 
-	assert.Equal(t, "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from migrator.migrator_versions mv left join migrator.migrator_migrations mm on mv.id = mm.version_id where mv.id in (select version_id from migrator.migrator_migrations where filename = $1) order by vid desc, mid asc", versionsByFile)
+	assert.Equal(t, "select mv.id as vid, mv.name as vname, mv.status as vstatus, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum, mm.status as mstatus, mm.error from migrator.migrator_versions mv left join migrator.migrator_migrations mm on mv.id = mm.version_id where mv.id in (select version_id from migrator.migrator_migrations where filename = $1) order by vid desc, mid asc", versionsByFile)
 }
 
 func TestPostgreSQLGetVersionByIDSQL(t *testing.T) {
@@ -121,7 +122,7 @@ func TestPostgreSQLGetVersionByIDSQL(t *testing.T) {
 
 	versionsByID := dialect.GetVersionByIDSQL()
 
-	assert.Equal(t, "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from migrator.migrator_versions mv left join migrator.migrator_migrations mm on mv.id = mm.version_id where mv.id = $1 order by mid asc", versionsByID)
+	assert.Equal(t, "select mv.id as vid, mv.name as vname, mv.status as vstatus, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum, mm.status as mstatus, mm.error from migrator.migrator_versions mv left join migrator.migrator_migrations mm on mv.id = mm.version_id where mv.id = $1 order by mid asc", versionsByID)
 }
 
 func TestPostgreSQLGetMigrationByIDSQL(t *testing.T) {
@@ -133,5 +134,5 @@ func TestPostgreSQLGetMigrationByIDSQL(t *testing.T) {
 
 	migrationByID := dialect.GetMigrationByIDSQL()
 
-	assert.Equal(t, "select id, name, source_dir, filename, type, db_schema, created, contents, checksum from migrator.migrator_migrations where id = $1", migrationByID)
+	assert.Equal(t, "select id, version_id, name, source_dir, filename, type, db_schema, created, contents, checksum, status, error from migrator.migrator_migrations where id = $1", migrationByID)
 }

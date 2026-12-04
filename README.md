@@ -218,7 +218,9 @@ migrations/
 - **Ordering**: single and tenant migrations are sorted together by file name across all directories, so a timestamp prefix (`YYYYMMDDHHMM.sql`) is the recommended naming convention. Scripts run after migrations.
 - **`{schema}` placeholder**: use it in SQL and migrator replaces it with the target schema (the directory name or the tenant name).
 - **Tenants**: by default, tenants are stored in `migrator.migrator_tenants`. You can point migrator at your own table (see [Custom tenants support](#custom-tenants-support)). Applied migrations are tracked per `(file, schema)` pair, so lagging or externally added tenants automatically catch up on the next `createVersion` (see [Managing external and lagging tenants](#managing-external-and-lagging-tenants)).
-- **Versions**: every `createVersion` / `createTenant` call creates a named version that groups all migrations applied in that run. You can query versions through the API.
+- **Versions**: every `createVersion` / `createTenant` call creates a named version with a lifecycle status (`in_progress`, `completed`, `partial`, `failed`) grouping all executed migrations (including per-migration `status` and `error` on failures) for auditing and troubleshooting.
+- **Transaction modes & partial-failure safety**: choose `transactionMode: version | tenant | migration`, failure policy `onTenantFailure: stop | continue`, and parallel tenant workers `tenantConcurrency: N`. MySQL and MongoDB default to `migration` mode so metadata always matches reality across implicit/non-transactional DDL; PostgreSQL and MS SQL Server default to `version` and support `tenant` mode for per-tenant isolation. See [Transaction modes, partial-failure safety, and status queries](#transaction-modes-partial-failure-safety-and-status-queries).
+- **Read-only status & pending queries**: use `pending` to preview pending migrations per tenant/schema without DB writes, and `status` to inspect per-tenant counts, last applied version, checksum issues, and unresolved failures alongside Prometheus alerting gauges.
 - **Actions**: `Apply` (default) executes pending migrations, `Sync` records migrations as applied without executing them (useful for adopting migrator on an existing database), and `Repair` reconciles stored checksums after deliberate edits to already-applied migrations. All three support `dryRun`.
 - **Checksum validation**: a SHA-256 checksum is stored for every applied migration and verified before `createVersion` and `createTenant` run (scripts are exempt). If an already-applied migration was modified, the run is blocked until reconciled via `Repair` (or disabled with `validateCheckSums: false`). See [Checksum validation and Repair](#checksum-validation-and-repair).
 - **Concurrency locking**: `createVersion` and `createTenant` acquire a database-level exclusive lock (PostgreSQL advisory lock, MySQL `GET_LOCK`, MS SQL `sp_getapplock`, MongoDB lease-backed lock document) before computing pending migrations, so concurrent pods or CI jobs never apply the same migration twice. Configure the wait timeout with `lockTimeout` (default `30s`).
@@ -302,6 +304,15 @@ lockTimeout: 30s
 # optional, verify SHA-256 checksums of already-applied migrations before Apply/Sync/createTenant
 # defaults to true; set to false to bypass checksum validation
 validateCheckSums: true
+# optional, transaction boundary strategy: version | tenant | migration
+# defaults to "version" for PostgreSQL/MSSQL and "migration" for MySQL/MongoDB
+transactionMode: tenant
+# optional, behavior when a tenant fails in tenant or migration transactionMode: stop | continue
+# defaults to "stop"
+onTenantFailure: stop
+# optional, number of parallel tenant workers when transactionMode is "tenant" or "migration"
+# defaults to 1 (sequential); single-schema migrations always run sequentially before tenant fan-out
+tenantConcurrency: 1
 ```
 
 ### Env variables substitution
@@ -613,6 +624,100 @@ When using migrator's `createTenant` mutation, migrator creates the tenant schem
    - **Tracked in `migrator_migrations`** (e.g. migrations `001`–`002` were recorded by migrator, `003`–`004` were missed): no manual step needed — `createVersion(action: Apply)` applies only `003`–`004` to that tenant (previewable with `dryRun: true`).
    - **Applied manually outside migrator (untracked in `migrator_migrations`):** if your migrations are idempotent (`IF NOT EXISTS`), run `createVersion(action: Apply)`. Otherwise, either run `createVersion(action: Sync)` against the release containing only the manually applied files (`001`–`002`) before deploying latest (`001`–`004`) with `Apply`, or finish applying the remaining files manually and run `createVersion(action: Sync)` once.
 
+### Transaction modes, partial-failure safety, and status queries
+
+migrator supports three transaction strategies via `transactionMode` to match each database's transactional DDL capabilities and multi-tenant scale:
+
+| Mode | Transaction scope | Best for | Default on |
+| ---- | ----------------- | -------- | ---------- |
+| `version` | One transaction for the entire `createVersion` run | All-or-nothing deployments on databases with transactional DDL | PostgreSQL, MS SQL Server |
+| `tenant` | One transaction per schema/tenant | Large multi-tenant fleets — isolates a bad tenant, reduces lock/WAL bloat, enables `tenantConcurrency` | *(opt-in)* |
+| `migration` | One transaction per migration file per schema | Databases without transactional DDL — metadata row commits immediately with each migration so reruns resume at the exact failing file | MySQL, MongoDB |
+
+**Per-driver guarantees:**
+
+- **PostgreSQL & MS SQL Server:** Full transactional DDL in `version` and `tenant` modes. In `tenant` mode, if migration *k* fails for one tenant, all migrations for that tenant roll back cleanly while healthy tenants commit. Even when `version` mode rolls back a failing run, migrator records a standalone `failed` audit version and the exact database error message in `migrator_migrations`.
+- **MySQL:** DDL statements (`CREATE TABLE`, `ALTER TABLE`, etc.) trigger an implicit commit in MySQL regardless of transaction scope. With the default `migration` mode, each migration commits its own metadata row immediately after execution — if migration *k* of *n* fails, migrations `1..k-1` remain recorded as `applied`, migration *k* is recorded as `failed` with the exact MySQL error, and re-running `createVersion` after fixing migration *k* resumes at `k..n` without re-applying `1..k-1`.
+- **MongoDB:** Schema/index operations are non-transactional across databases. Each migration is recorded immediately as `applied` or `failed` (with the exact MongoDB command error), and failed migrations are excluded from applied history so reruns automatically resume from the failing file.
+
+**Failure policy & parallel tenant execution:**
+
+- `onTenantFailure: stop` *(default)* stops launching further tenants after a failure, marks the version `partial` (if some migrations succeeded) or `failed` (if none succeeded), persists the error, and returns an error from `createVersion`.
+- `onTenantFailure: continue` *(in `tenant` or `migration` mode)* continues processing remaining healthy tenants, records every failure with its exact DB error, and returns the `CreateResults` payload with `status: partial` (or `failed`), `failedTenants`, and `failedMigrations`.
+- `tenantConcurrency: N` *(default `1`)* executes tenant schemas concurrently with up to `N` workers in `tenant` or `migration` mode. Single-schema migrations always execute sequentially first before tenant fan-out.
+
+> **⚠️ Behavioral changes & zero-downtime upgrade notes:**
+>
+> 1. **MySQL and MongoDB default `transactionMode`:** MySQL and MongoDB now default to `transactionMode: migration` instead of `version` so partial failures never leave metadata out of sync with implicitly committed DDL. If you need the legacy single-transaction behavior on MySQL, set `transactionMode: version` explicitly in `migrator.yaml`.
+> 2. **MongoDB command errors:** MongoDB migrations now fail and record their error when a command fails instead of logging and continuing.
+> 3. **Automatic metadata table upgrade:** On first startup against an existing pre-upgrade SQL database, migrator automatically adds `migrator_versions.status` (`DEFAULT 'completed'`), `migrator_migrations.status` (`DEFAULT 'applied'`), and `migrator_migrations.error` (`NULL`) under the DB lock with zero downtime. Legacy MongoDB documents without a `status` field are treated as `completed` / `applied` automatically. If your SQL migration role does not hold `ALTER TABLE` privileges on the `migrator` schema, have a DBA run once before upgrading:
+>    - **PostgreSQL:** `ALTER TABLE migrator.migrator_versions ADD COLUMN IF NOT EXISTS status varchar(20) NOT NULL DEFAULT 'completed'; ALTER TABLE migrator.migrator_migrations ADD COLUMN IF NOT EXISTS status varchar(20) NOT NULL DEFAULT 'applied'; ALTER TABLE migrator.migrator_migrations ADD COLUMN IF NOT EXISTS error text;`
+>    - **MySQL:** `ALTER TABLE migrator.migrator_versions ADD COLUMN status varchar(20) NOT NULL DEFAULT 'completed'; ALTER TABLE migrator.migrator_migrations ADD COLUMN status varchar(20) NOT NULL DEFAULT 'applied'; ALTER TABLE migrator.migrator_migrations ADD COLUMN error text;`
+>    - **MS SQL Server:** `ALTER TABLE [migrator].migrator_versions ADD status varchar(20) NOT NULL DEFAULT 'completed'; ALTER TABLE [migrator].migrator_migrations ADD status varchar(20) NOT NULL DEFAULT 'applied'; ALTER TABLE [migrator].migrator_migrations ADD error nvarchar(max) NULL;`
+
+#### Inspecting pending migrations (`pending`) and fleet health (`status`)
+
+Both `pending` and `status` are cheap, read-only queries (no DB lock, no transactions, no writes):
+
+```bash
+# Preview pending migrations for a specific tenant (no SQL contents returned)
+curl -s -d @- http://localhost:$MIGRATOR_PORT/v2/service <<EOF | jq
+{
+  "query": "query Pending(\$filters: PendingMigrationFilters) {
+    pending(filters: \$filters) {
+      schema
+      file
+      migrationType
+      sourceDir
+      checkSum
+    }
+  }",
+  "operationName": "Pending",
+  "variables": {
+    "filters": { "tenant": "acme", "migrationType": "TenantMigration" }
+  }
+}
+EOF
+
+# Inspect fleet-wide status, lagging tenants, checksum issues, and unresolved failures
+curl -s -d @- http://localhost:$MIGRATOR_PORT/v2/service <<EOF | jq
+{
+  "query": "query Status {
+    status {
+      totalTenants
+      upToDateTenants
+      outOfDateTenants
+      failedTenants
+      totalPendingMigrations
+      checksumValid
+      lastVersionId
+      lastVersionName
+      lastVersionStatus
+      tenants {
+        tenant
+        appliedCount
+        pendingCount
+        upToDate
+        lastVersionId
+        lastVersionName
+        checksumMismatches
+        lastFailure {
+          versionId
+          versionName
+          file
+          error
+          created
+        }
+      }
+    }
+  }",
+  "operationName": "Status"
+}
+EOF
+```
+
+When a previously failed migration is fixed and applied in a subsequent `createVersion`, `lastFailure` clears automatically and `failedTenants` drops to `0`.
+
 ### Final comments
 
 When using migrator please remember that:
@@ -707,6 +812,16 @@ enum Action {
   // recording an audit version without executing any migration statements or applying pending migrations
   Repair
 }
+enum VersionStatus {
+  in_progress
+  completed
+  failed
+  partial
+}
+enum MigrationStatus {
+  applied
+  failed
+}
 scalar Time
 interface Migration {
   name: String!
@@ -733,6 +848,8 @@ type DBMigration implements Migration {
   contents: String!
   checkSum: String!
   schema: String!
+  status: MigrationStatus!
+  error: String!
   created: Time!
 }
 type Tenant {
@@ -741,6 +858,7 @@ type Tenant {
 type Version {
   id: Int!
   name: String!
+  status: VersionStatus!
   created: Time!
   dbMigrations: [DBMigration!]!
 }
@@ -749,6 +867,48 @@ input SourceMigrationFilters {
   sourceDir: String
   file: String
   migrationType: MigrationType
+}
+input PendingMigrationFilters {
+  tenant: String
+  sourceDir: String
+  migrationType: MigrationType
+}
+type PendingMigration {
+  schema: String!
+  name: String!
+  migrationType: MigrationType!
+  sourceDir: String!
+  file: String!
+  checkSum: String!
+}
+type FailureInfo {
+  versionId: Int!
+  versionName: String!
+  file: String!
+  error: String!
+  created: Time!
+}
+type TenantStatus {
+  tenant: String!
+  appliedCount: Int!
+  pendingCount: Int!
+  upToDate: Boolean!
+  lastVersionId: Int
+  lastVersionName: String
+  checksumMismatches: [String!]!
+  lastFailure: FailureInfo
+}
+type StatusOverview {
+  totalTenants: Int!
+  upToDateTenants: Int!
+  outOfDateTenants: Int!
+  failedTenants: Int!
+  totalPendingMigrations: Int!
+  checksumValid: Boolean!
+  lastVersionId: Int
+  lastVersionName: String
+  lastVersionStatus: VersionStatus
+  tenants: [TenantStatus!]!
 }
 input VersionInput {
   versionName: String!
@@ -762,12 +922,18 @@ input TenantInput {
   dryRun: Boolean = false
 }
 type Summary {
+  // lifecycle status of this version run (completed, partial, failed, in_progress)
+  status: VersionStatus!
   // date time operation started
   startedAt: Time!
   // how long the operation took in seconds
   duration: Float!
   // number of tenants in the system
   tenants: Int!
+  // number of tenants that failed during this run
+  failedTenants: Int!
+  // number of migration executions that failed during this run
+  failedMigrations: Int!
   // number of loaded and applied single schema migrations
   singleMigrations: Int!
   // number of loaded multi-tenant schema migrations
@@ -824,6 +990,11 @@ type Query {
   tenants(): [Tenant!]!
   // validates source migration checksums against applied DB migrations
   validate(): ValidationResult!
+  // returns pending migrations per schema/tenant without SQL contents (read-only, no DB writes)
+  pending(filters: PendingMigrationFilters): [PendingMigration!]!
+  // returns fleet-wide and per-tenant migration status overview and refreshes Prometheus status gauges
+  // optional tenant filter narrows the tenants list while overview totals reflect the full fleet
+  status(tenant: String): StatusOverview!
 }
 type Mutation {
   // creates new DB version by applying all eligible DB migrations & scripts
@@ -862,6 +1033,9 @@ The following metrics are available:
 - `migrator_gin_migrations_applied{type="single_scripts"}` - migrator single scripts applied
 - `migrator_gin_migrations_applied{type="tenant_migrations_total"}` - migrator total tenant migrations applied (for all tenants)
 - `migrator_gin_migrations_applied{type="tenant_scripts_total"}` - migrator total tenant scripts applied (for all tenants)
+- `migrator_gin_pending_migrations` - number of pending non-script migrations across all schemas
+- `migrator_gin_tenants_out_of_date` - number of tenants with pending migrations, checksum mismatches, or unresolved failures
+- `migrator_gin_tenants_failed` - number of tenants with unresolved migration failures
 
 ## 🏥 Health Checks
 

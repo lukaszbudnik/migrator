@@ -23,8 +23,10 @@ type dialect interface {
 	GetCreateMigrationsTableSQL() string
 	GetCreateSchemaSQL(string) string
 	GetCreateVersionsTableSQL() []string
+	GetUpgradeMetadataSQL() []string
 	GetCheckInitTablesSQL(includeTenants bool) string
 	GetVersionInsertSQL() string
+	GetVersionUpdateStatusSQL() string
 	GetVersionsSelectSQL() string
 	GetVersionsByFileSQL() string
 	GetVersionByIDSQL() string
@@ -38,8 +40,8 @@ type baseDialect struct {
 }
 
 const (
-	selectVersionsSQL        = "select mv.id as vid, mv.name as vname, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum from %v.%v mv left join %v.%v mm on mv.id = mm.version_id order by vid desc, mid asc"
-	selectMigrationsSQL      = "select name, source_dir as sd, filename, type, db_schema, created, contents, checksum from %v.%v order by name, source_dir, id asc"
+	selectVersionsSQL        = "select mv.id as vid, mv.name as vname, mv.status as vstatus, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum, mm.status as mstatus, mm.error from %v.%v mv left join %v.%v mm on mv.id = mm.version_id order by vid desc, mid asc"
+	selectMigrationsSQL      = "select id, version_id, name, source_dir as sd, filename, type, db_schema, created, contents, checksum, status, error from %v.%v where status = 'applied' order by name, source_dir, id asc"
 	selectTenantsSQL         = "select name from %v.%v"
 	createMigrationsTableSQL = `
 create table if not exists %v.%v (
@@ -51,7 +53,9 @@ create table if not exists %v.%v (
   db_schema varchar(200) not null,
   created timestamp default now(),
 	contents text,
-	checksum varchar(64)
+	checksum varchar(64),
+	status varchar(20) not null default 'applied',
+	error text
 )
 `
 	createTenantsTableSQL = `
@@ -82,7 +86,8 @@ func (bd *baseDialect) GetTenantSelectSQL() string {
 	return fmt.Sprintf(selectTenantsSQL, migratorSchema, migratorTenantsTable)
 }
 
-// GetMigrationSelectSQL returns migrator's migrations select SQL statement.
+// GetMigrationSelectSQL returns migrator's applied migrations select SQL statement.
+// Failed migration rows are excluded so diffing, pending, and checksum checks only consider applied migrations.
 // This SQL is used by all MySQL, PostgreSQL, MS SQL.
 func (bd *baseDialect) GetMigrationSelectSQL() string {
 	return fmt.Sprintf(selectMigrationsSQL, migratorSchema, migratorMigrationsTable)
@@ -103,13 +108,18 @@ func (bd *baseDialect) GetVersionsSelectSQL() string {
 	return fmt.Sprintf(selectVersionsSQL, migratorSchema, migratorVersionsTable, migratorSchema, migratorMigrationsTable)
 }
 
-// GetCheckInitTablesSQL returns a read-only SQL query counting how many required migrator metadata tables exist.
+// GetCheckInitTablesSQL returns a read-only SQL query counting how many required migrator metadata tables
+// and Phase 1.5 status/error columns exist.
 // This SQL is used by PostgreSQL, MySQL, and MS SQL.
 func (bd *baseDialect) GetCheckInitTablesSQL(includeTenants bool) string {
+	var tablesClause string
 	if includeTenants {
-		return fmt.Sprintf("select count(*) from information_schema.tables where table_schema = '%v' and table_name in ('%v', '%v', '%v')", migratorSchema, migratorMigrationsTable, migratorVersionsTable, migratorTenantsTable)
+		tablesClause = fmt.Sprintf("select count(*) from information_schema.tables where table_schema = '%v' and table_name in ('%v', '%v', '%v')", migratorSchema, migratorMigrationsTable, migratorVersionsTable, migratorTenantsTable)
+	} else {
+		tablesClause = fmt.Sprintf("select count(*) from information_schema.tables where table_schema = '%v' and table_name in ('%v', '%v')", migratorSchema, migratorMigrationsTable, migratorVersionsTable)
 	}
-	return fmt.Sprintf("select count(*) from information_schema.tables where table_schema = '%v' and table_name in ('%v', '%v')", migratorSchema, migratorMigrationsTable, migratorVersionsTable)
+	colsClause := fmt.Sprintf("select count(*) from information_schema.columns where table_schema = '%v' and ((table_name = '%v' and column_name = 'status') or (table_name = '%v' and column_name in ('status', 'error')))", migratorSchema, migratorVersionsTable, migratorMigrationsTable)
+	return fmt.Sprintf("select (%s) + (%s)", tablesClause, colsClause)
 }
 
 // newDialect constructs dialect instance based on the passed Config

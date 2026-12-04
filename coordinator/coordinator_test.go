@@ -1041,3 +1041,246 @@ func TestCreateVersionLaggingTenantCatchUpAndRepairIsolation(t *testing.T) {
 	noopRes := c.CreateVersion("noop", types.ActionApply, false)
 	assert.Nil(t, noopRes.Version)
 }
+
+type recordingMetrics struct {
+	mu     sync.Mutex
+	gauges map[string]float64
+}
+
+func newRecordingMetrics() *recordingMetrics {
+	return &recordingMetrics{gauges: make(map[string]float64)}
+}
+
+func (m *recordingMetrics) SetGaugeValue(name string, _ []string, value float64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.gauges[name] = value
+	return nil
+}
+
+func (m *recordingMetrics) AddGaugeValue(name string, _ []string, value float64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.gauges[name] += value
+	return nil
+}
+
+func (m *recordingMetrics) IncrementGaugeValue(name string, _ []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.gauges[name]++
+	return nil
+}
+
+type statusInMemoryConnector struct {
+	recordingInMemoryConnector
+	versions []types.Version
+}
+
+func (c *statusInMemoryConnector) GetVersions() []types.Version {
+	return c.versions
+}
+
+func TestGetPendingMigrationsAndFilters(t *testing.T) {
+	s1 := types.Migration{Name: "001.sql", SourceDir: "ref", File: "ref/001.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "secret sql", CheckSum: "chk-s1"}
+	s2 := types.Migration{Name: "002.sql", SourceDir: "ref", File: "ref/002.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "secret sql", CheckSum: "chk-s2"}
+	t1 := types.Migration{Name: "001.sql", SourceDir: "tenants", File: "tenants/001.sql", MigrationType: types.MigrationTypeTenantMigration, Contents: "secret sql", CheckSum: "chk-t1"}
+	t2 := types.Migration{Name: "002.sql", SourceDir: "tenants", File: "tenants/002.sql", MigrationType: types.MigrationTypeTenantMigration, Contents: "secret sql", CheckSum: "chk-t2"}
+	ts := types.Migration{Name: "refresh.sql", SourceDir: "tenants-scripts", File: "tenants-scripts/refresh.sql", MigrationType: types.MigrationTypeTenantScript, Contents: "script", CheckSum: "chk-ts"}
+
+	conn := &statusInMemoryConnector{
+		recordingInMemoryConnector: recordingInMemoryConnector{
+			tenants: []types.Tenant{{Name: "acme"}, {Name: "beta"}},
+			applied: []types.DBMigration{
+				{Migration: s1, Schema: "ref", Status: types.MigrationStatusApplied},
+				{Migration: t1, Schema: "acme", Status: types.MigrationStatusApplied},
+				{Migration: t2, Schema: "acme", Status: types.MigrationStatusApplied},
+				{Migration: t1, Schema: "beta", Status: types.MigrationStatusApplied},
+			},
+		},
+	}
+	ldr := &dynamicLoader{migrations: []types.Migration{s1, s2, t1, t2, ts}}
+	met := newRecordingMetrics()
+
+	c := New(
+		context.TODO(),
+		&config.Config{},
+		met,
+		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) loader.Loader { return ldr },
+		newMockedNotifier,
+	)
+	defer c.Dispose()
+
+	// Unfiltered: s2 (ref), t2 (beta), ts (acme, beta) = 4 pending items; non-script pending gauge = 2
+	all := c.GetPendingMigrations(nil)
+	assert.Len(t, all, 4)
+	assert.Equal(t, 0, conn.lockAcquired, "pending query must be read-only and never acquire DB lock")
+	assert.Equal(t, float64(2), met.gauges["pending_migrations"])
+
+	// Filter by tenant
+	beta := "beta"
+	betaPending := c.GetPendingMigrations(&PendingMigrationFilters{Tenant: &beta})
+	assert.Len(t, betaPending, 2)
+	assert.Equal(t, "tenants/002.sql", betaPending[0].File)
+	assert.Equal(t, "beta", betaPending[0].Schema)
+	assert.Equal(t, "tenants-scripts/refresh.sql", betaPending[1].File)
+
+	// Filter by tenant + migrationType
+	tm := types.MigrationTypeTenantMigration
+	betaMigs := c.GetPendingMigrations(&PendingMigrationFilters{Tenant: &beta, MigrationType: &tm})
+	assert.Len(t, betaMigs, 1)
+	assert.Equal(t, "tenants/002.sql", betaMigs[0].File)
+
+	// Filter by sourceDir
+	refDir := "ref"
+	refPending := c.GetPendingMigrations(&PendingMigrationFilters{SourceDir: &refDir})
+	assert.Len(t, refPending, 1)
+	assert.Equal(t, "ref/002.sql", refPending[0].File)
+	assert.Equal(t, "ref", refPending[0].Schema)
+}
+
+func TestGetStatusOverviewFailuresResolutionAndMetrics(t *testing.T) {
+	now := time.Now().UTC()
+	s1 := types.Migration{Name: "001.sql", SourceDir: "ref", File: "ref/001.sql", MigrationType: types.MigrationTypeSingleMigration, CheckSum: "chk-s1"}
+	t1 := types.Migration{Name: "001.sql", SourceDir: "tenants", File: "tenants/001.sql", MigrationType: types.MigrationTypeTenantMigration, CheckSum: "chk-t1"}
+	t2 := types.Migration{Name: "002.sql", SourceDir: "tenants", File: "tenants/002.sql", MigrationType: types.MigrationTypeTenantMigration, CheckSum: "chk-t2"}
+	// Script must NOT mark an otherwise caught-up tenant as out of date
+	ts := types.Migration{Name: "script.sql", SourceDir: "tenants-scripts", File: "tenants-scripts/script.sql", MigrationType: types.MigrationTypeTenantScript, CheckSum: "chk-ts"}
+
+	t1Mismatch := t1
+	t1Mismatch.CheckSum = "old-tampered-checksum"
+
+	conn := &statusInMemoryConnector{
+		recordingInMemoryConnector: recordingInMemoryConnector{
+			tenants: []types.Tenant{
+				{Name: "acme"},    // up-to-date
+				{Name: "beta"},    // lagging on t2
+				{Name: "gamma"},   // checksum mismatch on t1
+				{Name: "delta"},   // active unresolved failure on t2
+				{Name: "epsilon"}, // failed on t2 in v2, then recovered in v3 -> up-to-date!
+			},
+			applied: []types.DBMigration{
+				{ID: 1, VersionID: 1, Migration: s1, Schema: "ref", Status: types.MigrationStatusApplied},
+				{ID: 2, VersionID: 1, Migration: t1, Schema: "acme", Status: types.MigrationStatusApplied},
+				{ID: 3, VersionID: 2, Migration: t2, Schema: "acme", Status: types.MigrationStatusApplied},
+				{ID: 4, VersionID: 1, Migration: t1, Schema: "beta", Status: types.MigrationStatusApplied},
+				{ID: 5, VersionID: 1, Migration: t1Mismatch, Schema: "gamma", Status: types.MigrationStatusApplied},
+				{ID: 6, VersionID: 2, Migration: t2, Schema: "gamma", Status: types.MigrationStatusApplied},
+				{ID: 7, VersionID: 1, Migration: t1, Schema: "delta", Status: types.MigrationStatusApplied},
+				{ID: 8, VersionID: 1, Migration: t1, Schema: "epsilon", Status: types.MigrationStatusApplied},
+				{ID: 11, VersionID: 3, Migration: t2, Schema: "epsilon", Status: types.MigrationStatusApplied},
+			},
+		},
+		versions: []types.Version{
+			{
+				ID:     3,
+				Name:   "v3-recovery",
+				Status: types.VersionStatusCompleted,
+				DBMigrations: []types.DBMigration{
+					{ID: 11, VersionID: 3, Migration: t2, Schema: "epsilon", Status: types.MigrationStatusApplied, Created: graphql.Time{Time: now}},
+				},
+			},
+			{
+				ID:     2,
+				Name:   "v2-partial",
+				Status: types.VersionStatusPartial,
+				DBMigrations: []types.DBMigration{
+					{ID: 3, VersionID: 2, Migration: t2, Schema: "acme", Status: types.MigrationStatusApplied, Created: graphql.Time{Time: now.Add(-time.Minute)}},
+					{ID: 6, VersionID: 2, Migration: t2, Schema: "gamma", Status: types.MigrationStatusApplied, Created: graphql.Time{Time: now.Add(-time.Minute)}},
+					{ID: 9, VersionID: 2, Migration: t2, Schema: "delta", Status: types.MigrationStatusFailed, Error: "ERROR: duplicate key value violates unique constraint", Created: graphql.Time{Time: now.Add(-time.Minute)}},
+					{ID: 10, VersionID: 2, Migration: t2, Schema: "epsilon", Status: types.MigrationStatusFailed, Error: "transient timeout", Created: graphql.Time{Time: now.Add(-time.Minute)}},
+				},
+			},
+			{
+				ID:     1,
+				Name:   "v1-init",
+				Status: types.VersionStatusCompleted,
+				DBMigrations: []types.DBMigration{
+					{ID: 1, VersionID: 1, Migration: s1, Schema: "ref", Status: types.MigrationStatusApplied},
+					{ID: 2, VersionID: 1, Migration: t1, Schema: "acme", Status: types.MigrationStatusApplied},
+					{ID: 4, VersionID: 1, Migration: t1, Schema: "beta", Status: types.MigrationStatusApplied},
+					{ID: 5, VersionID: 1, Migration: t1Mismatch, Schema: "gamma", Status: types.MigrationStatusApplied},
+					{ID: 7, VersionID: 1, Migration: t1, Schema: "delta", Status: types.MigrationStatusApplied},
+					{ID: 8, VersionID: 1, Migration: t1, Schema: "epsilon", Status: types.MigrationStatusApplied},
+				},
+			},
+		},
+	}
+
+	ldr := &dynamicLoader{migrations: []types.Migration{s1, t1, t2, ts}}
+	met := newRecordingMetrics()
+
+	c := New(
+		context.TODO(),
+		&config.Config{},
+		met,
+		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) loader.Loader { return ldr },
+		newMockedNotifier,
+	)
+	defer c.Dispose()
+
+	status := c.GetStatus(nil)
+	assert.Equal(t, int32(5), status.TotalTenants)
+	assert.Equal(t, int32(2), status.UpToDateTenants)  // acme + epsilon
+	assert.Equal(t, int32(3), status.OutOfDateTenants) // beta + gamma + delta
+	assert.Equal(t, int32(1), status.FailedTenants)    // delta only (epsilon recovered!)
+	assert.Equal(t, int32(2), status.TotalPendingMigrations)
+	assert.False(t, status.ChecksumValid)
+	assert.NotNil(t, status.LastVersionID)
+	assert.Equal(t, int32(3), *status.LastVersionID)
+	assert.Equal(t, "v3-recovery", *status.LastVersionName)
+	assert.Equal(t, types.VersionStatusCompleted, *status.LastVersionStatus)
+	assert.Len(t, status.Tenants, 5)
+
+	// acme: up to date
+	assert.True(t, status.Tenants[0].UpToDate)
+	assert.Equal(t, int32(2), status.Tenants[0].AppliedCount)
+	assert.Equal(t, int32(0), status.Tenants[0].PendingCount)
+	assert.Equal(t, int32(2), *status.Tenants[0].LastVersionID)
+	assert.Nil(t, status.Tenants[0].LastFailure)
+
+	// beta: lagging
+	assert.False(t, status.Tenants[1].UpToDate)
+	assert.Equal(t, int32(1), status.Tenants[1].AppliedCount)
+	assert.Equal(t, int32(1), status.Tenants[1].PendingCount)
+	assert.Nil(t, status.Tenants[1].LastFailure)
+
+	// gamma: checksum mismatch
+	assert.False(t, status.Tenants[2].UpToDate)
+	assert.Equal(t, []string{"tenants/001.sql"}, status.Tenants[2].ChecksumMismatches)
+	assert.Nil(t, status.Tenants[2].LastFailure)
+
+	// delta: unresolved failure with exact DB error
+	assert.False(t, status.Tenants[3].UpToDate)
+	assert.Equal(t, int32(1), status.Tenants[3].PendingCount)
+	assert.NotNil(t, status.Tenants[3].LastFailure)
+	assert.Equal(t, int32(2), status.Tenants[3].LastFailure.VersionID)
+	assert.Equal(t, "v2-partial", status.Tenants[3].LastFailure.VersionName)
+	assert.Equal(t, "tenants/002.sql", status.Tenants[3].LastFailure.File)
+	assert.Contains(t, status.Tenants[3].LastFailure.Error, "duplicate key")
+
+	// epsilon: recovered in v3 -> lastFailure cleared!
+	assert.True(t, status.Tenants[4].UpToDate)
+	assert.Equal(t, int32(2), status.Tenants[4].AppliedCount)
+	assert.Equal(t, int32(0), status.Tenants[4].PendingCount)
+	assert.Equal(t, int32(3), *status.Tenants[4].LastVersionID)
+	assert.Nil(t, status.Tenants[4].LastFailure)
+
+	// Prometheus gauges updated accurately
+	assert.Equal(t, float64(2), met.gauges["pending_migrations"])
+	assert.Equal(t, float64(3), met.gauges["tenants_out_of_date"])
+	assert.Equal(t, float64(1), met.gauges["tenants_failed"])
+
+	// Tenant filter narrows Tenants list while preserving fleet overview & gauges
+	delta := "delta"
+	filtered := c.GetStatus(&delta)
+	assert.Equal(t, int32(5), filtered.TotalTenants)
+	assert.Equal(t, int32(1), filtered.FailedTenants)
+	assert.Len(t, filtered.Tenants, 1)
+	assert.Equal(t, "delta", filtered.Tenants[0].Tenant)
+	assert.Equal(t, float64(2), met.gauges["pending_migrations"])
+	assert.Equal(t, float64(3), met.gauges["tenants_out_of_date"])
+	assert.Equal(t, float64(1), met.gauges["tenants_failed"])
+}

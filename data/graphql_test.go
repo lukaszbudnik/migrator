@@ -749,3 +749,165 @@ func TestCreateVersionRepairAction(t *testing.T) {
 	assert.Equal(t, types.ActionRepair, mc.lastAction)
 	assert.Equal(t, "Repair", types.ActionRepair.String())
 }
+
+func TestPendingQueryAndFilters(t *testing.T) {
+	ctx := context.Background()
+	mc := &mockedCoordinator{
+		pendingConfigured: true,
+		pendingMigrations: []types.PendingMigration{
+			{
+				Schema:        "beta",
+				Name:          "002.sql",
+				MigrationType: types.MigrationTypeTenantMigration,
+				SourceDir:     "tenants",
+				File:          "tenants/002.sql",
+				CheckSum:      "sha-002",
+			},
+		},
+	}
+
+	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: mc}, opts...)
+
+	query := `query Pending($filters: PendingMigrationFilters) {
+	  pending(filters: $filters) {
+	    schema
+	    name
+	    migrationType
+	    sourceDir
+	    file
+	    checkSum
+	  }
+	}`
+	variables := map[string]interface{}{
+		"filters": map[string]interface{}{
+			"tenant":        "beta",
+			"sourceDir":     "tenants",
+			"migrationType": "TenantMigration",
+		},
+	}
+
+	resp := schema.Exec(ctx, query, "Pending", variables)
+	assert.Empty(t, resp.Errors)
+	assert.NotNil(t, mc.lastPendingFilters)
+	assert.Equal(t, "beta", *mc.lastPendingFilters.Tenant)
+	assert.Equal(t, "tenants", *mc.lastPendingFilters.SourceDir)
+	assert.Equal(t, types.MigrationTypeTenantMigration, *mc.lastPendingFilters.MigrationType)
+
+	var jsonMap map[string]interface{}
+	err := json.Unmarshal(resp.Data, &jsonMap)
+	assert.Nil(t, err)
+	items := jsonMap["pending"].([]interface{})
+	assert.Len(t, items, 1)
+	first := items[0].(map[string]interface{})
+	assert.Equal(t, "beta", first["schema"])
+	assert.Equal(t, "tenants/002.sql", first["file"])
+	assert.Equal(t, "TenantMigration", first["migrationType"])
+}
+
+func TestStatusQueryAndVersionStatuses(t *testing.T) {
+	ctx := context.Background()
+	lastVID := int32(7)
+	lastVName := "v7-partial"
+	lastVStatus := types.VersionStatusPartial
+	tVID := int32(6)
+	tVName := "v6-ok"
+
+	mc := &mockedCoordinator{
+		statusConfigured: true,
+		statusOverview: types.StatusOverview{
+			TotalTenants:           2,
+			UpToDateTenants:        1,
+			OutOfDateTenants:       1,
+			FailedTenants:          1,
+			TotalPendingMigrations: 1,
+			ChecksumValid:          true,
+			LastVersionID:          &lastVID,
+			LastVersionName:        &lastVName,
+			LastVersionStatus:      &lastVStatus,
+			Tenants: []types.TenantStatus{
+				{
+					Tenant:             "bad_tenant",
+					AppliedCount:       2,
+					PendingCount:       1,
+					UpToDate:           false,
+					LastVersionID:      &tVID,
+					LastVersionName:    &tVName,
+					ChecksumMismatches: []string{},
+					LastFailure: &types.FailureInfo{
+						VersionID:   7,
+						VersionName: "v7-partial",
+						File:        "tenants/003.sql",
+						Error:       "ERROR: relation already exists",
+						Created:     graphql.Time{},
+					},
+				},
+			},
+		},
+	}
+
+	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: mc}, opts...)
+
+	query := `query Status($tenant: String) {
+	  status(tenant: $tenant) {
+	    totalTenants
+	    upToDateTenants
+	    outOfDateTenants
+	    failedTenants
+	    totalPendingMigrations
+	    checksumValid
+	    lastVersionId
+	    lastVersionName
+	    lastVersionStatus
+	    tenants {
+	      tenant
+	      appliedCount
+	      pendingCount
+	      upToDate
+	      lastVersionId
+	      lastVersionName
+	      checksumMismatches
+	      lastFailure {
+	        versionId
+	        versionName
+	        file
+	        error
+	        created
+	      }
+	    }
+	  }
+	  versions {
+	    id
+	    name
+	    status
+	  }
+	}`
+
+	resp := schema.Exec(ctx, query, "Status", map[string]interface{}{"tenant": "bad_tenant"})
+	assert.Empty(t, resp.Errors)
+	assert.NotNil(t, mc.lastStatusTenant)
+	assert.Equal(t, "bad_tenant", *mc.lastStatusTenant)
+
+	var jsonMap map[string]interface{}
+	err := json.Unmarshal(resp.Data, &jsonMap)
+	assert.Nil(t, err)
+
+	st := jsonMap["status"].(map[string]interface{})
+	assert.Equal(t, float64(2), st["totalTenants"])
+	assert.Equal(t, float64(1), st["failedTenants"])
+	assert.Equal(t, "partial", st["lastVersionStatus"])
+
+	tenants := st["tenants"].([]interface{})
+	assert.Len(t, tenants, 1)
+	bad := tenants[0].(map[string]interface{})
+	assert.Equal(t, "bad_tenant", bad["tenant"])
+	assert.Equal(t, false, bad["upToDate"])
+	lf := bad["lastFailure"].(map[string]interface{})
+	assert.Equal(t, "tenants/003.sql", lf["file"])
+	assert.Equal(t, "ERROR: relation already exists", lf["error"])
+
+	versions := jsonMap["versions"].([]interface{})
+	assert.Len(t, versions, 3)
+	assert.Equal(t, "completed", versions[0].(map[string]interface{})["status"])
+}

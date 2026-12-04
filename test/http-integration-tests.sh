@@ -8,6 +8,8 @@ function cleanup {
     rm create_version.txt || true
     rm tenants.txt || true
     rm create_tenant.txt || true
+    rm pending.txt || true
+    rm status.txt || true
     rm metrics.txt || true
 }
 
@@ -33,6 +35,7 @@ cat <<EOF | tr -d "\n" > versions.txt
     versions {
         id,
         name,
+        status,
         created,
       }
   }",
@@ -77,11 +80,15 @@ cat <<EOF | tr -d "\n" > create_version.txt
       version {
         id,
         name,
+        status,
       }
       summary {
+        status
         startedAt
         duration
         tenants
+        failedTenants
+        failedMigrations
         migrationsGrandTotal
         scriptsGrandTotal
       }
@@ -135,11 +142,15 @@ cat <<EOF | tr -d "\n" > create_tenant.txt
       version {
         id,
         name,
+        status,
       }
       summary {
+        status
         startedAt
         duration
         tenants
+        failedTenants
+        failedMigrations
         migrationsGrandTotal
         scriptsGrandTotal
       }
@@ -180,6 +191,70 @@ fi
 
 echo "Number of tenants: $tenants_count"
 
+# 6b. Query pending migrations and status overview
+echo "------------------------------------------------------------------------------"
+echo "6b. Checking pending migrations and status overview..."
+cat <<EOF | tr -d "\n" > pending.txt
+{
+  "query": "
+  query Pending {
+    pending {
+      schema
+      name
+      migrationType
+      sourceDir
+      file
+      checkSum
+    }
+  }",
+  "operationName": "Pending"
+}
+EOF
+pending_resp=$(curl -s -d @pending.txt http://localhost:$MIGRATOR_PORT/v2/service)
+pending_len=$(echo "$pending_resp" | jq '.data.pending | length')
+echo "Pending migrations count (including scripts): $pending_len"
+
+cat <<EOF | tr -d "\n" > status.txt
+{
+  "query": "
+  query Status {
+    status {
+      totalTenants
+      upToDateTenants
+      outOfDateTenants
+      failedTenants
+      totalPendingMigrations
+      checksumValid
+      lastVersionId
+      lastVersionName
+      lastVersionStatus
+      tenants {
+        tenant
+        appliedCount
+        pendingCount
+        upToDate
+      }
+    }
+  }",
+  "operationName": "Status"
+}
+EOF
+status_resp=$(curl -s -d @status.txt http://localhost:$MIGRATOR_PORT/v2/service | jq -r '.data.status')
+status_total_tenants=$(echo "$status_resp" | jq -r '.totalTenants')
+status_last_ver_status=$(echo "$status_resp" | jq -r '.lastVersionStatus')
+if [ "$status_total_tenants" -ne "$tenants_count" ]; then
+    >&2 echo "Status totalTenants '$status_total_tenants' does not match tenants count '$tenants_count'"
+    cleanup
+    exit 1
+fi
+if [ "$status_last_ver_status" != "completed" ]; then
+    >&2 echo "Status lastVersionStatus expected 'completed' but got '$status_last_ver_status'"
+    cleanup
+    exit 1
+fi
+echo "Status overview verified:"
+echo "$status_resp" | jq '{totalTenants, upToDateTenants, outOfDateTenants, failedTenants, totalPendingMigrations, checksumValid, lastVersionStatus}'
+
 echo "------------------------------------------------------------------------------"
 
 echo "7. Checking if Prometheus metrics are exposed"
@@ -192,6 +267,9 @@ grep '^migrator_gin_migrations_applied{type="single_migrations"}' metrics.txt
 grep '^migrator_gin_migrations_applied{type="single_scripts"}' metrics.txt
 grep '^migrator_gin_migrations_applied{type="tenant_migrations_total"}' metrics.txt
 grep '^migrator_gin_migrations_applied{type="tenant_scripts_total"}' metrics.txt
+grep '^migrator_gin_pending_migrations' metrics.txt
+grep '^migrator_gin_tenants_out_of_date' metrics.txt
+grep '^migrator_gin_tenants_failed' metrics.txt
 
 echo "------------------------------------------------------------------------------"
 

@@ -24,6 +24,13 @@ type SourceMigrationFilters struct {
 	MigrationType *types.MigrationType
 }
 
+// PendingMigrationFilters defines filters which can be used to query pending migrations
+type PendingMigrationFilters struct {
+	Tenant        *string
+	SourceDir     *string
+	MigrationType *types.MigrationType
+}
+
 // Coordinator interface abstracts all operations performed by migrator
 type Coordinator interface {
 	GetTenants() []types.Tenant
@@ -33,6 +40,8 @@ type Coordinator interface {
 	GetDBMigrationByID(int32) (*types.DBMigration, error)
 	GetSourceMigrations(*SourceMigrationFilters) []types.Migration
 	GetSourceMigrationByFile(string) (*types.Migration, error)
+	GetPendingMigrations(*PendingMigrationFilters) []types.PendingMigration
+	GetStatus(*string) types.StatusOverview
 	VerifySourceMigrationsCheckSums() (bool, []types.Migration)
 	CreateVersion(string, types.Action, bool) *types.CreateResults
 	CreateTenant(string, types.Action, bool, string) *types.CreateResults
@@ -109,6 +118,243 @@ func (c *coordinator) GetDBMigrationByID(ID int32) (*types.DBMigration, error) {
 
 func (c *coordinator) GetAppliedMigrations() []types.DBMigration {
 	return c.connector.GetAppliedMigrations()
+}
+
+// GetPendingMigrations returns the migrations and scripts that would be applied on the next createVersion
+// without acquiring locks, starting transactions, or writing to the database.
+func (c *coordinator) GetPendingMigrations(filters *PendingMigrationFilters) []types.PendingMigration {
+	sourceMigrations := c.GetSourceMigrations(nil)
+	appliedMigrations := c.GetAppliedMigrations()
+	tenants := c.GetTenants()
+
+	plan := c.computePlan(sourceMigrations, appliedMigrations, tenants)
+	pending := []types.PendingMigration{}
+	nonScriptPending := int32(0)
+
+	for _, pm := range plan {
+		m := pm.Migration
+		isScript := m.MigrationType == types.MigrationTypeSingleScript || m.MigrationType == types.MigrationTypeTenantScript
+		if !isScript {
+			nonScriptPending += int32(len(pm.Schemas))
+		}
+		if filters != nil && filters.SourceDir != nil && m.SourceDir != *filters.SourceDir {
+			continue
+		}
+		if filters != nil && filters.MigrationType != nil && m.MigrationType != *filters.MigrationType {
+			continue
+		}
+		for _, schema := range pm.Schemas {
+			if filters != nil && filters.Tenant != nil && schema != *filters.Tenant {
+				continue
+			}
+			pending = append(pending, types.PendingMigration{
+				Schema:        schema,
+				Name:          m.Name,
+				MigrationType: m.MigrationType,
+				SourceDir:     m.SourceDir,
+				File:          m.File,
+				CheckSum:      m.CheckSum,
+			})
+		}
+	}
+
+	if filters == nil && c.metrics != nil {
+		_ = c.metrics.SetGaugeValue("pending_migrations", []string{}, float64(nonScriptPending))
+	}
+
+	return pending
+}
+
+// GetStatus returns a read-only fleet-wide and per-tenant migration status overview and refreshes
+// Prometheus status gauges (pending_migrations, tenants_out_of_date, tenants_failed).
+func (c *coordinator) GetStatus(tenantFilter *string) types.StatusOverview {
+	sourceMigrations := c.GetSourceMigrations(nil)
+	appliedMigrations := c.GetAppliedMigrations()
+	versions := c.GetVersions()
+	tenants := c.GetTenants()
+
+	overview := types.StatusOverview{
+		TotalTenants:  int32(len(tenants)),
+		ChecksumValid: true,
+		Tenants:       []types.TenantStatus{},
+	}
+
+	// Global latest version
+	var latestVer *types.Version
+	for i := range versions {
+		if latestVer == nil || versions[i].ID > latestVer.ID {
+			latestVer = &versions[i]
+		}
+	}
+	if latestVer != nil {
+		vid := latestVer.ID
+		vname := latestVer.Name
+		vstatus := types.NormalizeVersionStatus(string(latestVer.Status))
+		overview.LastVersionID = &vid
+		overview.LastVersionName = &vname
+		overview.LastVersionStatus = &vstatus
+	}
+
+	// Checksum validation
+	checksumValid, mismatches := c.verifyCheckSums(sourceMigrations, appliedMigrations)
+	overview.ChecksumValid = checksumValid
+	mismatchesBySchema := make(map[string][]string)
+	for _, m := range mismatches {
+		for _, schema := range m.schemas {
+			mismatchesBySchema[schema] = append(mismatchesBySchema[schema], m.source.File)
+		}
+	}
+
+	// Applied non-script files (distinct per schema)
+	appliedSingleFiles := make(map[string]bool)
+	appliedTenantFiles := make(map[string]map[string]bool)
+	for _, am := range appliedMigrations {
+		if am.MigrationType == types.MigrationTypeSingleScript || am.MigrationType == types.MigrationTypeTenantScript {
+			continue
+		}
+		if am.MigrationType == types.MigrationTypeSingleMigration {
+			appliedSingleFiles[am.File] = true
+		} else {
+			if appliedTenantFiles[am.Schema] == nil {
+				appliedTenantFiles[am.Schema] = make(map[string]bool)
+			}
+			appliedTenantFiles[am.Schema][am.File] = true
+		}
+	}
+
+	// Count pending non-script single migrations and collect source tenant migrations
+	var pendingSingleCount int32
+	var sourceTenantMigrations []types.Migration
+	for _, m := range sourceMigrations {
+		switch m.MigrationType {
+		case types.MigrationTypeSingleMigration:
+			if !appliedSingleFiles[m.File] {
+				pendingSingleCount++
+			}
+		case types.MigrationTypeTenantMigration:
+			sourceTenantMigrations = append(sourceTenantMigrations, m)
+		}
+	}
+
+	// Scan version history for per-schema last applied version and latest attempt per (file, schema)
+	type versionRef struct {
+		id   int32
+		name string
+	}
+	type attemptRecord struct {
+		dbmID       int32
+		versionID   int32
+		versionName string
+		status      types.MigrationStatus
+		file        string
+		errMsg      string
+		created     types.FailureInfo
+	}
+	lastAppliedVersionBySchema := make(map[string]versionRef)
+	latestAttempt := make(map[migrationSchemaKey]attemptRecord)
+
+	for _, v := range versions {
+		for _, dbm := range v.DBMigrations {
+			st := types.NormalizeMigrationStatus(string(dbm.Status))
+			if st == types.MigrationStatusApplied {
+				if prev, ok := lastAppliedVersionBySchema[dbm.Schema]; !ok || v.ID > prev.id {
+					lastAppliedVersionBySchema[dbm.Schema] = versionRef{id: v.ID, name: v.Name}
+				}
+			}
+			key := migrationSchemaKey{file: dbm.File, schema: dbm.Schema}
+			prev, exists := latestAttempt[key]
+			isNewer := !exists || dbm.ID > prev.dbmID || (dbm.ID == prev.dbmID && v.ID > prev.versionID)
+			if isNewer {
+				latestAttempt[key] = attemptRecord{
+					dbmID:       dbm.ID,
+					versionID:   v.ID,
+					versionName: v.Name,
+					status:      st,
+					file:        dbm.File,
+					errMsg:      dbm.Error,
+					created: types.FailureInfo{
+						VersionID:   v.ID,
+						VersionName: v.Name,
+						File:        dbm.File,
+						Error:       dbm.Error,
+						Created:     dbm.Created,
+					},
+				}
+			}
+		}
+	}
+
+	// Determine most recent unresolved failure per schema
+	unresolvedFailureBySchema := make(map[string]attemptRecord)
+	for key, rec := range latestAttempt {
+		if rec.status != types.MigrationStatusFailed {
+			continue
+		}
+		prev, exists := unresolvedFailureBySchema[key.schema]
+		if !exists || rec.dbmID > prev.dbmID || (rec.dbmID == prev.dbmID && rec.versionID > prev.versionID) {
+			unresolvedFailureBySchema[key.schema] = rec
+		}
+	}
+
+	overview.TotalPendingMigrations = pendingSingleCount
+
+	for _, t := range tenants {
+		appliedSet := appliedTenantFiles[t.Name]
+		appliedCount := int32(len(appliedSet))
+		var pendingCount int32
+		for _, m := range sourceTenantMigrations {
+			if !appliedSet[m.File] {
+				pendingCount++
+			}
+		}
+
+		schemaMismatches := mismatchesBySchema[t.Name]
+		if schemaMismatches == nil {
+			schemaMismatches = []string{}
+		}
+
+		var lastFail *types.FailureInfo
+		if rec, hasFail := unresolvedFailureBySchema[t.Name]; hasFail {
+			fi := rec.created
+			lastFail = &fi
+		}
+
+		var lastVerID *int32
+		var lastVerName *string
+		if ref, ok := lastAppliedVersionBySchema[t.Name]; ok {
+			id := ref.id
+			name := ref.name
+			lastVerID = &id
+			lastVerName = &name
+		}
+
+		upToDate := pendingCount == 0 && len(schemaMismatches) == 0 && lastFail == nil
+		if upToDate {
+			overview.UpToDateTenants++
+		} else {
+			overview.OutOfDateTenants++
+		}
+		if lastFail != nil {
+			overview.FailedTenants++
+		}
+		overview.TotalPendingMigrations += pendingCount
+
+		if tenantFilter == nil || *tenantFilter == t.Name {
+			overview.Tenants = append(overview.Tenants, types.TenantStatus{
+				Tenant:             t.Name,
+				AppliedCount:       appliedCount,
+				PendingCount:       pendingCount,
+				UpToDate:           upToDate,
+				LastVersionID:      lastVerID,
+				LastVersionName:    lastVerName,
+				ChecksumMismatches: schemaMismatches,
+				LastFailure:        lastFail,
+			})
+		}
+	}
+
+	c.updateStatusMetrics(overview)
+	return overview
 }
 
 type migrationSchemaKey struct {
@@ -200,16 +446,33 @@ func (c *coordinator) VerifySourceMigrationsCheckSums() (bool, []types.Migration
 }
 
 func (c *coordinator) CreateVersion(versionName string, action types.Action, dryRun bool) *types.CreateResults {
-	summary, version := c.createVersionLocked(versionName, action, dryRun)
+	summary, version, plannedNonScript := c.createVersionLocked(versionName, action, dryRun)
 
 	c.recordVersionMetrics(summary)
+	if !dryRun && summary != nil && action != types.ActionRepair {
+		remainingPending := plannedNonScript - summary.MigrationsGrandTotal
+		if remainingPending < 0 {
+			remainingPending = 0
+		}
+		c.setStatusGauges(remainingPending, summary.FailedTenants, summary.FailedTenants)
+	}
 
 	c.sendNotification(summary)
 
 	return &types.CreateResults{Summary: summary, Version: version}
 }
 
-func (c *coordinator) createVersionLocked(versionName string, action types.Action, dryRun bool) (*types.Summary, *types.Version) {
+func countNonScriptPlanned(plan []types.PlannedMigration) int32 {
+	var total int32
+	for _, pm := range plan {
+		if pm.Migration.MigrationType == types.MigrationTypeSingleMigration || pm.Migration.MigrationType == types.MigrationTypeTenantMigration {
+			total += int32(len(pm.Schemas))
+		}
+	}
+	return total
+}
+
+func (c *coordinator) createVersionLocked(versionName string, action types.Action, dryRun bool) (*types.Summary, *types.Version, int32) {
 	if err := c.connector.AcquireLock(); err != nil {
 		panic(fmt.Sprintf("Could not acquire lock: %v", err.Error()))
 	}
@@ -233,7 +496,8 @@ func (c *coordinator) createVersionLocked(versionName string, action types.Actio
 		}
 		tenants := c.GetTenants()
 		common.LogInfo(c.ctx, "Found migrations to repair: %d", len(repairPlan))
-		return c.connector.CreateVersionWithPlan(versionName, action, repairPlan, int32(len(tenants)), dryRun)
+		summary, version := c.connector.CreateVersionWithPlan(versionName, action, repairPlan, int32(len(tenants)), dryRun)
+		return summary, version, 0
 	}
 
 	if c.config.ShouldValidateCheckSums() {
@@ -246,7 +510,8 @@ func (c *coordinator) createVersionLocked(versionName string, action types.Actio
 	plan := c.computePlan(sourceMigrations, appliedMigrations, tenants)
 	common.LogInfo(c.ctx, "Found migrations to apply: %d", len(plan))
 
-	return c.connector.CreateVersionWithPlan(versionName, action, plan, int32(len(tenants)), dryRun)
+	summary, version := c.connector.CreateVersionWithPlan(versionName, action, plan, int32(len(tenants)), dryRun)
+	return summary, version, countNonScriptPlanned(plan)
 }
 
 func (c *coordinator) CreateTenant(versionName string, action types.Action, dryRun bool, tenant string) *types.CreateResults {
@@ -448,6 +713,9 @@ func (c *coordinator) recordTenantMetrics(summary *types.Summary) {
 }
 
 func (c *coordinator) recordVersionMetrics(summary *types.Summary) {
+	if c.metrics == nil || summary == nil {
+		return
+	}
 	c.metrics.IncrementGaugeValue("versions_created", []string{})
 	c.metrics.AddGaugeValue("migrations_applied", []string{"single_scripts"}, float64(summary.SingleScripts))
 	// total is for all tenants in the system
@@ -455,4 +723,17 @@ func (c *coordinator) recordVersionMetrics(summary *types.Summary) {
 	c.metrics.AddGaugeValue("migrations_applied", []string{"single_migrations"}, float64(summary.SingleMigrations))
 	// total is for all tenants in the system
 	c.metrics.AddGaugeValue("migrations_applied", []string{"tenant_migrations_total"}, float64(summary.TenantMigrationsTotal))
+}
+
+func (c *coordinator) updateStatusMetrics(overview types.StatusOverview) {
+	c.setStatusGauges(overview.TotalPendingMigrations, overview.OutOfDateTenants, overview.FailedTenants)
+}
+
+func (c *coordinator) setStatusGauges(pendingMigrations int32, outOfDateTenants int32, failedTenants int32) {
+	if c.metrics == nil {
+		return
+	}
+	_ = c.metrics.SetGaugeValue("pending_migrations", []string{}, float64(pendingMigrations))
+	_ = c.metrics.SetGaugeValue("tenants_out_of_date", []string{}, float64(outOfDateTenants))
+	_ = c.metrics.SetGaugeValue("tenants_failed", []string{}, float64(failedTenants))
 }

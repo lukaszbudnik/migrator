@@ -163,8 +163,14 @@ func CreateRouterAndPrometheus(versionInfo *types.VersionInfo, config *config.Co
 	p.AddCustomGauge("versions_created", "Number of versions created by migrator", []string{})
 	p.AddCustomGauge("tenants_created", "Number of migrations applied by migrator", []string{})
 	p.AddCustomGauge("migrations_applied", "Number of migrations applied by migrator", []string{"type"})
+	p.AddCustomGauge("pending_migrations", "Number of pending non-script migrations across all schemas", []string{})
+	p.AddCustomGauge("tenants_out_of_date", "Number of tenants with pending migrations, checksum mismatches, or unresolved failures", []string{})
+	p.AddCustomGauge("tenants_failed", "Number of tenants with unresolved migration failures", []string{})
 
 	p.SetGaugeValue("info", []string{versionInfo.Release + " @ " + versionInfo.Sha}, 1)
+	p.SetGaugeValue("pending_migrations", []string{}, 0)
+	p.SetGaugeValue("tenants_out_of_date", []string{}, 0)
+	p.SetGaugeValue("tenants_failed", []string{}, 0)
 
 	r.Use(p.Instrument())
 
