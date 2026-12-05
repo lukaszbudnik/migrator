@@ -8,26 +8,9 @@ updates:
       day: "sunday"
       time: "01:00"
     groups:
-      aws-sdk-go-v2:
-        patterns:
-          - "github.com/aws/aws-sdk-go-v2"
-          - "github.com/aws/aws-sdk-go-v2/*"
-        update-types:
-          - "minor"
-          - "patch"
-      azure-sdk-for-go:
-        patterns:
-          - "github.com/Azure/azure-sdk-for-go/*"
-        update-types:
-          - "minor"
-          - "patch"
       go-dependencies:
         patterns:
           - "*"
-        exclude-patterns:
-          - "github.com/aws/aws-sdk-go-v2"
-          - "github.com/aws/aws-sdk-go-v2/*"
-          - "github.com/Azure/azure-sdk-for-go/*"
         update-types:
           - "minor"
           - "patch"
