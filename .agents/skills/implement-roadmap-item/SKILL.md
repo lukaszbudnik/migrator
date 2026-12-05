@@ -44,6 +44,8 @@ Follow this procedure for **one** `ROADMAP.md` item per branch/PR. Always enforc
      - Silent behavior changes or broken defaults for existing users
      - Unreleased DB locks, leaked transactions/connections, or goroutine leaks
      - MySQL implicit DDL autocommit and MongoDB non-transactional edge cases
+     - MSSQL T-SQL batch compile-time validation (avoid referencing newly added columns inside `IF NOT EXISTS` creation blocks on pre-upgrade tables — rely on column `DEFAULT`s)
+     - Preserving steady-state `HealthCheck()` DB pings and avoiding filename-only deduplication (consecutive `time.Now().UnixNano()` calls collide on fast Apple Silicon hosts)
      - Missing error context or skipped acceptance criteria
 
 6. **Update documentation and `ROADMAP.md`**
@@ -52,6 +54,7 @@ Follow this procedure for **one** `ROADMAP.md` item per branch/PR. Always enforc
 
 7. **Commit and hand off**
    - Verify `git status` contains only intended tracked changes.
-   - Commit locally using Conventional Commits (e.g., `feat(db): ...`, `perf(benchmarks): ...`).
-   - If the user asked for unattended PR creation and `gh` is installed and authenticated: push the branch, open a PR via `gh pr create` (listing summary, verification results, and compatibility notes), and monitor `gh pr checks --watch` (`Go Build and Test`, `Docker Image Build`, `CodeQL Analyze (go)`).
-   - Otherwise, do not push; provide the exact `git push -u origin <branch>` command and a concise summary of changes and verification results.
+   - Commit locally using Conventional Commits with a clear title + concise body (avoid bare one-liners or verbose walls of text).
+   - Fill out `.github/pull_request_template.md` completely (Roadmap Item ID, `AI Agent / Model Used` formatted as `<AI Agent tool> / <Exact model + reasoning/effort>`, Summary, honest Backward Compatibility checkbox with escape hatch/remediation notes if applicable, and Verification Checklist). Never rely on bare `gh pr create --fill`.
+   - If the user asked for unattended PR creation and `gh` is installed and authenticated: push the branch, open the PR using the filled template (`gh pr create --body-file -`), and monitor `gh pr checks --watch` (`Go Build and Test`, `Docker Image Build`, `CodeQL Analyze (go)`).
+   - Otherwise, do not push; provide the exact `git push -u origin <branch>` command alongside the ready-to-paste filled PR template body.
