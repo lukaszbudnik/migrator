@@ -1,25 +1,12 @@
 version: 2
 updates:
-  # Maintain dependencies for GitHub Actions
-  - package-ecosystem: "github-actions"
-    directory: "/"
-    schedule:
-      interval: "monthly"
-      time: "07:00"
-    groups:
-      github-actions:
-        patterns:
-          - "*"
-        update-types:
-          - "minor"
-          - "patch"
-
   # Maintain dependencies for Go modules
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:
-      interval: "monthly"
-      time: "02:00"
+      interval: "weekly"
+      day: "sunday"
+      time: "01:00"
     groups:
       aws-sdk-go-v2:
         patterns:
@@ -45,16 +32,34 @@ updates:
           - "minor"
           - "patch"
 
-  # Maintain dependencies for production Docker image
+  # Maintain dependencies for production and dev Docker images
   - package-ecosystem: "docker"
+    directories:
+      - "/"
+      - "/test/migrator-dev"
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+      time: "02:00"
+    groups:
+      docker:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Maintain dependencies for GitHub Actions
+  - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "monthly"
-      time: "05:00"
-
-  # Maintain dependencies for dev Docker image
-  - package-ecosystem: "docker"
-    directory: "/test/migrator-dev"
-    schedule:
-      interval: "monthly"
-      time: "06:00"
+      interval: "weekly"
+      day: "sunday"
+      time: "03:00"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
