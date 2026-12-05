@@ -1,4 +1,4 @@
-# migrator ![Build](https://github.com/lukaszbudnik/migrator/workflows/Build/badge.svg) ![Docker](https://github.com/lukaszbudnik/migrator/workflows/Docker%20Image%20CI/badge.svg) [![codecov](https://codecov.io/gh/lukaszbudnik/migrator/branch/main/graph/badge.svg)](https://codecov.io/gh/lukaszbudnik/migrator) ![License](https://img.shields.io/badge/license-Apache%202.0-blue)
+# migrator ![Docker](https://github.com/lukaszbudnik/migrator/actions/workflows/docker-publish.yml/badge.svg) ![Build](https://github.com/lukaszbudnik/migrator/actions/workflows/build.yml/badge.svg) [![codecov](https://codecov.io/gh/lukaszbudnik/migrator/branch/main/graph/badge.svg)](https://codecov.io/gh/lukaszbudnik/migrator) ![License](https://img.shields.io/badge/license-Apache%202.0-blue)
 
 **The DB migration tool built for multi-tenant SaaS.**
 
