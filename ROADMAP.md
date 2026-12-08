@@ -1,15 +1,15 @@
-# migrator roadmap & work log
+# migrator roadmap
 
 Living document tracking planned improvements. Items are addressed top to bottom.
 Each item has: **Problem**, **Proposal**, **Acceptance criteria**, and a **Status**.
 
-Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
+Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ parked
 
 ---
 
 ## Phase 0 — README rework (visibility)
 
-### 0.1 Reposition the project ✅
+### 0.1 Reposition the project ✅ (2026-11-28)
 
 **Problem:** README leads with "orders of magnitude faster". Performance is rarely the deciding factor when choosing a migration tool, and the benchmarks (Flyway 7 / Liquibase 4, 2021) are stale. The truly unique value — first-class multi-tenancy — is buried.
 
@@ -28,7 +28,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] Comparison table present and factually verified.
 - [x] No duplicated sections; README noticeably shorter above the fold. *(optional `docs/` split tracked in backlog B16)*
 
-### 0.2 Refresh benchmarks ✅
+### 0.2 Refresh benchmarks ✅ (2026-12-03)
 
 - [x] Re-run against current Flyway (`13.13.0`), Liquibase (`5.0.4`), Atlas (`v1.4.3`), and golang-migrate (`v4.20.1`) versions on PostgreSQL `17.12`.
 - [x] Document hardware, versions, caveats, and methodology in [PERFORMANCE.md](PERFORMANCE.md); provide 100% Docker-based reproducible benchmark runner (`test/performance/run-benchmarks.sh`).
@@ -37,7 +37,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 
 ## Phase 1 — Correctness fixes
 
-### 1.1 Concurrency lock ✅
+### 1.1 Concurrency lock ✅ (2026-11-28)
 
 **Problem:** Nothing prevents two concurrent `createVersion` / `createTenant` calls (two pods, two CI jobs, retries) from computing the same diff and applying the same migrations twice.
 
@@ -56,7 +56,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] Lock released on success, failure, and panic.
 - [x] Works for all 4 drivers.
 
-### 1.2 Enforce checksum validation ✅
+### 1.2 Enforce checksum validation ✅ (2026-11-28)
 
 **Problem:** `coordinator.VerifySourceMigrationsCheckSums()` exists but is only called from tests. Editing an already-applied migration goes unnoticed.
 
@@ -72,7 +72,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] `repair` resolves it and leaves an audit trail.
 - [x] Documented in README.
 
-### 1.3 Per-tenant migration tracking ✅
+### 1.3 Per-tenant migration tracking ✅ (2026-11-28)
 
 **Problem:** `coordinator.difference()` keys applied migrations by `File` only. If a migration was applied to tenant A, migrator treats it as applied everywhere. Tenants added outside migrator (custom `tenantSelect` table) or tenants that missed migrations never catch up.
 
@@ -88,7 +88,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] Existing users' data works without migration of the metadata tables (or a documented upgrade path).
 - [x] Unit + integration tests for "lagging tenant" scenario.
 
-### 1.4 Fix `init()` transaction usage ✅
+### 1.4 Fix `init()` transaction usage ✅ (2026-11-28)
 
 **Problem:** In [db/db.go](db/db.go) `init()` begins a transaction but executes all DDL on `bc.db`, so the tx is meaningless. On error the tx is never rolled back (connection leak).
 
@@ -101,7 +101,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] No unused tx, no leaked connection on failure.
 - [x] Parallel first-start of multiple instances succeeds.
 
-### 1.5 Partial-failure safety (MySQL/MongoDB) + per-tenant transactions ✅
+### 1.5 Partial-failure safety (MySQL/MongoDB) + per-tenant transactions ✅ (2026-12-04)
 
 These two are tightly connected and should be designed together.
 
@@ -129,14 +129,14 @@ These two are tightly connected and should be designed together.
 
 ## Phase 2 — Status & pending
 
-### 2.1 Pending migrations query ✅
+### 2.1 Pending migrations query ✅ (2026-12-04)
 
 **Proposal:**
 - GraphQL `pending` query returning, per schema/tenant, the migrations that would be applied (no `contents` by default).
 - Filters: tenant, migration type, source dir.
 - Essentially a cheap, read-only dry run (no tx, no DB writes).
 
-### 2.2 Status overview ✅
+### 2.2 Status overview ✅ (2026-12-04)
 
 **Proposal:**
 - GraphQL `status` query: per tenant → applied count, pending count, last version, checksum issues, last failure (from 1.5).
@@ -231,20 +231,3 @@ These two are tightly connected and should be designed together.
 | B14 | Migration linting | Detect destructive / locking DDL before apply (Atlas-style). |
 | B15 | Comparison vs Atlas | Dedicated doc positioning migrator vs Atlas (most relevant Go-native competitor). |
 | B16 | Move long reference sections to `docs/` | Split GraphQL schema & full `migrator.yaml` reference out of `README.md` to shorten it further. |
-
----
-
-## Work log
-
-| Date | Item | Change | PR / commit |
-|------|------|--------|-------------|
-| 2026-11-28 | — | Roadmap created after project review | — |
-| 2026-11-28 | 0.1 | README reworked: multi-tenant tagline, mermaid diagram, "Why migrator?", comparison table, new "Core concepts" section, deduplicated install/DB sections, tutorials table, performance demoted, roadmap link | — |
-| 2026-11-28 | 0.2 | Benchmark refresh parked | — |
-| 2026-11-28 | 1.1 | Implemented DB-level concurrency locking across PostgreSQL, MySQL, MSSQL, and MongoDB, configurable `lockTimeout`, coordinator lock-before-diff, fixed shared `config.Driver` mutation race for PostgreSQL, and added unit & integration tests | `feat/concurrency-lock` |
-| 2026-11-28 | 1.2 | Enforced SHA-256 checksum validation on `createVersion` / `createTenant` (`validateCheckSums`, default `true`), exposed GraphQL `validate` query, implemented append-only `Repair` action with audit versions, updated README, and added unit & multi-DB integration tests | `feat/checksum-validation` |
-| 2026-11-28 | 1.3 | Implemented per-`(file, schema)` migration tracking via `PlannedMigration` & `CreateVersionWithPlan`, per-tenant `Apply`/`Sync`/`Repair`, added unit & 4-DB lagging-tenant integration tests, documented enterprise DBA runbook and upgrade path, and removed retired Go Report Card badge | `feat/per-tenant-tracking` |
-| 2026-11-28 | 1.4 | Fixed `init()` to execute DDL on `tx.Exec` with guaranteed `tx.Rollback()` on failure, added double-checked DB locking for safe parallel first-start without blocking steady-state `/health` probes, fixed `GetTenantSelect()` check in `init()`, and added unit & parallel cold-start integration tests | `fix/init-transaction` |
-| 2026-11-28 | CI | Switched Dependabot to monthly grouped updates (AWS SDK, Azure SDK, Go deps, Actions), replaced legacy automerge action with native `dependabot/fetch-metadata` + `gh pr merge --auto`, and promoted GCS loader (`gs://`) to Phase 4.1 | `ci/dependabot-automerge` |
-| 2026-12-03 | 0.2 | Replaced legacy local benchmark scripts with 100% Dockerized benchmark runner (`test/performance/run-benchmarks.sh`), re-ran single-schema (10k+10k), multi-tenant comparison (100×10+10), and migrator scale (200k/250k) suites against Flyway 13.13.0, Liquibase 5.0.4, Atlas v1.4.3, and golang-migrate v4.20.1 on PostgreSQL 17.12, and refreshed `PERFORMANCE.md` and `README.md` | `perf/refresh-benchmarks` |
-| 2026-12-04 | 1.5, 2.1, 2.2 | Added `transactionMode` (`version`/`tenant`/`migration`, defaulting to `migration` on MySQL/MongoDB and `version` on PostgreSQL/MSSQL), `onTenantFailure` (`stop`/`continue`), `tenantConcurrency`, auto-upgrading version/migration `status` and `error` metadata columns across all 4 DBs (including MongoDB error propagation and rolled-back `version`-mode audit errors), GraphQL `pending` and `status` queries, Prometheus alerting gauges (`pending_migrations`, `tenants_out_of_date`, `tenants_failed`), README operator docs, and full unit/4-DB/HTTP integration tests | `feat/tx-modes-and-status` |
