@@ -19,4 +19,9 @@
 - [ ] Follows [`AGENTS.md`](AGENTS.md) rules (single logical change, no unrelated refactors, existing tests preserved)
 - [ ] All acceptance criteria in [`ROADMAP.md`](ROADMAP.md) satisfied and covered by unit + 4-DB integration tests
 - [ ] Local quality gates passed (`gofmt`, `./staticcheck.sh`, `go vet ./...`, `./coverage.sh`, `go test -race ./...`)
-- [ ] Documentation updated (`README.md` and `ROADMAP.md` status + Work log)
+- [ ] Documentation updated (`README.md` and `ROADMAP.md` checkboxes + `✅ (YYYY-MM-DD)` status)
+
+## Development & Verification Metrics *(optional — recommended for AI agents)*
+
+<!-- Paste output of: python3 .agents/skills/implement-roadmap-item/scripts/collect_dev_metrics.py report -->
+<!-- Captures wall-clock time, Go build/test rounds, test counts, diff footprint, and (when exposed by runtime) token usage. -->

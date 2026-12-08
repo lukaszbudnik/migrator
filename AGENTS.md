@@ -10,7 +10,7 @@ Multi-tenant database migration service written in Go (PostgreSQL, MySQL, MS SQL
 - `loader/` — disk, AWS S3, and Azure Blob migration loaders
 - `server/` — Gin HTTP server, GraphQL v2 schema/resolvers, health checks
 - `metrics/`, `notifications/`, `data/`, `types/`, `common/` — Prometheus metrics, webhooks, helpers, shared types
-- `ROADMAP.md` — prioritized backlog with acceptance criteria and work log
+- `ROADMAP.md` — prioritized backlog with acceptance criteria and inline `✅ (YYYY-MM-DD)` status
 
 ## Non-Negotiable Principles
 
@@ -30,7 +30,7 @@ Run all applicable checks before finishing any code change:
 5. `./coverage.sh` — all unit and 4-DB integration tests pass
 6. `go test -race -count=1 ./...` — zero data races
 7. If `server/`, `coordinator/`, or HTTP/GraphQL behavior changed: rebuild `migrator-dev` (`docker compose -f test/docker-compose-it.yaml up -d --build --wait migrator-dev`) and run `./test/http-integration-tests.sh`
-8. Update `README.md` (new config fields, GraphQL APIs, or operator notes) and `ROADMAP.md` (acceptance checkboxes, status icon, and Work log row) for roadmap work
+8. Update `README.md` (new config fields, GraphQL APIs, or operator notes) and `ROADMAP.md` (acceptance checkboxes and inline heading status `✅ (YYYY-MM-DD)`) for roadmap work
 
 ## Required CI Checks on `main`
 
