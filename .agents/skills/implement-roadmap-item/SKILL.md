@@ -13,14 +13,20 @@ Follow this procedure for **one** `ROADMAP.md` item per branch/PR. Always enforc
 
 ## Steps
 
-1. **Sync, branch, and start metrics timer**
-   - Run `git fetch origin && git checkout main && git merge --ff-only origin/main`.
+1. **Sync active target branch, branch off it, and start metrics timer**
+   - Fetch remotes and dynamically resolve the active target branch (latest `origin/release/*` if one exists, otherwise `main`):
+     ```bash
+     git fetch origin --prune
+     TARGET_BRANCH=$(git branch -r --list 'origin/release/*' | sed 's|^[ *]*origin/||' | sort -V | tail -n1)
+     TARGET_BRANCH=${TARGET_BRANCH:-main}
+     git checkout "$TARGET_BRANCH" && git merge --ff-only "origin/$TARGET_BRANCH"
+     ```
    - Select the requested item ID in `ROADMAP.md` (or the first `⬜` item top-to-bottom if none was specified; parked `⏸️` items such as `0.2` are only picked when explicitly requested).
-   - Create a branch off `main` using a descriptive prefix (`feat/<slug>`, `fix/<slug>`, `perf/<slug>`, `docs/<slug>`).
+   - Create a branch off `$TARGET_BRANCH` using a descriptive prefix (`feat/<slug>`, `fix/<slug>`, `perf/<slug>`, `docs/<slug>`).
    - Start deterministic development metrics tracking (stored in `/tmp`, keeping the repo working tree clean):
      ```bash
      python3 .agents/skills/implement-roadmap-item/scripts/collect_dev_metrics.py start \
-       --item <ID> [--conversation-id <id>]
+       --item <ID> --base "$TARGET_BRANCH" [--conversation-id <id>]
      ```
      *(Pass `--conversation-id <id>` in Antigravity or `--transcript <path>` in Claude Code so exact token counts are scoped strictly to this task; other agent runtimes simply omit those flags.)*
 
@@ -46,7 +52,7 @@ Follow this procedure for **one** `ROADMAP.md` item per branch/PR. Always enforc
    - Remove untracked test artifacts (`rm -f coverage.txt unit-tests.xml`).
 
 5. **Adversarial self-review**
-   - Inspect `git diff main...HEAD` and check specifically for:
+   - Inspect `git diff "$TARGET_BRANCH"...HEAD` and check specifically for:
      - Silent behavior changes or broken defaults for existing users
      - Unreleased DB locks, leaked transactions/connections, or goroutine leaks
      - MySQL implicit DDL autocommit and MongoDB non-transactional edge cases
@@ -67,15 +73,15 @@ Follow this procedure for **one** `ROADMAP.md` item per branch/PR. Always enforc
        [--conversation-id <id>]
      ```
    - Fill out `.github/pull_request_template.md` completely (Roadmap Item ID, `AI Agent / Model Used` formatted as `<AI Agent tool> / <Exact model + reasoning/effort>`, Summary, honest Backward Compatibility checkbox with escape hatch/remediation notes if applicable, Verification Checklist, and pasting the generated `<details>` metrics block into the **Development & Verification Metrics** section). Never rely on bare `gh pr create --fill`.
-   - If the user asked for unattended PR creation and `gh` is installed and authenticated: push the branch, open the PR using the filled template (`gh pr create --label ai-generated --body-file -`; if creating from an external fork without label permissions, retry without `--label` and let the maintainer review workflow reconcile `ai-generated`), and monitor `gh pr checks --watch` (`Go Build and Test`, `Docker Image Build`, `CodeQL Analyze (go)`).
-   - Otherwise, do not push; provide the exact `git push -u origin <branch>` command alongside the ready-to-paste filled PR template body (with metrics).
+   - If the user asked for unattended PR creation and `gh` is installed and authenticated: push the branch, open the PR targeting `$TARGET_BRANCH` using the filled template (`gh pr create --base "$TARGET_BRANCH" --label ai-generated --body-file -`; if creating from an external fork without label permissions, retry without `--label` and let the maintainer review workflow reconcile `ai-generated`), and monitor `gh pr checks --watch` (`Go Build and Test`, `Docker Image Build`, `CodeQL Analyze (go)`).
+   - Otherwise, do not push; provide the exact `git push -u origin <branch>` command, the target base branch (`$TARGET_BRANCH`), and the ready-to-paste filled PR template body (with metrics).
 
 ## Addressing Review Feedback (Rework Rounds)
 
 When a PR receives review comments or requested changes (from a human maintainer or automated review such as `review-roadmap-prs`), follow this procedure to keep commits, review scorecards, and per-round metrics chronologically traceable:
 
 1. **Checkout the existing PR branch and read all feedback**
-   - Stay on the open PR branch (`git checkout <branch> && git pull --ff-only`); do **not** create a new branch off `main`.
+   - Stay on the open PR branch (`git checkout <branch> && git pull --ff-only`); do **not** create a new branch off `main` or `release/*`.
    - Read all PR comments (`gh pr view <PR> --comments` and `gh api repos/<owner>/<repo>/pulls/<PR>/comments`) and list every `[P0]`/blocking item.
 
 2. **Start a fresh rework metrics session**

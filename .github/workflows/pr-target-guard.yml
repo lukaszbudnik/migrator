@@ -1,0 +1,60 @@
+name: PR Target Guard
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check-pr-target:
+    name: Check PR Target Branch
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce release branch targeting when an active release/* branch exists
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Always allow Dependabot dependency updates targeting main
+          if [ "$PR_AUTHOR" = "dependabot[bot]" ]; then
+            echo "Allowed: Dependabot PR targeting main."
+            exit 0
+          fi
+
+          # Always allow in-repo release/* integration PRs targeting main
+          if [[ "$HEAD_REF" == release/* ]] && [ "$HEAD_REPO" = "$REPO" ]; then
+            echo "Allowed: in-repo release branch '$HEAD_REF' targeting main."
+            exit 0
+          fi
+
+          # Dynamically check whether any active release/* branch exists
+          LATEST_RELEASE=$(
+            gh api "repos/$REPO/branches?per_page=100" --paginate --jq '.[].name' \
+              | grep '^release/' \
+              | sort -V \
+              | tail -n 1 || true
+          )
+
+          if [ -z "$LATEST_RELEASE" ]; then
+            echo "Allowed: no active release/* branch exists; PRs to main are permitted."
+            exit 0
+          fi
+
+          echo "::error::PR #$PR_NUMBER from '$HEAD_REF' targets 'main', but active release branch '$LATEST_RELEASE' exists."
+          echo "Feature, fix, perf, and docs PRs must target '$LATEST_RELEASE' instead of 'main'."
+          echo "Retarget this PR with:"
+          echo "  gh pr edit $PR_NUMBER --base $LATEST_RELEASE"
+          exit 1
