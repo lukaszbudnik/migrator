@@ -16,7 +16,7 @@ Multi-tenant database migration service written in Go (PostgreSQL, MySQL, MS SQL
 
 1. **Backward compatibility first:** Existing YAML configs, metadata tables (`migrator_versions`, `migrator_migrations`), GraphQL APIs, and exported connector interfaces must keep working with zero surprises for enterprise operators. Any unavoidable behavioral change must provide an explicit config escape hatch, descriptive error messages, and operator/DBA remediation steps in `README.md`.
 2. **All 4 databases are first-class:** Any DB, dialect, or coordinator change must work and be integration-tested across PostgreSQL, MySQL, MS SQL Server, and MongoDB. Account for MySQL implicit DDL commits and MongoDB non-transactional DDL.
-3. **One logical change per PR:** Never bundle unrelated refactors. Always sync `main` before creating a feature/fix branch (`feat/`, `fix/`, `perf/`, `ci/`, `docs/`, `chore/`). Use Conventional Commits. Never commit directly to `main`.
+3. **One logical change per PR & release-branch targeting:** Never bundle unrelated refactors. Always sync the active target branch before creating a feature/fix branch (`feat/`, `fix/`, `perf/`, `ci/`, `docs/`, `chore/`): if an active `origin/release/*` branch exists (e.g., `release/v2027.0.1`), branch off and target that latest `release/*` branch; otherwise branch off and target `main`. Use Conventional Commits. Never commit directly to `main` or `release/*`.
 4. **Clean working tree:** Never commit generated test artifacts (`coverage.txt`, `unit-tests.xml`, temporary `*.txt` files).
 
 ## Mandatory Verification Gates
@@ -32,8 +32,9 @@ Run all applicable checks before finishing any code change:
 7. If `server/`, `coordinator/`, or HTTP/GraphQL behavior changed: rebuild `migrator-dev` (`docker compose -f test/docker-compose-it.yaml up -d --build --wait migrator-dev`) and run `./test/http-integration-tests.sh`
 8. Update `README.md` (new config fields, GraphQL APIs, or operator notes) and `ROADMAP.md` (acceptance checkboxes and inline heading status `✅ (YYYY-MM-DD)`) for roadmap work
 
-## Required CI Checks on `main`
+## Required CI Checks on `main` & `release/**`
 
-- `Go Build and Test` (`.github/workflows/build.yml`)
+- `Go Build and Test` (`.github/workflows/build.yml` — also runs post-merge on `push` to `release/**`)
 - `Docker Image Build` (`.github/workflows/docker-image.yml`)
 - `CodeQL Analyze (go)` (`.github/workflows/codeql-analysis.yml`)
+- `Check PR Target Branch` (`.github/workflows/pr-target-guard.yml` — `main` only; blocks non-release, non-Dependabot PRs to `main` while an active `release/*` branch exists)
