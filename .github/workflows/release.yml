@@ -1,0 +1,46 @@
+name: Create Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; skipping creation."
+            exit 0
+          fi
+
+          args=(release create "${TAG}" --repo "${REPO}" --title "${TAG}" --verify-tag --generate-notes)
+          if [[ "${TAG}" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+
+          if ! output=$(gh "${args[@]}" 2>&1); then
+            if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+              echo "GitHub Release ${TAG} was created concurrently; skipping."
+              exit 0
+            fi
+            echo "${output}" >&2
+            exit 1
+          fi
+          echo "${output}"

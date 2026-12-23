@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -15,10 +18,133 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v7
+      - name: Check out the repo
+        uses: actions/checkout@v7
 
-    - name: Build the dev Docker image
-      run: docker build . --file test/migrator-dev/Dockerfile --tag migrator-dev:$(date +%s)
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
 
-    - name: Build the production Docker image
-      run: docker build . --build-arg GIT_REF=${{ github.ref }} --build-arg GIT_SHA=${{ github.sha }} --tag migrator-prod:$(date +%s)
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build the dev Docker image
+        run: docker build . --file test/migrator-dev/Dockerfile --tag migrator-dev:$(date +%s)
+
+      - name: Build multi-arch production Docker image with SBOM and provenance
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            GIT_REF=${{ github.ref }}
+            GIT_SHA=${{ github.sha }}
+          outputs: type=oci,dest=/tmp/migrator-oci.tar
+
+      - name: Verify multi-arch OCI index, SBOM, and provenance
+        run: |
+          set -euo pipefail
+          WORK_DIR=$(mktemp -d)
+          trap 'rm -rf "${WORK_DIR}" /tmp/migrator-oci.tar' EXIT
+          tar -xf /tmp/migrator-oci.tar -C "${WORK_DIR}"
+
+          INDEX_DIGEST=$(jq -er '.manifests[0].digest | sub("^sha256:"; "")' "${WORK_DIR}/index.json")
+          INDEX_FILE="${WORK_DIR}/blobs/sha256/${INDEX_DIGEST}"
+
+          # Verify both linux/amd64 and linux/arm64 manifests exist
+          jq -e '
+            any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64") and
+            any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64")
+          ' "${INDEX_FILE}" >/dev/null
+
+          # Verify attestation manifests contain both SPDX SBOM and SLSA provenance for each platform
+          ATT_DIGESTS=$(jq -er '.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") | .digest | sub("^sha256:"; "")' "${INDEX_FILE}")
+          ATT_COUNT=0
+          while IFS= read -r dig; do
+            test -n "${dig}"
+            ATT_FILE="${WORK_DIR}/blobs/sha256/${dig}"
+            jq -e 'any(.layers[]; .annotations["in-toto.io/predicate-type"] == "https://spdx.dev/Document")' "${ATT_FILE}" >/dev/null
+            jq -e 'any(.layers[]; (.annotations["in-toto.io/predicate-type"] // "") | startswith("https://slsa.dev/provenance/"))' "${ATT_FILE}" >/dev/null
+            ATT_COUNT=$((ATT_COUNT + 1))
+          done <<< "${ATT_DIGESTS}"
+          test "${ATT_COUNT}" -ge 2
+          echo "Verified OCI index (linux/amd64 + linux/arm64) and ${ATT_COUNT} attestation manifests (SPDX SBOM + SLSA provenance)"
+
+      - name: Build local linux/amd64 image for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          sbom: false
+          build-args: |
+            GIT_REF=${{ github.ref }}
+            GIT_SHA=${{ github.sha }}
+          tags: migrator-local:amd64
+
+      - name: Build local linux/arm64 image for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          provenance: false
+          sbom: false
+          build-args: |
+            GIT_REF=${{ github.ref }}
+            GIT_SHA=${{ github.sha }}
+          tags: migrator-local:arm64
+
+      - name: Run multi-arch smoke tests (amd64 and arm64)
+        env:
+          EXPECTED_REF: ${{ github.ref }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            echo "=== Smoke testing linux/${arch} ==="
+            IMG_PLATFORM=$(docker image inspect "migrator-local:${arch}" --format '{{.Os}}/{{.Architecture}}')
+            test "${IMG_PLATFORM}" = "linux/${arch}"
+
+            container="migrator-smoke-${arch}"
+            docker run -d --rm --name "${container}" --platform "linux/${arch}" \
+              -p 18080:8080 \
+              -v "${PWD}/test:/data:ro" \
+              -e MIGRATOR_YAML=/data/migrator-docker.yaml \
+              "migrator-local:${arch}"
+            trap 'docker stop "${container}" >/dev/null 2>&1 || true' EXIT
+
+            ready=0
+            for _ in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:18080/ >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              sleep 0.5
+            done
+            if [ "${ready}" -ne 1 ]; then
+              docker logs "${container}" || true
+              echo "Container linux/${arch} did not become ready in time"
+              exit 1
+            fi
+
+            INFO=$(curl -fsS http://127.0.0.1:18080/)
+            echo "${INFO}"
+            jq -e --arg ref "${EXPECTED_REF}" --arg sha "${EXPECTED_SHA}" \
+              '.release == $ref and .sha == $sha and (.apiVersions | index("v2") != null)' <<< "${INFO}" >/dev/null
+
+            SCHEMA=$(curl -fsS http://127.0.0.1:18080/v2/schema)
+            grep -q 'createVersion' <<< "${SCHEMA}"
+
+            METRICS=$(curl -fsS http://127.0.0.1:18080/metrics)
+            grep -q 'migrator_gin_info' <<< "${METRICS}"
+
+            docker exec "${container}" test -s /etc/ssl/certs/ca-certificates.crt
+
+            docker stop "${container}"
+            trap - EXIT
+          done
+          echo "All multi-arch smoke tests passed"

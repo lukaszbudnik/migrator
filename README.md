@@ -227,16 +227,49 @@ migrations/
 
 ## 📦 Installation
 
-The official Docker image is available on:
+Official multi-arch Docker images (`linux/amd64` and `linux/arm64`) are published to:
 
 - Docker Hub: [lukasz/migrator](https://hub.docker.com/r/lukasz/migrator)
 - GitHub Container Registry: [ghcr.io/lukaszbudnik/migrator](https://github.com/lukaszbudnik/migrator/pkgs/container/migrator)
 
 ```bash
 docker pull lukasz/migrator:latest
+docker pull ghcr.io/lukaszbudnik/migrator:latest
 ```
 
-The image is ultra-lightweight (30MB), which makes it a good fit for microservice deployments.
+The image is ultra-lightweight (~30MB), which makes it a good fit for microservice deployments.
+
+Tags and releases:
+
+- `edge` is built and pushed from every commit to `main` with multi-arch manifests, SPDX SBOM, and SLSA provenance (`mode=max`).
+- Pushing a `v*` semver tag (for example `v2027.0.1`) publishes `latest` and semver tags (`2027`, `2027.0`, `2027.0.1`), signs image digests keylessly with Cosign, and automatically creates a GitHub Release with generated release notes. Pre-release tags containing `-` (such as `v2027.0.1-rc.1`) are published as GitHub pre-releases without updating `latest`.
+
+### Verifying manifests, SBOM, provenance, and signatures
+
+Inspect the multi-arch image index, SPDX SBOM, and SLSA build provenance:
+
+```bash
+docker buildx imagetools inspect lukasz/migrator:latest
+docker buildx imagetools inspect ghcr.io/lukaszbudnik/migrator:latest
+docker buildx imagetools inspect --format '{{json .SBOM}}' ghcr.io/lukaszbudnik/migrator:latest
+docker buildx imagetools inspect --format '{{json .Provenance}}' ghcr.io/lukaszbudnik/migrator:latest
+```
+
+Verify keyless Cosign signatures (Cosign v3+, GitHub Actions OIDC) on a released version tag:
+
+```bash
+DIGEST=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' ghcr.io/lukaszbudnik/migrator:2027.0.1)
+
+cosign verify \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/lukaszbudnik/migrator/\.github/workflows/docker-publish\.yml@refs/tags/v' \
+  "ghcr.io/lukaszbudnik/migrator@${DIGEST}"
+
+cosign verify \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/lukaszbudnik/migrator/\.github/workflows/docker-publish\.yml@refs/tags/v' \
+  "lukasz/migrator@${DIGEST}"
+```
 
 ## ⚙️ Configuration
 
