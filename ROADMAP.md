@@ -209,7 +209,7 @@ These two are tightly connected and should be designed together.
 - [ ] Unit tests + env-gated integration test pass.
 - [ ] Documented in `README.md`.
 
-### 4.2 Multi-arch Docker images & supply chain security ⬜
+### 4.2 Multi-arch Docker images & supply chain security ✅ (2026-12-23)
 
 **Problem:** `docker-publish.yml` and `docker-image.yml` currently build and publish `linux/amd64` images only; `arm64` users (Apple Silicon local dev, AWS Graviton, Ampere, Azure Cobalt) must rely on emulation. Published images also lack SPDX SBOMs, SLSA `mode=max` build provenance, keyless Cosign signatures, and automated GitHub Release creation on `v*` tags.
 
@@ -221,11 +221,11 @@ These two are tightly connected and should be designed together.
 - Document multi-arch tags and `docker buildx imagetools inspect` / `cosign verify` verification commands in `README.md`.
 
 **Acceptance criteria:**
-- [ ] Published images and PR CI OCI index include both `linux/amd64` and `linux/arm64` manifests (verified with `docker buildx imagetools inspect` / `jq`), and runtime smoke tests pass on both architectures.
-- [ ] SPDX SBOM and SLSA (`mode=max`) provenance attestations are attached and verified for both architectures.
-- [ ] Released `v*` tag image digests are signed keylessly with Cosign OIDC and verified via `cosign verify`.
-- [ ] `.github/workflows/release.yml` idempotently creates GitHub Releases with auto-generated notes on `v*` tags.
-- [ ] Multi-arch image tags and verification commands are documented in `README.md`.
+- [x] Published images and PR CI OCI index include both `linux/amd64` and `linux/arm64` manifests (verified with `docker buildx imagetools inspect` / `jq`), and runtime smoke tests pass on both architectures.
+- [x] SPDX SBOM and SLSA (`mode=max`) provenance attestations are attached and verified for both architectures.
+- [x] Released `v*` tag image digests are signed keylessly with Cosign OIDC and verified via `cosign verify`.
+- [x] `.github/workflows/release.yml` idempotently creates GitHub Releases with auto-generated notes on `v*` tags.
+- [x] Multi-arch image tags and verification commands are documented in `README.md`.
 
 ---
 
