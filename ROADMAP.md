@@ -189,7 +189,7 @@ These two are tightly connected and should be designed together.
 
 ---
 
-## Phase 4 — Multi-cloud storage parity
+## Phase 4 — Multi-cloud & multi-arch distribution
 
 ### 4.1 Google Cloud Storage (GCS) loader ⬜
 
@@ -208,6 +208,24 @@ These two are tightly connected and should be designed together.
 - [ ] `HealthCheck()` verifies bucket access.
 - [ ] Unit tests + env-gated integration test pass.
 - [ ] Documented in `README.md`.
+
+### 4.2 Multi-arch Docker images & supply chain security ⬜
+
+**Problem:** `docker-publish.yml` and `docker-image.yml` currently build and publish `linux/amd64` images only; `arm64` users (Apple Silicon local dev, AWS Graviton, Ampere, Azure Cobalt) must rely on emulation. Published images also lack SPDX SBOMs, SLSA `mode=max` build provenance, keyless Cosign signatures, and automated GitHub Release creation on `v*` tags.
+
+**Proposal:**
+- Update `Dockerfile` to cross-compile statically (`CGO_ENABLED=0`) from `--platform=$BUILDPLATFORM` for `TARGETOS`/`TARGETARCH`, cache `go mod download`, copy CA certificates (`/etc/ssl/certs/ca-certificates.crt`) into Alpine, and preserve `GIT_REF`/`GIT_SHA` ldflags.
+- Update `.github/workflows/docker-image.yml` to build a multi-arch OCI archive (`linux/amd64,linux/arm64`) with `sbom: true` and `provenance: mode=max`, verify OCI manifests and attestation layers with `jq`, and run runtime smoke tests on both `linux/amd64` and `linux/arm64` containers (preserving the `Docker Image Build` required check name).
+- Update `.github/workflows/docker-publish.yml` to trigger on `push` to `main` and `v*` tags (avoiding `GITHUB_TOKEN` anti-recursion on `release` events), publish multi-arch images + SBOM + SLSA provenance to Docker Hub (`lukasz/migrator`) and GHCR (`ghcr.io/lukaszbudnik/migrator`), verify pushed manifests/attestations, and sign/verify released image digests keylessly with Cosign OIDC.
+- Add `.github/workflows/release.yml` to create idempotent GitHub Releases with auto-generated release notes on `v*` tags (skipping gracefully if the release already exists, marking pre-release tags containing `-`).
+- Document multi-arch tags and `docker buildx imagetools inspect` / `cosign verify` verification commands in `README.md`.
+
+**Acceptance criteria:**
+- [ ] Published images and PR CI OCI index include both `linux/amd64` and `linux/arm64` manifests (verified with `docker buildx imagetools inspect` / `jq`), and runtime smoke tests pass on both architectures.
+- [ ] SPDX SBOM and SLSA (`mode=max`) provenance attestations are attached and verified for both architectures.
+- [ ] Released `v*` tag image digests are signed keylessly with Cosign OIDC and verified via `cosign verify`.
+- [ ] `.github/workflows/release.yml` idempotently creates GitHub Releases with auto-generated notes on `v*` tags.
+- [ ] Multi-arch image tags and verification commands are documented in `README.md`.
 
 ---
 
