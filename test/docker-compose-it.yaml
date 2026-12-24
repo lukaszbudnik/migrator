@@ -36,7 +36,9 @@ services:
         while [ $$is_up -ne 0 ] && [ $$is_up -ne 16 ] ; do
           /opt/mssql-tools/bin/sqlcmd -l 30 -S localhost -h-1 -V1 -U sa -P $$SA_PASSWORD -Q "CREATE DATABASE migrator"
           is_up=$$?
-          sleep 5
+          if [ $$is_up -ne 0 ] && [ $$is_up -ne 16 ]; then
+            sleep 2
+          fi
         done
         if [ $$is_up -eq 0 ]; then
           for script in /docker-entrypoint-initdb.d/*.sql
@@ -44,6 +46,12 @@ services:
           done
         fi
         wait $$PID
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P \"$$SA_PASSWORD\" -d migrator -h -1 -W -b -Q \"SET NOCOUNT ON; IF (SELECT COUNT(*) FROM migrator.migrator_tenants) < 3 THROW 50000, 'not seeded', 1;\""]
+      interval: 2s
+      timeout: 5s
+      retries: 45
+      start_period: 5s
   mongodb:
     image: mongo:7
     ports:
