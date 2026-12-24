@@ -16,7 +16,7 @@ fi
 
 fail=0
 
-gotestsum --junitfile unit-tests.xml -- -covermode=atomic -coverprofile=coverage-all.txt $packages
+gotestsum --junitfile unit-tests.xml -- -p 1 -covermode=atomic -coverprofile=coverage-all.txt $packages
 
 if [[ $? -ne 0 ]]; then
   fail=1

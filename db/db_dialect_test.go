@@ -1,10 +1,10 @@
 package db
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/lukaszbudnik/migrator/config"
+	"github.com/lukaszbudnik/migrator/types"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -12,7 +12,8 @@ func TestBaseDialectGetCreateTenantsTableSQL(t *testing.T) {
 	config, err := config.FromFile("../test/migrator-postgresql.yaml")
 	assert.Nil(t, err)
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	createTenantsTableSQL := dialect.GetCreateTenantsTableSQL()
 
@@ -31,7 +32,8 @@ func TestBaseDialectGetCreateMigrationsTableSQL(t *testing.T) {
 	config, err := config.FromFile("../test/migrator-postgresql.yaml")
 	assert.Nil(t, err)
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	createMigrationsTableSQL := dialect.GetCreateMigrationsTableSQL()
 
@@ -58,9 +60,11 @@ func TestBaseDialectGetCreateSchemaSQL(t *testing.T) {
 	config, err := config.FromFile("../test/migrator-postgresql.yaml")
 	assert.Nil(t, err)
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
-	createSchemaSQL := dialect.GetCreateSchemaSQL("abc")
+	createSchemaSQL, err := dialect.GetCreateSchemaSQL("abc")
+	assert.Nil(t, err)
 
 	expected := "create schema if not exists abc"
 
@@ -71,18 +75,21 @@ func TestBaseDialectGetCreateSchemaSQLError(t *testing.T) {
 	config, err := config.FromFile("../test/migrator-postgresql.yaml")
 	assert.Nil(t, err)
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	sqlInjection := "abc; drop schema migrator;"
-	expectedValue := fmt.Sprintf("Schema name contains invalid characters: %v", sqlInjection)
-	assert.PanicsWithValue(t, expectedValue, func() { dialect.GetCreateSchemaSQL(sqlInjection) })
+	_, err = dialect.GetCreateSchemaSQL(sqlInjection)
+	assert.ErrorIs(t, err, types.ErrInvalidSchemaName)
+	assert.Contains(t, err.Error(), sqlInjection)
 }
 
 func TestBaseDialectGetVersionsSelectSQL(t *testing.T) {
 	config, err := config.FromFile("../test/migrator-postgresql.yaml")
 	assert.Nil(t, err)
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	versionsSelectSQL := dialect.GetVersionsSelectSQL()
 
@@ -93,7 +100,8 @@ func TestBaseDialectGetVersionsSelectSQL(t *testing.T) {
 
 func TestBaseDialectGetCheckInitTablesSQL(t *testing.T) {
 	cfg := &config.Config{Driver: "postgres"}
-	d := newDialect(cfg)
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
 
 	assert.Equal(t,
 		"select (select count(*) from information_schema.tables where table_schema = 'migrator' and table_name in ('migrator_migrations', 'migrator_versions', 'migrator_tenants')) + (select count(*) from information_schema.columns where table_schema = 'migrator' and ((table_name = 'migrator_versions' and column_name = 'status') or (table_name = 'migrator_migrations' and column_name in ('status', 'error'))))",

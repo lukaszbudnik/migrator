@@ -33,7 +33,8 @@ func TestMongoDBConnectorFactory(t *testing.T) {
 		DataSource: "mongodb://localhost:27017",
 	}
 
-	connector := New(context.Background(), config)
+	connector, err := New(context.Background(), config)
+	assert.Nil(t, err)
 	assert.NotNil(t, connector)
 
 	_, ok := connector.(*mongoDBConnector)
@@ -46,7 +47,8 @@ func TestMongoDBConnectorFactoryFallback(t *testing.T) {
 		DataSource: "user=test",
 	}
 
-	connector := New(context.Background(), config)
+	connector, err := New(context.Background(), config)
+	assert.Nil(t, err)
 	assert.NotNil(t, connector)
 
 	_, ok := connector.(*baseConnector)

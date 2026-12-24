@@ -1,5 +1,5 @@
 .DS_Store
-migrator
+/migrator
 test/migrator.yaml
 coverage-*.txt
 coverage.txt

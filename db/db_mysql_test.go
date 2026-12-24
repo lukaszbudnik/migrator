@@ -10,7 +10,8 @@ import (
 func TestDBCreateDialectMysqlDriver(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "mysql"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	assert.IsType(t, &mySQLDialect{}, dialect)
 }
 
@@ -19,7 +20,8 @@ func TestMySQLLastInsertIdSupported(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "mysql"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	lastInsertIDSupported := dialect.LastInsertIDSupported()
 
 	assert.True(t, lastInsertIDSupported)
@@ -31,7 +33,8 @@ func TestMySQLGetMigrationInsertSQL(t *testing.T) {
 
 	config.Driver = "mysql"
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	insertMigrationSQL := dialect.GetMigrationInsertSQL()
 
@@ -43,7 +46,8 @@ func TestMySQLGetTenantInsertSQLDefault(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "mysql"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
@@ -57,7 +61,8 @@ func TestMySQLGetVersionInsertSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "mysql"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	versionInsertSQL := dialect.GetVersionInsertSQL()
 
@@ -69,7 +74,8 @@ func TestMySQLGetCreateVersionsTableSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "mysql"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	actual := dialect.GetCreateVersionsTableSQL()
 	expectedDrop := `drop procedure if exists migrator_create_versions`
@@ -110,7 +116,8 @@ func TestMySQLGetVersionsByFileSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "mysql"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	versionsByFile := dialect.GetVersionsByFileSQL()
 
@@ -122,7 +129,8 @@ func TestMySQLGetVersionByIDSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "mysql"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	versionsByID := dialect.GetVersionByIDSQL()
 
@@ -134,7 +142,8 @@ func TestMySQLGetMigrationByIDSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "mysql"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	migrationByID := dialect.GetMigrationByIDSQL()
 

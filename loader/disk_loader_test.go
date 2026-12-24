@@ -6,66 +6,46 @@ import (
 
 	"github.com/lukaszbudnik/migrator/config"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDiskReadDiskMigrationsNonExistingBaseLocationError(t *testing.T) {
-	var config config.Config
-	config.BaseLocation = "xyzabc"
-	config.SingleMigrations = []string{"migrations/config"}
+	var cfg config.Config
+	cfg.BaseLocation = "xyzabc"
+	cfg.SingleMigrations = []string{"migrations/config"}
 
-	loader := New(context.TODO(), &config)
+	ldr := New(context.TODO(), &cfg)
 
-	didPanic := false
-	var message interface{}
-	func() {
-
-		defer func() {
-			if message = recover(); message != nil {
-				didPanic = true
-			}
-		}()
-
-		loader.GetSourceMigrations()
-
-	}()
-	assert.True(t, didPanic)
-	assert.Contains(t, message, "xyzabc/migrations/config: no such file or directory")
+	migrations, err := ldr.GetSourceMigrations()
+	assert.Nil(t, migrations)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "xyzabc/migrations/config: no such file or directory")
 }
 
 func TestDiskReadDiskMigrationsNonExistingMigrationsDirError(t *testing.T) {
-	var config config.Config
-	config.BaseLocation = "../test"
-	config.SingleMigrations = []string{"migrations/abcdef"}
+	var cfg config.Config
+	cfg.BaseLocation = "../test"
+	cfg.SingleMigrations = []string{"migrations/abcdef"}
 
-	loader := New(context.TODO(), &config)
+	ldr := New(context.TODO(), &cfg)
 
-	didPanic := false
-	var message interface{}
-	func() {
-
-		defer func() {
-			if message = recover(); message != nil {
-				didPanic = true
-			}
-		}()
-
-		loader.GetSourceMigrations()
-
-	}()
-	assert.True(t, didPanic)
-	assert.Contains(t, message, "test/migrations/abcdef: no such file or directory")
+	migrations, err := ldr.GetSourceMigrations()
+	assert.Nil(t, migrations)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "test/migrations/abcdef: no such file or directory")
 }
 
 func TestDiskGetDiskMigrations(t *testing.T) {
-	var config config.Config
-	config.BaseLocation = "../test"
-	config.SingleMigrations = []string{"migrations/config", "migrations/ref"}
-	config.TenantMigrations = []string{"migrations/tenants"}
-	config.SingleScripts = []string{"migrations/config-scripts"}
-	config.TenantScripts = []string{"migrations/tenants-scripts"}
+	var cfg config.Config
+	cfg.BaseLocation = "../test"
+	cfg.SingleMigrations = []string{"migrations/config", "migrations/ref"}
+	cfg.TenantMigrations = []string{"migrations/tenants"}
+	cfg.SingleScripts = []string{"migrations/config-scripts"}
+	cfg.TenantScripts = []string{"migrations/tenants-scripts"}
 
-	loader := New(context.TODO(), &config)
-	migrations := loader.GetSourceMigrations()
+	ldr := New(context.TODO(), &cfg)
+	migrations, err := ldr.GetSourceMigrations()
+	require.NoError(t, err)
 
 	assert.Len(t, migrations, 12)
 
@@ -86,10 +66,10 @@ func TestDiskGetDiskMigrations(t *testing.T) {
 }
 
 func TestDiskHealthCheck(t *testing.T) {
-	config := &config.Config{
+	cfg := &config.Config{
 		BaseLocation: "/path/to/baseDir",
 	}
-	loader := New(context.TODO(), config)
-	err := loader.HealthCheck()
+	ldr := New(context.TODO(), cfg)
+	err := ldr.HealthCheck()
 	assert.NotNil(t, err)
 }

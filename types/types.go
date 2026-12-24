@@ -38,7 +38,7 @@ func (t MigrationType) String() string {
 	case MigrationTypeTenantScript:
 		return "TenantScript"
 	default:
-		panic(fmt.Sprintf("Unknown MigrationType value: %v", uint32(t)))
+		return fmt.Sprintf("Unknown(%d)", uint32(t))
 	}
 }
 
@@ -55,7 +55,7 @@ func (t *MigrationType) UnmarshalGraphQL(input interface{}) error {
 		case "TenantScript":
 			*t = MigrationTypeTenantScript
 		default:
-			panic(fmt.Sprintf("Unknown MigrationType literal: %v", str))
+			return fmt.Errorf("unknown MigrationType literal: %v", str)
 		}
 		return nil
 	}
@@ -245,7 +245,7 @@ func (a Action) String() string {
 	case ActionRepair:
 		return "Repair"
 	default:
-		panic(fmt.Sprintf("Unknown Action value: %v", uint32(a)))
+		return fmt.Sprintf("Unknown(%d)", int(a))
 	}
 }
 

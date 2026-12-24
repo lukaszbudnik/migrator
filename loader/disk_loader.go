@@ -17,12 +17,17 @@ type diskLoader struct {
 }
 
 // GetSourceMigrations returns all migrations from disk
-func (dl *diskLoader) GetSourceMigrations() []types.Migration {
+func (dl *diskLoader) GetSourceMigrations() ([]types.Migration, error) {
+	if dl.ctx != nil {
+		if err := dl.ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	migrations := []types.Migration{}
 
 	absBaseDir, err := filepath.Abs(dl.config.BaseLocation)
 	if err != nil {
-		panic(fmt.Sprintf("Could not convert baseLocation to absolute path: %v", err.Error()))
+		return nil, fmt.Errorf("could not convert baseLocation to absolute path: %w", err)
 	}
 
 	singleMigrationsDirs := dl.getDirs(absBaseDir, dl.config.SingleMigrations)
@@ -31,19 +36,27 @@ func (dl *diskLoader) GetSourceMigrations() []types.Migration {
 	tenantScriptsDirs := dl.getDirs(absBaseDir, dl.config.TenantScripts)
 
 	migrationsMap := make(map[string][]types.Migration)
-	dl.readFromDirs(migrationsMap, singleMigrationsDirs, types.MigrationTypeSingleMigration)
-	dl.readFromDirs(migrationsMap, tenantMigrationsDirs, types.MigrationTypeTenantMigration)
+	if err := dl.readFromDirs(migrationsMap, singleMigrationsDirs, types.MigrationTypeSingleMigration); err != nil {
+		return nil, err
+	}
+	if err := dl.readFromDirs(migrationsMap, tenantMigrationsDirs, types.MigrationTypeTenantMigration); err != nil {
+		return nil, err
+	}
 	dl.sortMigrations(migrationsMap, &migrations)
 
 	migrationsMap = make(map[string][]types.Migration)
-	dl.readFromDirs(migrationsMap, singleScriptsDirs, types.MigrationTypeSingleScript)
+	if err := dl.readFromDirs(migrationsMap, singleScriptsDirs, types.MigrationTypeSingleScript); err != nil {
+		return nil, err
+	}
 	dl.sortMigrations(migrationsMap, &migrations)
 
 	migrationsMap = make(map[string][]types.Migration)
-	dl.readFromDirs(migrationsMap, tenantScriptsDirs, types.MigrationTypeTenantScript)
+	if err := dl.readFromDirs(migrationsMap, tenantScriptsDirs, types.MigrationTypeTenantScript); err != nil {
+		return nil, err
+	}
 	dl.sortMigrations(migrationsMap, &migrations)
 
-	return migrations
+	return migrations, nil
 }
 
 func (dl *diskLoader) HealthCheck() error {
@@ -63,32 +76,27 @@ func (dl *diskLoader) getDirs(baseDir string, migrationsDirs []string) []string 
 	return filteredDirs
 }
 
-func (dl *diskLoader) readFromDirs(migrations map[string][]types.Migration, sourceDirs []string, migrationType types.MigrationType) {
+func (dl *diskLoader) readFromDirs(migrations map[string][]types.Migration, sourceDirs []string, migrationType types.MigrationType) error {
 	for _, sourceDir := range sourceDirs {
 		files, err := os.ReadDir(sourceDir)
 		if err != nil {
-			panic(fmt.Sprintf("Could not read source dir %v: %v", sourceDir, err.Error()))
+			return fmt.Errorf("could not read source dir %v: %w", sourceDir, err)
 		}
 		for _, file := range files {
 			if !file.IsDir() {
 				fullPath := filepath.Join(sourceDir, file.Name())
 				contents, err := os.ReadFile(fullPath)
 				if err != nil {
-					panic(fmt.Sprintf("Could not read file %v: %v", fullPath, err.Error()))
+					return fmt.Errorf("could not read file %v: %w", fullPath, err)
 				}
 				hasher := sha256.New()
-				hasher.Write([]byte(contents))
+				hasher.Write(contents)
 				name := strings.Replace(file.Name(), dl.config.BaseLocation, "", 1)
 				m := types.Migration{Name: name, SourceDir: sourceDir, File: filepath.Join(sourceDir, file.Name()), MigrationType: migrationType, Contents: string(contents), CheckSum: hex.EncodeToString(hasher.Sum(nil))}
 
-				e, ok := migrations[m.Name]
-				if ok {
-					e = append(e, m)
-				} else {
-					e = []types.Migration{m}
-				}
-				migrations[m.Name] = e
+				migrations[m.Name] = append(migrations[m.Name], m)
 			}
 		}
 	}
+	return nil
 }

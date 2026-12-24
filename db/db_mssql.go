@@ -6,6 +6,8 @@ import (
 	"fmt"
 	// blank import for MSSQL driver
 	_ "github.com/microsoft/go-mssqldb"
+
+	"github.com/lukaszbudnik/migrator/types"
 )
 
 type msSQLDialect struct {
@@ -128,11 +130,11 @@ func (md *msSQLDialect) GetCreateMigrationsTableSQL() string {
 
 // GetCreateSchemaSQL returns create schema SQL statement.
 // This SQL is used by MS SQL.
-func (md *msSQLDialect) GetCreateSchemaSQL(schema string) string {
+func (md *msSQLDialect) GetCreateSchemaSQL(schema string) (string, error) {
 	if !isValidIdentifier(schema) {
-		panic(fmt.Sprintf("Schema name contains invalid characters: %v", schema))
+		return "", fmt.Errorf("%w: %q", types.ErrInvalidSchemaName, schema)
 	}
-	return fmt.Sprintf(createSchemaMSSQLDialectSQL, schema, schema)
+	return fmt.Sprintf(createSchemaMSSQLDialectSQL, schema, schema), nil
 }
 
 func (md *msSQLDialect) GetVersionInsertSQL() string {

@@ -4,57 +4,55 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
-
-	"github.com/graph-gophers/graphql-go"
 
 	"github.com/lukaszbudnik/migrator/config"
-	"github.com/lukaszbudnik/migrator/coordinator"
 	"github.com/lukaszbudnik/migrator/metrics"
+	"github.com/lukaszbudnik/migrator/pkg/migrator"
 	"github.com/lukaszbudnik/migrator/types"
 )
 
-type mockedCoordinator struct {
+type mockedService struct {
 	errorThreshold int
 	counter        int
 }
 
-func newMockedCoordinator(ctx context.Context, config *config.Config, metrics metrics.Metrics) coordinator.Coordinator {
-	return newMockedErrorCoordinator(-1)(ctx, config, metrics)
+func newMockedService(ctx context.Context, config *config.Config, metrics metrics.Metrics) (migrator.Service, error) {
+	return newMockedErrorService(-1)(ctx, config, metrics)
 }
 
-func newMockedErrorCoordinator(errorThreshold int) func(context.Context, *config.Config, metrics.Metrics) coordinator.Coordinator {
-	return func(ctx context.Context, config *config.Config, metrics metrics.Metrics) coordinator.Coordinator {
-		return &mockedCoordinator{errorThreshold: errorThreshold}
+func newMockedErrorService(errorThreshold int) Factory {
+	return func(ctx context.Context, config *config.Config, metrics metrics.Metrics) (migrator.Service, error) {
+		return &mockedService{errorThreshold: errorThreshold}, nil
 	}
 }
 
-func (m *mockedCoordinator) Dispose() {
+func (m *mockedService) Close() error {
+	return nil
 }
 
-func (m *mockedCoordinator) CreateTenant(string, types.Action, bool, string) *types.CreateResults {
-	return &types.CreateResults{Summary: &types.Summary{Status: types.VersionStatusCompleted}, Version: &types.Version{Status: types.VersionStatusCompleted}}
+func (m *mockedService) CreateTenant(context.Context, string, migrator.ApplyOptions) (*types.CreateResults, error) {
+	return &types.CreateResults{Summary: &types.Summary{Status: types.VersionStatusCompleted}, Version: &types.Version{Status: types.VersionStatusCompleted}}, nil
 }
 
-func (m *mockedCoordinator) CreateVersion(string, types.Action, bool) *types.CreateResults {
-	return &types.CreateResults{Summary: &types.Summary{Status: types.VersionStatusCompleted}, Version: &types.Version{Status: types.VersionStatusCompleted}}
+func (m *mockedService) Apply(context.Context, migrator.ApplyOptions) (*types.CreateResults, error) {
+	return &types.CreateResults{Summary: &types.Summary{Status: types.VersionStatusCompleted}, Version: &types.Version{Status: types.VersionStatusCompleted}}, nil
 }
 
-func (m *mockedCoordinator) GetSourceMigrations(_ *coordinator.SourceMigrationFilters) []types.Migration {
+func (m *mockedService) SourceMigrations(context.Context, *migrator.SourceMigrationFilters) ([]types.Migration, error) {
 	if m.errorThreshold == m.counter {
-		panic(fmt.Sprintf("Mocked Coordinator: threshold %v reached", m.errorThreshold))
+		return nil, fmt.Errorf("mocked service: threshold %v reached", m.errorThreshold)
 	}
 	if m.errorThreshold != -1 {
 		m.counter++
 	}
 	m1 := types.Migration{Name: "201602220000.sql", SourceDir: "source", File: "source/201602220000.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "select abc"}
 	m2 := types.Migration{Name: "201602220001.sql", SourceDir: "source", File: "source/201602220001.sql", MigrationType: types.MigrationTypeTenantMigration, Contents: "select def"}
-	return []types.Migration{m1, m2}
+	return []types.Migration{m1, m2}, nil
 }
 
-func (m *mockedCoordinator) GetSourceMigrationByFile(file string) (*types.Migration, error) {
+func (m *mockedService) SourceMigrationByFile(_ context.Context, file string) (*types.Migration, error) {
 	if m.errorThreshold == m.counter {
-		panic(fmt.Sprintf("Mocked Coordinator: threshold %v reached", m.errorThreshold))
+		return nil, fmt.Errorf("mocked service: threshold %v reached", m.errorThreshold)
 	}
 	if m.errorThreshold != -1 {
 		m.counter++
@@ -66,60 +64,55 @@ func (m *mockedCoordinator) GetSourceMigrationByFile(file string) (*types.Migrat
 	return &m1, nil
 }
 
-func (m *mockedCoordinator) GetAppliedMigrations() []types.DBMigration {
-	m1 := types.Migration{Name: "201602220000.sql", SourceDir: "source", File: "source/201602220000.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "select abc", CheckSum: "sha256"}
-	d1 := time.Date(2016, 02, 22, 16, 41, 1, 123, time.UTC)
-	ms := []types.DBMigration{{Migration: m1, Schema: "source", Created: graphql.Time{Time: d1}}}
-	return ms
-}
-
 // part of interface but not used in server tests - tested in data package
-func (m *mockedCoordinator) GetDBMigrationByID(ID int32) (*types.DBMigration, error) {
+func (m *mockedService) DBMigrationByID(context.Context, int32) (*types.DBMigration, error) {
 	return nil, nil
 }
 
-func (m *mockedCoordinator) GetTenants() []types.Tenant {
+func (m *mockedService) Tenants(context.Context) ([]types.Tenant, error) {
 	a := types.Tenant{Name: "a"}
 	b := types.Tenant{Name: "b"}
 	c := types.Tenant{Name: "c"}
-	return []types.Tenant{a, b, c}
+	return []types.Tenant{a, b, c}, nil
 }
 
 // part of interface but not used in server tests - tested in data package
-func (m *mockedCoordinator) GetVersions() []types.Version {
-	return []types.Version{}
+func (m *mockedService) Versions(context.Context, *string) ([]types.Version, error) {
+	return []types.Version{}, nil
 }
 
 // part of interface but not used in server tests - tested in data package
-func (m *mockedCoordinator) GetVersionsByFile(file string) []types.Version {
-	return []types.Version{}
-}
-
-// part of interface but not used in server tests - tested in data package
-func (m *mockedCoordinator) GetVersionByID(ID int32) (*types.Version, error) {
+func (m *mockedService) VersionByID(context.Context, int32) (*types.Version, error) {
 	return nil, nil
 }
 
-func (m *mockedCoordinator) GetPendingMigrations(*coordinator.PendingMigrationFilters) []types.PendingMigration {
-	return []types.PendingMigration{}
+func (m *mockedService) Pending(context.Context, *migrator.PendingMigrationFilters) ([]types.PendingMigration, error) {
+	return []types.PendingMigration{}, nil
 }
 
-func (m *mockedCoordinator) GetStatus(*string) types.StatusOverview {
-	return types.StatusOverview{ChecksumValid: true, Tenants: []types.TenantStatus{}}
+func (m *mockedService) Status(context.Context, *string) (types.StatusOverview, error) {
+	return types.StatusOverview{ChecksumValid: true, Tenants: []types.TenantStatus{}}, nil
 }
 
-func (m *mockedCoordinator) VerifySourceMigrationsCheckSums() (bool, []types.Migration) {
+func (m *mockedService) Validate(context.Context) (types.ValidationResult, error) {
 	if m.errorThreshold == m.counter {
 		m1 := types.Migration{Name: "201602220000.sql", SourceDir: "source", File: "source/201602220000.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "select abc", CheckSum: "123"}
-		return false, []types.Migration{m1}
+		return types.ValidationResult{Valid: false, OffendingMigrations: []types.Migration{m1}}, nil
 	}
 	m.counter++
-	return true, nil
+	return types.ValidationResult{Valid: true, OffendingMigrations: []types.Migration{}}, nil
 }
 
-func (m *mockedCoordinator) HealthCheck() types.HealthResponse {
+func (m *mockedService) HealthCheck(context.Context) types.HealthResponse {
 	if m.errorThreshold == m.counter {
-		panic(fmt.Sprintf("Mocked Coordinator: threshold %v reached", m.errorThreshold))
+		return types.HealthResponse{
+			Status: types.HealthStatusDown,
+			Checks: []types.HealthChecks{{
+				Name:   "Mock",
+				Status: types.HealthStatusDown,
+				Data:   &types.HealthData{Details: fmt.Sprintf("Mocked Service: threshold %v reached", m.errorThreshold)},
+			}},
+		}
 	}
 	if m.errorThreshold != -1 {
 		m.counter++
@@ -127,16 +120,16 @@ func (m *mockedCoordinator) HealthCheck() types.HealthResponse {
 	return types.HealthResponse{Status: types.HealthStatusUp, Checks: []types.HealthChecks{}}
 }
 
-type mockedCoordinatorHealthCheckError struct {
-	mockedCoordinator
+type mockedServiceHealthCheckError struct {
+	mockedService
 }
 
-func (m *mockedCoordinatorHealthCheckError) HealthCheck() types.HealthResponse {
+func (m *mockedServiceHealthCheckError) HealthCheck(context.Context) types.HealthResponse {
 	return types.HealthResponse{Status: types.HealthStatusDown, Checks: []types.HealthChecks{}}
 }
 
-func newMockedCoordinatorHealthCheckError(ctx context.Context, config *config.Config, metrics metrics.Metrics) coordinator.Coordinator {
-	return &mockedCoordinatorHealthCheckError{}
+func newMockedServiceHealthCheckError(context.Context, *config.Config, metrics.Metrics) (migrator.Service, error) {
+	return &mockedServiceHealthCheckError{}, nil
 }
 
 func newNoopMetrics() metrics.Metrics {

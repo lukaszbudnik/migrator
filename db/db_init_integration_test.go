@@ -24,12 +24,14 @@ func TestHealthCheckDoesNotBlockWhileMigrationLockHeldIntegration(t *testing.T) 
 			assert.Nil(t, err)
 
 			// Ensure metadata is initialised first
-			warmup := New(newTestContext(), cfg)
+			warmup, err := New(newTestContext(), cfg)
+			assert.Nil(t, err)
 			assert.Nil(t, warmup.HealthCheck())
 			warmup.Dispose()
 
 			// Holder acquires exclusive migration lock
-			holder := New(newTestContext(), cfg)
+			holder, err := New(newTestContext(), cfg)
+			assert.Nil(t, err)
 			defer holder.Dispose()
 			assert.Nil(t, holder.AcquireLock())
 
@@ -45,7 +47,11 @@ func TestHealthCheckDoesNotBlockWhileMigrationLockHeldIntegration(t *testing.T) 
 				idx := i
 				go func() {
 					defer wg.Done()
-					c := New(newTestContext(), &fastCfg)
+					c, err := New(newTestContext(), &fastCfg)
+					if err != nil {
+						errs[idx] = err
+						return
+					}
 					defer c.Dispose()
 					errs[idx] = c.HealthCheck()
 				}()
@@ -94,7 +100,11 @@ func TestParallelFirstStartInitIntegration(t *testing.T) {
 			idx := i
 			go func() {
 				defer wg.Done()
-				c := New(newTestContext(), &freshCfg)
+				c, err := New(newTestContext(), &freshCfg)
+				if err != nil {
+					errs[idx] = err
+					return
+				}
 				defer c.Dispose()
 				<-gate
 				errs[idx] = c.HealthCheck()
@@ -134,7 +144,11 @@ func TestParallelFirstStartInitIntegration(t *testing.T) {
 			idx := i
 			go func() {
 				defer wg.Done()
-				c := New(newTestContext(), &freshCfg)
+				c, err := New(newTestContext(), &freshCfg)
+				if err != nil {
+					errs[idx] = err
+					return
+				}
 				defer c.Dispose()
 				<-gate
 				errs[idx] = c.HealthCheck()
@@ -162,7 +176,12 @@ func TestParallelFirstStartInitIntegration(t *testing.T) {
 			idx := i
 			go func() {
 				defer wg.Done()
-				c := New(newTestContext(), cfg).(*baseConnector)
+				rawConn, err := New(newTestContext(), cfg)
+				if err != nil {
+					errs[idx] = err
+					return
+				}
+				c := rawConn.(*baseConnector)
 				defer c.Dispose()
 				<-gate
 				if err := c.AcquireLock(); err != nil {
@@ -193,7 +212,11 @@ func TestParallelFirstStartInitIntegration(t *testing.T) {
 			idx := i
 			go func() {
 				defer wg.Done()
-				c := New(newTestContext(), cfg)
+				c, err := New(newTestContext(), cfg)
+				if err != nil {
+					errs[idx] = err
+					return
+				}
 				defer c.Dispose()
 				<-gate
 				errs[idx] = c.HealthCheck()

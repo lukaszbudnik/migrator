@@ -21,37 +21,28 @@ func newTestContext() context.Context {
 	return ctx
 }
 
-func TestDBCreateConnectorPanicUnknownDriver(t *testing.T) {
+func TestDBCreateConnectorUnknownDriverError(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "abcxyz"
 
-	assert.PanicsWithValue(t, "Failed to create Connector unknown driver: abcxyz", func() {
-		New(newTestContext(), config)
-	})
+	conn, err := New(newTestContext(), config)
+	assert.Nil(t, conn)
+	assert.ErrorIs(t, err, types.ErrUnsupportedDriver)
+	assert.Contains(t, err.Error(), "abcxyz")
 }
 
-func TestConnectorInitPanicConnectionError(t *testing.T) {
+func TestConnectorInitConnectionError(t *testing.T) {
 	config, err := config.FromFile("../test/migrator-postgresql.yaml")
 	assert.Nil(t, err)
 
 	config.DataSource = strings.Replace(config.DataSource, "127.0.0.1", "1.0.0.1", -1)
 
-	didPanic := false
-	var message interface{}
-	func() {
-
-		defer func() {
-			if message = recover(); message != nil {
-				didPanic = true
-			}
-		}()
-
-		db := New(newTestContext(), config)
-		db.GetTenants()
-
-	}()
-	assert.True(t, didPanic)
-	assert.Contains(t, message, "Error initialising migrator: failed to connect to database")
+	db, err := New(newTestContext(), config)
+	assert.Nil(t, err)
+	tenants, err := db.GetTenants()
+	assert.Nil(t, tenants)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "error initialising migrator: failed to connect to database")
 }
 
 func TestCreateVersionDryRunMode(t *testing.T) {
@@ -60,7 +51,8 @@ func TestCreateVersionDryRunMode(t *testing.T) {
 
 	config := &config.Config{}
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
@@ -73,11 +65,12 @@ func TestCreateVersionDryRunMode(t *testing.T) {
 	mock.ExpectBegin()
 	// version
 	mock.ExpectPrepare("insert into migrator.migrator_versions")
-	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("commit-sha", "completed")
+	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("commit-sha", "completed").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(0))
 	// migration
 	mock.ExpectPrepare("insert into migrator.migrator_migrations")
+	txInsertMigration := mock.ExpectPrepare("insert into migrator.migrator_migrations")
 	mock.ExpectExec("insert into").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectPrepare("insert into migrator.migrator_migrations").ExpectExec().WithArgs(m.Name, m.SourceDir, m.File, m.MigrationType, tenant, m.Contents, m.CheckSum, 0, "applied", "").WillReturnResult(sqlmock.NewResult(0, 0))
+	txInsertMigration.ExpectExec().WithArgs(m.Name, m.SourceDir, m.File, m.MigrationType, tenant, m.Contents, m.CheckSum, 0, "applied", "").WillReturnResult(sqlmock.NewResult(0, 0))
 	// get version
 	rows := sqlmock.NewRows([]string{"vid", "vname", "vstatus", "vcreated", "mid", "name", "source_dir", "filename", "type", "db_schema", "created", "contents", "checksum", "mstatus", "error"}).AddRow("123", "vname", "completed", time.Now(), "456", m.Name, m.SourceDir, m.File, m.MigrationType, tenant, time.Now(), m.Contents, m.CheckSum, "applied", "")
 	mock.ExpectQuery("select").WillReturnRows(rows)
@@ -85,7 +78,8 @@ func TestCreateVersionDryRunMode(t *testing.T) {
 	mock.ExpectRollback()
 
 	// however the results contain correct dry-run data like number of applied migrations/scripts
-	results, version := connector.CreateVersion("commit-sha", types.ActionApply, migrationsToApply, true)
+	results, version, err := connector.CreateVersion("commit-sha", types.ActionApply, migrationsToApply, true)
+	assert.Nil(t, err)
 	assert.NotNil(t, version)
 	assert.True(t, version.ID > 0)
 	assert.Equal(t, results.MigrationsGrandTotal+results.ScriptsGrandTotal, int32(len(version.DBMigrations)))
@@ -102,7 +96,8 @@ func TestCreateVersionSyncMode(t *testing.T) {
 
 	config := &config.Config{}
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
@@ -115,7 +110,7 @@ func TestCreateVersionSyncMode(t *testing.T) {
 	mock.ExpectBegin()
 	// version
 	mock.ExpectPrepare("insert into migrator.migrator_versions")
-	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("commit-sha", "completed")
+	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("commit-sha", "completed").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(0))
 	// migration
 	mock.ExpectPrepare("insert into migrator.migrator_migrations")
 	mock.ExpectPrepare("insert into").ExpectExec().WithArgs(m.Name, m.SourceDir, m.File, m.MigrationType, tenant, m.Contents, m.CheckSum, 0, "applied", "").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -125,7 +120,8 @@ func TestCreateVersionSyncMode(t *testing.T) {
 	mock.ExpectCommit()
 
 	// sync the results contain correct data like number of applied migrations/scripts
-	results, version := connector.CreateVersion("commit-sha", types.ActionSync, migrationsToApply, false)
+	results, version, err := connector.CreateVersion("commit-sha", types.ActionSync, migrationsToApply, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, version)
 	assert.True(t, version.ID > 0)
 	assert.Equal(t, results.MigrationsGrandTotal+results.ScriptsGrandTotal, int32(len(version.DBMigrations)))
@@ -141,7 +137,8 @@ func TestCreateVersionRepairMode(t *testing.T) {
 	assert.Nil(t, err)
 
 	cfg := &config.Config{Driver: "postgres"}
-	dialect := newDialect(cfg)
+	dialect, err := newDialect(cfg)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: cfg, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
@@ -161,7 +158,7 @@ func TestCreateVersionRepairMode(t *testing.T) {
 	mock.ExpectBegin()
 	// version insert
 	mock.ExpectPrepare("insert into migrator.migrator_versions")
-	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("repair-sha", "completed")
+	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("repair-sha", "completed").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(0))
 	// migration metadata insert only — NO migration SQL execution!
 	mock.ExpectPrepare("insert into migrator.migrator_migrations")
 	mock.ExpectPrepare("insert into").ExpectExec().WithArgs(m.Name, m.SourceDir, m.File, m.MigrationType, tenant, m.Contents, m.CheckSum, 0, "applied", "").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -171,7 +168,8 @@ func TestCreateVersionRepairMode(t *testing.T) {
 	mock.ExpectQuery("select").WillReturnRows(rows)
 	mock.ExpectCommit()
 
-	results, version := connector.CreateVersion("repair-sha", types.ActionRepair, migrationsToRepair, false)
+	results, version, err := connector.CreateVersion("repair-sha", types.ActionRepair, migrationsToRepair, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, version)
 	assert.Equal(t, "repair-sha", version.Name)
 	assert.Equal(t, int32(1), results.MigrationsGrandTotal)
@@ -186,7 +184,8 @@ func TestGetTenantsSQLOverride(t *testing.T) {
 	config, err := config.FromFile("../test/migrator-overrides.yaml")
 	assert.Nil(t, err)
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
@@ -199,7 +198,8 @@ func TestGetSchemaPlaceHolderDefault(t *testing.T) {
 	config, err := config.FromFile("../test/migrator-postgresql.yaml")
 	assert.Nil(t, err)
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
@@ -212,7 +212,8 @@ func TestGetSchemaPlaceHolderOverride(t *testing.T) {
 	config, err := config.FromFile("../test/migrator-overrides.yaml")
 	assert.Nil(t, err)
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
@@ -227,7 +228,8 @@ func TestCreateTenantDryRunMode(t *testing.T) {
 
 	config := &config.Config{}
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
@@ -243,11 +245,12 @@ func TestCreateTenantDryRunMode(t *testing.T) {
 	mock.ExpectPrepare("insert into").ExpectExec().WithArgs(tenant).WillReturnResult(sqlmock.NewResult(1, 1))
 	// version
 	mock.ExpectPrepare("insert into migrator.migrator_versions")
-	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("commit-sha", "completed")
+	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("commit-sha", "completed").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(0))
 	// migration
 	mock.ExpectPrepare("insert into migrator.migrator_migrations")
+	txInsertMigration := mock.ExpectPrepare("insert into migrator.migrator_migrations")
 	mock.ExpectExec("insert into").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectPrepare("insert into migrator.migrator_migrations").ExpectExec().WithArgs(m.Name, m.SourceDir, m.File, m.MigrationType, tenant, m.Contents, m.CheckSum, 0, "applied", "").WillReturnResult(sqlmock.NewResult(0, 0))
+	txInsertMigration.ExpectExec().WithArgs(m.Name, m.SourceDir, m.File, m.MigrationType, tenant, m.Contents, m.CheckSum, 0, "applied", "").WillReturnResult(sqlmock.NewResult(0, 0))
 	// get version
 	rows := sqlmock.NewRows([]string{"vid", "vname", "vstatus", "vcreated", "mid", "name", "source_dir", "filename", "type", "db_schema", "created", "contents", "checksum", "mstatus", "error"}).AddRow("123", "vname", "completed", time.Now(), "456", m.Name, m.SourceDir, m.File, m.MigrationType, tenant, time.Now(), m.Contents, m.CheckSum, "applied", "")
 	mock.ExpectQuery("select").WillReturnRows(rows)
@@ -255,7 +258,8 @@ func TestCreateTenantDryRunMode(t *testing.T) {
 	mock.ExpectRollback()
 
 	// however the results contain correct dry-run data like number of applied migrations/scripts
-	results, version := connector.CreateTenant(tenant, "commit-sha", types.ActionApply, migrationsToApply, true)
+	results, version, err := connector.CreateTenant(tenant, "commit-sha", types.ActionApply, migrationsToApply, true)
+	assert.Nil(t, err)
 	assert.NotNil(t, version)
 	assert.True(t, version.ID > 0)
 	assert.Equal(t, results.MigrationsGrandTotal+results.ScriptsGrandTotal, int32(len(version.DBMigrations)))
@@ -272,7 +276,8 @@ func TestCreateTenantSyncMode(t *testing.T) {
 
 	config := &config.Config{}
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
@@ -287,7 +292,7 @@ func TestCreateTenantSyncMode(t *testing.T) {
 	mock.ExpectPrepare("insert into").ExpectExec().WithArgs(tenant).WillReturnResult(sqlmock.NewResult(0, 0))
 	// version
 	mock.ExpectPrepare("insert into migrator.migrator_versions")
-	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("commit-sha", "completed")
+	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("commit-sha", "completed").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(0))
 	// migration
 	mock.ExpectPrepare("insert into migrator.migrator_migrations")
 	mock.ExpectPrepare("insert into").ExpectExec().WithArgs(m.Name, m.SourceDir, m.File, m.MigrationType, tenant, m.Contents, m.CheckSum, 0, "applied", "").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -297,7 +302,8 @@ func TestCreateTenantSyncMode(t *testing.T) {
 	mock.ExpectCommit()
 
 	// sync results contain correct data like number of applied migrations/scripts
-	results, version := connector.CreateTenant(tenant, "commit-sha", types.ActionSync, migrationsToApply, false)
+	results, version, err := connector.CreateTenant(tenant, "commit-sha", types.ActionSync, migrationsToApply, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, version)
 	assert.True(t, version.ID > 0)
 	assert.Equal(t, results.MigrationsGrandTotal+results.ScriptsGrandTotal, int32(len(version.DBMigrations)))
@@ -312,7 +318,8 @@ func TestGetTenantInsertSQLOverride(t *testing.T) {
 	config, err := config.FromFile("../test/migrator-overrides.yaml")
 	assert.Nil(t, err)
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
@@ -327,7 +334,8 @@ func TestHealthCheck(t *testing.T) {
 
 	config := &config.Config{}
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
 
 	mock.ExpectPing().WillReturnError(errors.New("trouble maker"))
@@ -347,7 +355,8 @@ func TestCreateVersionWithPlanSubsetOfTenants(t *testing.T) {
 	assert.Nil(t, err)
 
 	cfg := &config.Config{Driver: "postgres"}
-	d := newDialect(cfg)
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: true}
 
 	m1 := types.Migration{Name: "001.sql", SourceDir: "tenants", File: "tenants/001.sql", MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (1, 'a')", CheckSum: "chk1"}
@@ -360,11 +369,11 @@ func TestCreateVersionWithPlanSubsetOfTenants(t *testing.T) {
 
 	mock.ExpectBegin()
 	mock.ExpectPrepare("insert into migrator.migrator_versions")
-	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("plan-sha", "completed")
+	mock.ExpectPrepare("insert into migrator.migrator_versions").ExpectQuery().WithArgs("plan-sha", "completed").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(0))
 	mock.ExpectPrepare("insert into migrator.migrator_migrations")
+	txInsert := mock.ExpectPrepare("insert into migrator.migrator_migrations")
 	// m1 applied only to xyz
 	mock.ExpectExec("insert into xyz.settings").WillReturnResult(sqlmock.NewResult(0, 0))
-	txInsert := mock.ExpectPrepare("insert into migrator.migrator_migrations")
 	txInsert.ExpectExec().WithArgs(m1.Name, m1.SourceDir, m1.File, m1.MigrationType, "xyz", m1.Contents, m1.CheckSum, 0, "applied", "").WillReturnResult(sqlmock.NewResult(0, 0))
 	// m2 applied to abc and xyz
 	mock.ExpectExec("insert into abc.settings").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -379,7 +388,8 @@ func TestCreateVersionWithPlanSubsetOfTenants(t *testing.T) {
 	mock.ExpectQuery("select").WillReturnRows(rows)
 	mock.ExpectCommit()
 
-	summary, version := connector.CreateVersionWithPlan("plan-sha", types.ActionApply, plan, 2, false)
+	summary, version, err := connector.CreateVersionWithPlan("plan-sha", types.ActionApply, plan, 2, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, version)
 	assert.Equal(t, int32(2), summary.Tenants)
 	assert.Equal(t, int32(2), summary.TenantMigrations)
@@ -395,11 +405,13 @@ func TestCreateVersionWithPlanEmptyNoOp(t *testing.T) {
 	assert.Nil(t, err)
 
 	cfg := &config.Config{Driver: "postgres"}
-	d := newDialect(cfg)
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: true}
 
 	// Plan with zero target schemas must not begin a transaction or create a version
-	summary, version := connector.CreateVersionWithPlan("empty-sha", types.ActionApply, []types.PlannedMigration{{Migration: types.Migration{File: "tenants/001.sql"}, Schemas: nil}}, 0, false)
+	summary, version, err := connector.CreateVersionWithPlan("empty-sha", types.ActionApply, []types.PlannedMigration{{Migration: types.Migration{File: "tenants/001.sql"}, Schemas: nil}}, 0, false)
+	assert.Nil(t, err)
 	assert.Nil(t, version)
 	assert.Equal(t, int32(0), summary.MigrationsGrandTotal)
 	assert.Nil(t, mock.ExpectationsWereMet())

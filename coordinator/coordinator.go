@@ -33,18 +33,18 @@ type PendingMigrationFilters struct {
 
 // Coordinator interface abstracts all operations performed by migrator
 type Coordinator interface {
-	GetTenants() []types.Tenant
-	GetVersions() []types.Version
-	GetVersionsByFile(string) []types.Version
+	GetTenants() ([]types.Tenant, error)
+	GetVersions() ([]types.Version, error)
+	GetVersionsByFile(string) ([]types.Version, error)
 	GetVersionByID(int32) (*types.Version, error)
 	GetDBMigrationByID(int32) (*types.DBMigration, error)
-	GetSourceMigrations(*SourceMigrationFilters) []types.Migration
+	GetSourceMigrations(*SourceMigrationFilters) ([]types.Migration, error)
 	GetSourceMigrationByFile(string) (*types.Migration, error)
-	GetPendingMigrations(*PendingMigrationFilters) []types.PendingMigration
-	GetStatus(*string) types.StatusOverview
-	VerifySourceMigrationsCheckSums() (bool, []types.Migration)
-	CreateVersion(string, types.Action, bool) *types.CreateResults
-	CreateTenant(string, types.Action, bool, string) *types.CreateResults
+	GetPendingMigrations(*PendingMigrationFilters) ([]types.PendingMigration, error)
+	GetStatus(*string) (types.StatusOverview, error)
+	VerifySourceMigrationsCheckSums() (bool, []types.Migration, error)
+	CreateVersion(string, types.Action, bool) (*types.CreateResults, error)
+	CreateTenant(string, types.Action, bool, string) (*types.CreateResults, error)
 	HealthCheck() types.HealthResponse
 	Dispose()
 }
@@ -59,34 +59,36 @@ type coordinator struct {
 	metrics   metrics.Metrics
 }
 
-// Factory is a factory method for creating Coorginator instance
-type Factory func(ctx context.Context, config *config.Config, metrics metrics.Metrics) Coordinator
+// Factory is a factory method for creating Coordinator instance
+type Factory func(ctx context.Context, config *config.Config, metrics metrics.Metrics) (Coordinator, error)
 
 // New creates instance of Coordinator
-func New(ctx context.Context, config *config.Config, metrics metrics.Metrics, newConnector db.Factory, newLoader loader.Factory, newNotifier notifications.Factory) Coordinator {
-	connector := newConnector(ctx, config)
-	loader := newLoader(ctx, config)
+func New(ctx context.Context, config *config.Config, metrics metrics.Metrics, newConnector db.Factory, newLoader loader.Factory, newNotifier notifications.Factory) (Coordinator, error) {
+	connector, err := newConnector(ctx, config)
+	if err != nil {
+		return nil, err
+	}
+	ldr := newLoader(ctx, config)
 	notifier := newNotifier(ctx, config)
-	coordinator := &coordinator{
+	return &coordinator{
 		connector: connector,
-		loader:    loader,
+		loader:    ldr,
 		notifier:  notifier,
 		config:    config,
 		ctx:       ctx,
 		metrics:   metrics,
-	}
-	return coordinator
+	}, nil
 }
 
-func (c *coordinator) GetTenants() []types.Tenant {
+func (c *coordinator) GetTenants() ([]types.Tenant, error) {
 	return c.connector.GetTenants()
 }
 
-func (c *coordinator) GetVersions() []types.Version {
+func (c *coordinator) GetVersions() ([]types.Version, error) {
 	return c.connector.GetVersions()
 }
 
-func (c *coordinator) GetVersionsByFile(file string) []types.Version {
+func (c *coordinator) GetVersionsByFile(file string) ([]types.Version, error) {
 	return c.connector.GetVersionsByFile(file)
 }
 
@@ -94,20 +96,26 @@ func (c *coordinator) GetVersionByID(ID int32) (*types.Version, error) {
 	return c.connector.GetVersionByID(ID)
 }
 
-func (c *coordinator) GetSourceMigrations(filters *SourceMigrationFilters) []types.Migration {
-	allSourceMigrations := c.loader.GetSourceMigrations()
+func (c *coordinator) GetSourceMigrations(filters *SourceMigrationFilters) ([]types.Migration, error) {
+	allSourceMigrations, err := c.loader.GetSourceMigrations()
+	if err != nil {
+		return nil, err
+	}
 	filteredMigrations := c.filterMigrations(allSourceMigrations, filters)
-	return filteredMigrations
+	return filteredMigrations, nil
 }
 
 func (c *coordinator) GetSourceMigrationByFile(file string) (*types.Migration, error) {
-	allSourceMigrations := c.loader.GetSourceMigrations()
+	allSourceMigrations, err := c.loader.GetSourceMigrations()
+	if err != nil {
+		return nil, err
+	}
 	filters := SourceMigrationFilters{
 		File: &file,
 	}
 	filteredMigrations := c.filterMigrations(allSourceMigrations, &filters)
 	if len(filteredMigrations) == 0 {
-		return nil, fmt.Errorf("source migration not found: %v", file)
+		return nil, fmt.Errorf("%w: source migration %s", types.ErrNotFound, file)
 	}
 	return &filteredMigrations[0], nil
 }
@@ -116,16 +124,25 @@ func (c *coordinator) GetDBMigrationByID(ID int32) (*types.DBMigration, error) {
 	return c.connector.GetDBMigrationByID(ID)
 }
 
-func (c *coordinator) GetAppliedMigrations() []types.DBMigration {
+func (c *coordinator) GetAppliedMigrations() ([]types.DBMigration, error) {
 	return c.connector.GetAppliedMigrations()
 }
 
 // GetPendingMigrations returns the migrations and scripts that would be applied on the next createVersion
 // without acquiring locks, starting transactions, or writing to the database.
-func (c *coordinator) GetPendingMigrations(filters *PendingMigrationFilters) []types.PendingMigration {
-	sourceMigrations := c.GetSourceMigrations(nil)
-	appliedMigrations := c.GetAppliedMigrations()
-	tenants := c.GetTenants()
+func (c *coordinator) GetPendingMigrations(filters *PendingMigrationFilters) ([]types.PendingMigration, error) {
+	sourceMigrations, err := c.GetSourceMigrations(nil)
+	if err != nil {
+		return nil, err
+	}
+	appliedMigrations, err := c.GetAppliedMigrations()
+	if err != nil {
+		return nil, err
+	}
+	tenants, err := c.GetTenants()
+	if err != nil {
+		return nil, err
+	}
 
 	plan := c.computePlan(sourceMigrations, appliedMigrations, tenants)
 	pending := []types.PendingMigration{}
@@ -162,16 +179,28 @@ func (c *coordinator) GetPendingMigrations(filters *PendingMigrationFilters) []t
 		_ = c.metrics.SetGaugeValue("pending_migrations", []string{}, float64(nonScriptPending))
 	}
 
-	return pending
+	return pending, nil
 }
 
 // GetStatus returns a read-only fleet-wide and per-tenant migration status overview and refreshes
 // Prometheus status gauges (pending_migrations, tenants_out_of_date, tenants_failed).
-func (c *coordinator) GetStatus(tenantFilter *string) types.StatusOverview {
-	sourceMigrations := c.GetSourceMigrations(nil)
-	appliedMigrations := c.GetAppliedMigrations()
-	versions := c.GetVersions()
-	tenants := c.GetTenants()
+func (c *coordinator) GetStatus(tenantFilter *string) (types.StatusOverview, error) {
+	sourceMigrations, err := c.GetSourceMigrations(nil)
+	if err != nil {
+		return types.StatusOverview{}, err
+	}
+	appliedMigrations, err := c.GetAppliedMigrations()
+	if err != nil {
+		return types.StatusOverview{}, err
+	}
+	versions, err := c.GetVersions()
+	if err != nil {
+		return types.StatusOverview{}, err
+	}
+	tenants, err := c.GetTenants()
+	if err != nil {
+		return types.StatusOverview{}, err
+	}
 
 	overview := types.StatusOverview{
 		TotalTenants:  int32(len(tenants)),
@@ -354,7 +383,7 @@ func (c *coordinator) GetStatus(tenantFilter *string) types.StatusOverview {
 	}
 
 	c.updateStatusMetrics(overview)
-	return overview
+	return overview, nil
 }
 
 type migrationSchemaKey struct {
@@ -428,28 +457,37 @@ func formatCheckSumError(mismatches []checkSumMismatch) string {
 	return fmt.Sprintf("Checksum validation failed for %d migration(s): %s. Run createVersion with action Repair to update stored checksums, or set validateCheckSums: false in config.", len(mismatches), strings.Join(details, ", "))
 }
 
-// VerifySourceMigrationsCheckSums verifies if CheckSum of source and applied DB migrations match
-// VerifySourceMigrationsCheckSums allows CheckSum of scripts to be different (they are applied every time and are often updated)
-// returns bool indicating if offending (i.e., modified) disk migrations were found
-// if bool is false the function returns a slice of offending migrations
-// if bool is true the slice of offending migrations is empty
-func (c *coordinator) VerifySourceMigrationsCheckSums() (bool, []types.Migration) {
-	sourceMigrations := c.GetSourceMigrations(nil)
-	appliedMigrations := c.GetAppliedMigrations()
+// VerifySourceMigrationsCheckSums verifies if CheckSum of source and applied DB migrations match.
+// Scripts are exempt because they run on every invocation and are routinely updated.
+func (c *coordinator) VerifySourceMigrationsCheckSums() (bool, []types.Migration, error) {
+	sourceMigrations, err := c.GetSourceMigrations(nil)
+	if err != nil {
+		return false, nil, err
+	}
+	appliedMigrations, err := c.GetAppliedMigrations()
+	if err != nil {
+		return false, nil, err
+	}
 
 	valid, mismatches := c.verifyCheckSums(sourceMigrations, appliedMigrations)
 	offendingMigrations := make([]types.Migration, 0, len(mismatches))
 	for _, m := range mismatches {
 		offendingMigrations = append(offendingMigrations, m.source)
 	}
-	return valid, offendingMigrations
+	return valid, offendingMigrations, nil
 }
 
-func (c *coordinator) CreateVersion(versionName string, action types.Action, dryRun bool) *types.CreateResults {
-	summary, version, plannedNonScript := c.createVersionLocked(versionName, action, dryRun)
+func (c *coordinator) CreateVersion(versionName string, action types.Action, dryRun bool) (*types.CreateResults, error) {
+	if action != types.ActionApply && action != types.ActionSync && action != types.ActionRepair {
+		return nil, fmt.Errorf("%w: unknown action %d", types.ErrInvalidAction, int(action))
+	}
+	summary, version, plannedNonScript, err := c.createVersionLocked(versionName, action, dryRun)
+	if summary == nil {
+		return nil, err
+	}
 
 	c.recordVersionMetrics(summary)
-	if !dryRun && summary != nil && action != types.ActionRepair {
+	if !dryRun && action != types.ActionRepair {
 		remainingPending := plannedNonScript - summary.MigrationsGrandTotal
 		if remainingPending < 0 {
 			remainingPending = 0
@@ -459,7 +497,7 @@ func (c *coordinator) CreateVersion(versionName string, action types.Action, dry
 
 	c.sendNotification(summary)
 
-	return &types.CreateResults{Summary: summary, Version: version}
+	return &types.CreateResults{Summary: summary, Version: version}, err
 }
 
 func countNonScriptPlanned(plan []types.PlannedMigration) int32 {
@@ -472,9 +510,9 @@ func countNonScriptPlanned(plan []types.PlannedMigration) int32 {
 	return total
 }
 
-func (c *coordinator) createVersionLocked(versionName string, action types.Action, dryRun bool) (*types.Summary, *types.Version, int32) {
+func (c *coordinator) createVersionLocked(versionName string, action types.Action, dryRun bool) (*types.Summary, *types.Version, int32, error) {
 	if err := c.connector.AcquireLock(); err != nil {
-		panic(fmt.Sprintf("Could not acquire lock: %v", err.Error()))
+		return nil, nil, 0, fmt.Errorf("could not acquire lock: %w", err)
 	}
 	defer func() {
 		if err := c.connector.ReleaseLock(); err != nil {
@@ -482,8 +520,14 @@ func (c *coordinator) createVersionLocked(versionName string, action types.Actio
 		}
 	}()
 
-	sourceMigrations := c.GetSourceMigrations(nil)
-	appliedMigrations := c.GetAppliedMigrations()
+	sourceMigrations, err := c.GetSourceMigrations(nil)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	appliedMigrations, err := c.GetAppliedMigrations()
+	if err != nil {
+		return nil, nil, 0, err
+	}
 
 	if action == types.ActionRepair {
 		_, mismatches := c.verifyCheckSums(sourceMigrations, appliedMigrations)
@@ -494,43 +538,55 @@ func (c *coordinator) createVersionLocked(versionName string, action types.Actio
 				Schemas:   m.schemas,
 			})
 		}
-		tenants := c.GetTenants()
+		tenants, err := c.GetTenants()
+		if err != nil {
+			return nil, nil, 0, err
+		}
 		common.LogInfo(c.ctx, "Found migrations to repair: %d", len(repairPlan))
-		summary, version := c.connector.CreateVersionWithPlan(versionName, action, repairPlan, int32(len(tenants)), dryRun)
-		return summary, version, 0
+		summary, version, err := c.connector.CreateVersionWithPlan(versionName, action, repairPlan, int32(len(tenants)), dryRun)
+		return summary, version, 0, err
 	}
 
 	if c.config.ShouldValidateCheckSums() {
 		if valid, mismatches := c.verifyCheckSums(sourceMigrations, appliedMigrations); !valid {
-			panic(formatCheckSumError(mismatches))
+			return nil, nil, 0, fmt.Errorf("%w: %s", types.ErrChecksumMismatch, formatCheckSumError(mismatches))
 		}
 	}
 
-	tenants := c.GetTenants()
+	tenants, err := c.GetTenants()
+	if err != nil {
+		return nil, nil, 0, err
+	}
 	plan := c.computePlan(sourceMigrations, appliedMigrations, tenants)
 	common.LogInfo(c.ctx, "Found migrations to apply: %d", len(plan))
 
-	summary, version := c.connector.CreateVersionWithPlan(versionName, action, plan, int32(len(tenants)), dryRun)
-	return summary, version, countNonScriptPlanned(plan)
+	summary, version, err := c.connector.CreateVersionWithPlan(versionName, action, plan, int32(len(tenants)), dryRun)
+	return summary, version, countNonScriptPlanned(plan), err
 }
 
-func (c *coordinator) CreateTenant(versionName string, action types.Action, dryRun bool, tenant string) *types.CreateResults {
-	summary, version := c.createTenantLocked(versionName, action, dryRun, tenant)
+func (c *coordinator) CreateTenant(versionName string, action types.Action, dryRun bool, tenant string) (*types.CreateResults, error) {
+	summary, version, err := c.createTenantLocked(versionName, action, dryRun, tenant)
+	if summary == nil {
+		return nil, err
+	}
 
 	c.recordTenantMetrics(summary)
 
 	c.sendNotification(summary)
 
-	return &types.CreateResults{Summary: summary, Version: version}
+	return &types.CreateResults{Summary: summary, Version: version}, err
 }
 
-func (c *coordinator) createTenantLocked(versionName string, action types.Action, dryRun bool, tenant string) (*types.Summary, *types.Version) {
+func (c *coordinator) createTenantLocked(versionName string, action types.Action, dryRun bool, tenant string) (*types.Summary, *types.Version, error) {
 	if action == types.ActionRepair {
-		panic("Action Repair is not supported for createTenant; use createVersion with action Repair instead")
+		return nil, nil, fmt.Errorf("%w: action Repair is not supported for createTenant; use createVersion with action Repair instead", types.ErrInvalidAction)
+	}
+	if action != types.ActionApply && action != types.ActionSync {
+		return nil, nil, fmt.Errorf("%w: unknown action %d", types.ErrInvalidAction, int(action))
 	}
 
 	if err := c.connector.AcquireLock(); err != nil {
-		panic(fmt.Sprintf("Could not acquire lock: %v", err.Error()))
+		return nil, nil, fmt.Errorf("could not acquire lock: %w", err)
 	}
 	defer func() {
 		if err := c.connector.ReleaseLock(); err != nil {
@@ -538,12 +594,18 @@ func (c *coordinator) createTenantLocked(versionName string, action types.Action
 		}
 	}()
 
-	sourceMigrations := c.GetSourceMigrations(nil)
+	sourceMigrations, err := c.GetSourceMigrations(nil)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	if c.config.ShouldValidateCheckSums() {
-		appliedMigrations := c.GetAppliedMigrations()
+		appliedMigrations, err := c.GetAppliedMigrations()
+		if err != nil {
+			return nil, nil, err
+		}
 		if valid, mismatches := c.verifyCheckSums(sourceMigrations, appliedMigrations); !valid {
-			panic(formatCheckSumError(mismatches))
+			return nil, nil, fmt.Errorf("%w: %s", types.ErrChecksumMismatch, formatCheckSumError(mismatches))
 		}
 	}
 
@@ -707,6 +769,9 @@ func (c *coordinator) matchMigration(m types.Migration, filters *SourceMigration
 }
 
 func (c *coordinator) recordTenantMetrics(summary *types.Summary) {
+	if c.metrics == nil || summary == nil {
+		return
+	}
 	c.metrics.IncrementGaugeValue("tenants_created", []string{})
 	// creating tenant creates new version
 	c.recordVersionMetrics(summary)

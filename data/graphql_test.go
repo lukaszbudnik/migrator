@@ -15,7 +15,7 @@ func TestTenants(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "Tenants"
 	query := `query Tenants {
@@ -37,7 +37,7 @@ func TestVersions(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "Versions"
 	query := `query Versions {
@@ -66,7 +66,7 @@ func TestVersionsByFile(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "Versions"
 	query := `query Versions($file: String) {
@@ -95,7 +95,7 @@ func TestVersionByID(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "Version"
 	query := `query Version($id: Int!) {
@@ -135,7 +135,7 @@ func TestSourceMigrationsNoFilters(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "SourceMigrations"
 	query := `query SourceMigrations {
@@ -163,7 +163,7 @@ func TestSourceMigrationsTypeFilter(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "SourceMigrations"
 	query := `query SourceMigrations($filters: SourceMigrationFilters) {
@@ -195,7 +195,7 @@ func TestSourceMigrationsTypeSourceDirFilter(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "SourceMigrations"
 	query := `query SourceMigrations($filters: SourceMigrationFilters) {
@@ -229,7 +229,7 @@ func TestSourceMigrationsTypeSourceDirNameFilter(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "SourceMigrations"
 	query := `query SourceMigrations($filters: SourceMigrationFilters) {
@@ -263,7 +263,7 @@ func TestSourceMigrationsTypeNameFilter(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "SourceMigrations"
 	query := `query SourceMigrations($filters: SourceMigrationFilters) {
@@ -294,7 +294,7 @@ func TestSourceMigration(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "SourceMigration"
 	query := `query SourceMigration($file: String!) {
@@ -327,7 +327,7 @@ func TestDBMigration(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "DBMigration"
 	query := `query DBMigration($id: Int!) {
@@ -364,7 +364,7 @@ func TestComplexQueries(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "Data"
 	query := `
@@ -408,7 +408,7 @@ func TestCreateVersionWithDefaults(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "CreateVersion"
 	query := `mutation CreateVersion($input: VersionInput!) {
@@ -458,7 +458,7 @@ func TestCreateVersionNonDefaultParams(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "CreateVersion"
 	query := `mutation CreateVersion($input: VersionInput!) {
@@ -523,7 +523,7 @@ func TestCreateTenantWithDefaults(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "CreateTenant"
 	query := `mutation CreateTenant($input: TenantInput!) {
@@ -574,7 +574,7 @@ func TestCreateTenantNonDefaultParams(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	opName := "CreateTenant"
 	query := `mutation CreateTenant($input: TenantInput!) {
@@ -640,7 +640,7 @@ func TestValidateQueryValid(t *testing.T) {
 	ctx := context.Background()
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: &mockedCoordinator{}}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: &mockedService{}}, opts...)
 
 	query := `query Validate {
 	  validate {
@@ -670,7 +670,7 @@ func TestValidateQueryValid(t *testing.T) {
 func TestValidateQueryOffendingMigrations(t *testing.T) {
 	ctx := context.Background()
 
-	mc := &mockedCoordinator{
+	mc := &mockedService{
 		validateConfigured: true,
 		validateValid:      false,
 		offendingMigrations: []types.Migration{
@@ -686,7 +686,7 @@ func TestValidateQueryOffendingMigrations(t *testing.T) {
 	}
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: mc}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: mc}, opts...)
 
 	query := `query Validate {
 	  validate {
@@ -720,10 +720,10 @@ func TestValidateQueryOffendingMigrations(t *testing.T) {
 
 func TestCreateVersionRepairAction(t *testing.T) {
 	ctx := context.Background()
-	mc := &mockedCoordinator{}
+	mc := &mockedService{}
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: mc}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: mc}, opts...)
 
 	query := `mutation RepairVersion($input: VersionInput!) {
 	  createVersion(input: $input) {
@@ -752,7 +752,7 @@ func TestCreateVersionRepairAction(t *testing.T) {
 
 func TestPendingQueryAndFilters(t *testing.T) {
 	ctx := context.Background()
-	mc := &mockedCoordinator{
+	mc := &mockedService{
 		pendingConfigured: true,
 		pendingMigrations: []types.PendingMigration{
 			{
@@ -767,7 +767,7 @@ func TestPendingQueryAndFilters(t *testing.T) {
 	}
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: mc}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: mc}, opts...)
 
 	query := `query Pending($filters: PendingMigrationFilters) {
 	  pending(filters: $filters) {
@@ -813,7 +813,7 @@ func TestStatusQueryAndVersionStatuses(t *testing.T) {
 	tVID := int32(6)
 	tVName := "v6-ok"
 
-	mc := &mockedCoordinator{
+	mc := &mockedService{
 		statusConfigured: true,
 		statusOverview: types.StatusOverview{
 			TotalTenants:           2,
@@ -847,7 +847,7 @@ func TestStatusQueryAndVersionStatuses(t *testing.T) {
 	}
 
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Coordinator: mc}, opts...)
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: mc}, opts...)
 
 	query := `query Status($tenant: String) {
 	  status(tenant: $tenant) {

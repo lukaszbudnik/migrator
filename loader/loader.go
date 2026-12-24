@@ -12,7 +12,7 @@ import (
 
 // Loader interface abstracts all loading operations performed by migrator
 type Loader interface {
-	GetSourceMigrations() []types.Migration
+	GetSourceMigrations() ([]types.Migration, error)
 	HealthCheck() error
 }
 
@@ -52,6 +52,9 @@ func (bl *baseLoader) sortMigrations(migrationsMap map[string][]types.Migration,
 
 	for _, key := range keys {
 		ms := migrationsMap[key]
+		sort.SliceStable(ms, func(i, j int) bool {
+			return ms[i].File < ms[j].File
+		})
 		*migrations = append(*migrations, ms...)
 	}
 }

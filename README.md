@@ -48,7 +48,7 @@ migrator makes tenants a first-class concept:
 | Migration format                  | SQL, MongoDB JS            | SQL, Java                  | SQL, XML / YAML / JSON            | SQL, HCL (declarative)  | SQL (goose: also Go)   |
 | Undo / down migrations            | ❌ (forward only)          | 💲 paid editions            | ✅                                | ✅                      | ✅                     |
 | CLI / one-shot mode               | 🗺️ [roadmap](ROADMAP.md)    | ✅                         | ✅                                | ✅                      | ✅                     |
-| Embeddable Go library             | 🗺️ [roadmap](ROADMAP.md)    | n/a                        | n/a                               | ✅                      | ✅                     |
+| Embeddable Go library             | ✅ [`pkg/migrator`](#-go-library-pkgmigrator) | n/a                        | n/a                               | ✅                      | ✅                     |
 | Licence                           | Apache 2.0                 | Apache 2.0 (Community)     | FSL (since 5.0), Apache 2.0 ≤ 4.x | Apache 2.0 core + paid  | MIT                    |
 
 Choose migrator if you run a multi-tenant product and want tenant fan-out, onboarding, and auditing handled for you. If you have a single schema and need features like declarative schema diffing or rollbacks, the other tools may suit you better today. See the [roadmap](ROADMAP.md) for what's coming.
@@ -74,6 +74,7 @@ See [Supported databases](#-supported-databases) for driver details.
 - [📡 API](#-api)
 - [📊 Metrics](#-metrics)
 - [🏥 Health Checks](#-health-checks)
+- [📚 Go Library (pkg/migrator)](#-go-library-pkgmigrator)
 - [📚 Tutorials](#-tutorials)
 - [⚡ Performance](#-performance)
 - [🗺️ Roadmap](#-roadmap)
@@ -1115,6 +1116,43 @@ If any check has status DOWN, the overall status is DOWN and the health check re
   ]
 }
 ```
+
+## 📚 Go Library (pkg/migrator)
+
+Embed migrator directly in any Go application using `github.com/lukaszbudnik/migrator/pkg/migrator` — including `//go:embed` migration bundles via `migrator.WithFS(...)`.
+
+```go
+//go:embed migrations
+var migrationsFS embed.FS
+
+cfg := &migrator.Config{
+    BaseLocation:     "migrations",
+    Driver:           "postgres",
+    DataSource:       os.Getenv("DATABASE_URL"),
+    SingleMigrations: []string{"ref"},
+    TenantMigrations: []string{"tenants"},
+}
+
+m, err := migrator.New(ctx, cfg, migrator.WithFS(migrationsFS))
+if err != nil {
+    return err
+}
+defer m.Close()
+
+res, err := m.Apply(ctx, migrator.ApplyOptions{VersionName: sha})
+if err != nil {
+    return err
+}
+st, err := m.Status(ctx, nil)
+```
+
+- **Full `Service` API:** `Apply`, `CreateTenant`, `Status`, `Pending`, `Validate`, `Tenants`, `Versions`, `VersionByID`, `DBMigrationByID`, `SourceMigrations`, `SourceMigrationByFile`, `HealthCheck`, and idempotent `Close`.
+- **Config helpers:** `LoadConfigFile(path)` and `LoadConfigBytes(data)` reuse migrator's YAML schema and `${ENV}` substitution.
+- **Functional options:** `WithFS(fs.FS)`, `WithMetrics`, `WithConnectorFactory`, `WithLoaderFactory`, `WithNotifierFactory`.
+- **Typed sentinel errors (match with `errors.Is`):** `ErrLockTimeout`, `ErrLockAlreadyHeld`, `ErrChecksumMismatch`, `ErrInvalidConfig`, `ErrUnsupportedDriver`, `ErrInvalidSchemaName`, `ErrNotFound`, `ErrInvalidAction`, and `ErrClosed`.
+- **Runnable example:** see [examples/embed](examples/embed) (`go test -v ./examples/embed`).
+
+> **Breaking internal Go API note (`v2027.0.1`):** Existing YAML configs, metadata tables (`migrator_versions`, `migrator_migrations`, `migrator_tenants`), HTTP/GraphQL v2 APIs, and Prometheus metrics are 100% unchanged for server and Docker operators. As part of eliminating all production `panic` calls, internal Go interfaces (`loader.Loader`, `db.Connector`, `coordinator.Coordinator`, `data.RootResolver`, `server.Factory`) now return `error` instead of panicking and wire through `migrator.Service`. Go callers depending directly on those internal packages should pin `v2026.x` or migrate to `github.com/lukaszbudnik/migrator/pkg/migrator`.
 
 ## 📚 Tutorials
 

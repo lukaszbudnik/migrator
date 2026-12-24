@@ -10,7 +10,8 @@ import (
 func TestDBCreateDialectPostgreSQLDriver(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	assert.IsType(t, &postgreSQLDialect{}, dialect)
 }
 
@@ -19,7 +20,8 @@ func TestPostgreSQLLastInsertIdSupported(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	lastInsertIDSupported := dialect.LastInsertIDSupported()
 
 	assert.False(t, lastInsertIDSupported)
@@ -31,7 +33,8 @@ func TestPostgreSQLGetMigrationInsertSQL(t *testing.T) {
 
 	config.Driver = "postgres"
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	insertMigrationSQL := dialect.GetMigrationInsertSQL()
 
@@ -43,7 +46,8 @@ func TestPostgreSQLGetTenantInsertSQLDefault(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
@@ -57,7 +61,8 @@ func TestPostgreSQLGetVersionInsertSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	versionInsertSQL := dialect.GetVersionInsertSQL()
 
@@ -69,7 +74,8 @@ func TestPostgreSQLGetCreateVersionsTableSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	actual := dialect.GetCreateVersionsTableSQL()
 
@@ -106,7 +112,8 @@ func TestPostgreSQLGetVersionsByFileSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	versionsByFile := dialect.GetVersionsByFileSQL()
 
@@ -118,7 +125,8 @@ func TestPostgreSQLGetVersionByIDSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	versionsByID := dialect.GetVersionByIDSQL()
 
@@ -130,7 +138,8 @@ func TestPostgreSQLGetMigrationByIDSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "postgres"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	migrationByID := dialect.GetMigrationByIDSQL()
 

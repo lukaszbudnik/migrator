@@ -14,9 +14,9 @@ import (
 
 	"github.com/lukaszbudnik/migrator/common"
 	"github.com/lukaszbudnik/migrator/config"
-	"github.com/lukaszbudnik/migrator/coordinator"
 	"github.com/lukaszbudnik/migrator/data"
 	"github.com/lukaszbudnik/migrator/metrics"
+	"github.com/lukaszbudnik/migrator/pkg/migrator"
 	"github.com/lukaszbudnik/migrator/types"
 )
 
@@ -24,6 +24,9 @@ const (
 	defaultPort     string = "8080"
 	requestIDHeader string = "X-Request-ID"
 )
+
+// Factory creates a migrator.Service instance for handling a request.
+type Factory func(ctx context.Context, config *config.Config, metrics metrics.Metrics) (migrator.Service, error)
 
 type errorResponse struct {
 	Errors []errorMessage `json:"errors"`
@@ -69,7 +72,7 @@ func recovery() gin.HandlerFunc {
 				if gin.IsDebugging() {
 					debug.PrintStack()
 				}
-				errorMsg := errorMessage{err.(string)}
+				errorMsg := errorMessage{fmt.Sprint(err)}
 				c.AbortWithStatusJSON(http.StatusInternalServerError, errorResponse{Errors: []errorMessage{errorMsg}})
 			}
 		}()
@@ -96,23 +99,36 @@ func deprecationHeaderHandler(config *config.Config) gin.HandlerFunc {
 	}
 }
 
-func makeHandler(config *config.Config, metrics metrics.Metrics, newCoordinator coordinator.Factory, handler func(*gin.Context, *config.Config, metrics.Metrics, coordinator.Factory)) gin.HandlerFunc {
+func makeHandler(config *config.Config, metrics metrics.Metrics, newService Factory, handler func(*gin.Context, *config.Config, metrics.Metrics, Factory)) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		handler(c, config, metrics, newCoordinator)
+		handler(c, config, metrics, newService)
 	}
 }
 
-func configHandler(c *gin.Context, config *config.Config, metrics metrics.Metrics, newCoordinator coordinator.Factory) {
+func configHandler(c *gin.Context, config *config.Config, metrics metrics.Metrics, newService Factory) {
 	c.YAML(200, config)
 }
 
-func schemaHandler(c *gin.Context, config *config.Config, metrics metrics.Metrics, newCoordinator coordinator.Factory) {
+func schemaHandler(c *gin.Context, config *config.Config, metrics metrics.Metrics, newService Factory) {
 	c.String(http.StatusOK, strings.TrimSpace(data.SchemaDefinition))
 }
 
-func healthHandler(c *gin.Context, config *config.Config, metrics metrics.Metrics, newCoordinator coordinator.Factory) {
-	coordinator := newCoordinator(c.Request.Context(), config, metrics)
-	healthStatus := coordinator.HealthCheck()
+func healthHandler(c *gin.Context, config *config.Config, metrics metrics.Metrics, newService Factory) {
+	svc, err := newService(c.Request.Context(), config, metrics)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, types.HealthResponse{
+			Status: types.HealthStatusDown,
+			Checks: []types.HealthChecks{{
+				Name:   "Migrator",
+				Status: types.HealthStatusDown,
+				Data:   &types.HealthData{Details: err.Error()},
+			}},
+		})
+		return
+	}
+	defer func() { _ = svc.Close() }()
+
+	healthStatus := svc.HealthCheck(c.Request.Context())
 
 	status := http.StatusOK
 	if healthStatus.Status == types.HealthStatusDown {
@@ -123,7 +139,7 @@ func healthHandler(c *gin.Context, config *config.Config, metrics metrics.Metric
 }
 
 // GraphQL endpoint
-func serviceHandler(c *gin.Context, config *config.Config, metrics metrics.Metrics, newCoordinator coordinator.Factory) {
+func serviceHandler(c *gin.Context, config *config.Config, metrics metrics.Metrics, newService Factory) {
 	var params struct {
 		Query         string                 `json:"query"`
 		OperationName string                 `json:"operationName"`
@@ -136,10 +152,16 @@ func serviceHandler(c *gin.Context, config *config.Config, metrics metrics.Metri
 		return
 	}
 
-	coordinator := newCoordinator(c.Request.Context(), config, metrics)
-	defer coordinator.Dispose()
+	svc, err := newService(c.Request.Context(), config, metrics)
+	if err != nil {
+		common.LogError(c.Request.Context(), "Failed to initialize migrator service: %v", err.Error())
+		c.AbortWithStatusJSON(http.StatusInternalServerError, errorResponse{Errors: []errorMessage{{Message: err.Error()}}})
+		return
+	}
+	defer func() { _ = svc.Close() }()
+
 	opts := []graphql.SchemaOpt{graphql.UseFieldResolvers()}
-	schema := graphql.MustParseSchema(data.SchemaDefinition, &data.RootResolver{Coordinator: coordinator}, opts...)
+	schema := graphql.MustParseSchema(data.SchemaDefinition, &data.RootResolver{Service: svc}, opts...)
 
 	response := schema.Exec(c.Request.Context(), params.Query, params.OperationName, params.Variables)
 	if response.Errors == nil {
@@ -147,10 +169,9 @@ func serviceHandler(c *gin.Context, config *config.Config, metrics metrics.Metri
 	} else {
 		c.JSON(http.StatusInternalServerError, response)
 	}
-
 }
 
-func CreateRouterAndPrometheus(versionInfo *types.VersionInfo, config *config.Config, newCoordinator coordinator.Factory) *gin.Engine {
+func CreateRouterAndPrometheus(versionInfo *types.VersionInfo, config *config.Config, newService Factory) *gin.Engine {
 	r := gin.New()
 
 	p := ginprom.New(
@@ -176,11 +197,11 @@ func CreateRouterAndPrometheus(versionInfo *types.VersionInfo, config *config.Co
 
 	metrics := metrics.New(p)
 
-	return SetupRouter(r, versionInfo, config, metrics, newCoordinator)
+	return SetupRouter(r, versionInfo, config, metrics, newService)
 }
 
 // SetupRouter setups router
-func SetupRouter(r *gin.Engine, versionInfo *types.VersionInfo, config *config.Config, metrics metrics.Metrics, newCoordinator coordinator.Factory) *gin.Engine {
+func SetupRouter(r *gin.Engine, versionInfo *types.VersionInfo, config *config.Config, metrics metrics.Metrics, newService Factory) *gin.Engine {
 	r.HandleMethodNotAllowed = true
 	r.Use(logLevelHandler(config), recovery(), requestIDHandler(), requestLoggerHandler(), deprecationHeaderHandler(config))
 
@@ -192,7 +213,7 @@ func SetupRouter(r *gin.Engine, versionInfo *types.VersionInfo, config *config.C
 		c.JSON(http.StatusOK, versionInfo)
 	})
 
-	r.GET(config.PathPrefix+"/health", makeHandler(config, metrics, newCoordinator, healthHandler))
+	r.GET(config.PathPrefix+"/health", makeHandler(config, metrics, newService, healthHandler))
 
 	v1 := r.Group(config.PathPrefix + "/v1")
 	v1.Any("/*any", func(c *gin.Context) {
@@ -200,9 +221,9 @@ func SetupRouter(r *gin.Engine, versionInfo *types.VersionInfo, config *config.C
 	})
 
 	v2 := r.Group(config.PathPrefix + "/v2")
-	v2.GET("/config", makeHandler(config, metrics, newCoordinator, configHandler))
-	v2.GET("/schema", makeHandler(config, metrics, newCoordinator, schemaHandler))
-	v2.POST("/service", makeHandler(config, metrics, newCoordinator, serviceHandler))
+	v2.GET("/config", makeHandler(config, metrics, newService, configHandler))
+	v2.GET("/schema", makeHandler(config, metrics, newService, schemaHandler))
+	v2.POST("/service", makeHandler(config, metrics, newService, serviceHandler))
 
 	return r
 }

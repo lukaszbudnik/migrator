@@ -9,6 +9,7 @@ import (
 	"github.com/lukaszbudnik/migrator/types"
 	"github.com/stretchr/testify/assert"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 func TestMongoDBGetTenants(t *testing.T) {
@@ -16,15 +17,17 @@ func TestMongoDBGetTenants(t *testing.T) {
 	config, err := config.FromFile(configFile)
 	assert.Nil(t, err)
 
-	connector := New(newTestContext(), config)
+	connector, err := New(newTestContext(), config)
+	assert.Nil(t, err)
 	defer connector.Dispose()
 
-	// Create test tenants
-	connector.CreateTenant("abc", "test-tenant-abc", types.ActionSync, []types.Migration{}, false)
-	connector.CreateTenant("def", "test-tenant-def", types.ActionSync, []types.Migration{}, false)
-	connector.CreateTenant("xyz", "test-tenant-xyz", types.ActionSync, []types.Migration{}, false)
+	for _, name := range []string{"abc", "def", "xyz"} {
+		_, _, err = connector.CreateTenant(name, "test-tenant-"+name, types.ActionSync, []types.Migration{}, false)
+		assert.True(t, err == nil || mongo.IsDuplicateKeyError(err), "unexpected error creating tenant %s: %v", name, err)
+	}
 
-	tenants := connector.GetTenants()
+	tenants, err := connector.GetTenants()
+	assert.Nil(t, err)
 
 	assert.True(t, len(tenants) >= 3)
 	assert.Contains(t, tenants, types.Tenant{Name: "abc"})
@@ -37,17 +40,20 @@ func TestMongoDBCreateVersion(t *testing.T) {
 	config, err := config.FromFile(configFile)
 	assert.Nil(t, err)
 
-	connector := New(newTestContext(), config)
+	connector, err := New(newTestContext(), config)
+	assert.Nil(t, err)
 	defer connector.Dispose()
 
 	// Create test tenants
-	connector.CreateTenant("tenant1", "test-tenant-1", types.ActionSync, []types.Migration{}, false)
-	connector.CreateTenant("tenant2", "test-tenant-2", types.ActionSync, []types.Migration{}, false)
+	_, _, _ = connector.CreateTenant("tenant1", "test-tenant-1", types.ActionSync, []types.Migration{}, false)
+	_, _, _ = connector.CreateTenant("tenant2", "test-tenant-2", types.ActionSync, []types.Migration{}, false)
 
-	tenants := connector.GetTenants()
+	tenants, err := connector.GetTenants()
+	assert.Nil(t, err)
 	noOfTenants := len(tenants)
 
-	dbMigrationsBefore := connector.GetAppliedMigrations()
+	dbMigrationsBefore, err := connector.GetAppliedMigrations()
+	assert.Nil(t, err)
 	lenBefore := len(dbMigrationsBefore)
 
 	p1 := time.Now().UnixNano()
@@ -69,7 +75,8 @@ func TestMongoDBCreateVersion(t *testing.T) {
 
 	migrationsToApply := []types.Migration{ref1, ref2, config1, tenant1, tenant2}
 
-	results, version := connector.CreateVersion("commit-sha-mongo", types.ActionApply, migrationsToApply, false)
+	results, version, err := connector.CreateVersion("commit-sha-mongo", types.ActionApply, migrationsToApply, false)
+	assert.Nil(t, err)
 
 	assert.NotNil(t, version)
 	assert.True(t, version.ID > 0)
@@ -81,7 +88,8 @@ func TestMongoDBCreateVersion(t *testing.T) {
 	assert.Equal(t, int32(noOfTenants*2), results.TenantMigrationsTotal)
 	assert.Equal(t, int32(noOfTenants*2+3), results.MigrationsGrandTotal)
 
-	dbMigrationsAfter := connector.GetAppliedMigrations()
+	dbMigrationsAfter, err := connector.GetAppliedMigrations()
+	assert.Nil(t, err)
 	lenAfter := len(dbMigrationsAfter)
 
 	assert.Equal(t, lenBefore+int(results.MigrationsGrandTotal), lenAfter)
@@ -92,16 +100,19 @@ func TestMongoDBScripts(t *testing.T) {
 	config, err := config.FromFile(configFile)
 	assert.Nil(t, err)
 
-	connector := New(newTestContext(), config)
+	connector, err := New(newTestContext(), config)
+	assert.Nil(t, err)
 	defer connector.Dispose()
 
 	// Create test tenant with some initial data
 	testTenant := fmt.Sprintf("scripttenant%d", time.Now().UnixNano())
 	m1 := time.Now().UnixNano()
 	tenantMigration := types.Migration{Name: fmt.Sprintf("%v.js", m1), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.js", m1), MigrationType: types.MigrationTypeTenantMigration, Contents: "db.settings.insertOne({k: 999, v: '999'})"}
-	connector.CreateTenant(testTenant, "test-tenant-scripts", types.ActionApply, []types.Migration{tenantMigration}, false)
+	_, _, err = connector.CreateTenant(testTenant, "test-tenant-scripts", types.ActionApply, []types.Migration{tenantMigration}, false)
+	assert.Nil(t, err)
 
-	tenants := connector.GetTenants()
+	tenants, err := connector.GetTenants()
+	assert.Nil(t, err)
 	noOfTenants := len(tenants)
 
 	s1 := time.Now().UnixNano()
@@ -115,7 +126,8 @@ func TestMongoDBScripts(t *testing.T) {
 
 	scriptsToApply := []types.Migration{singleScript, tenantScript}
 
-	results, version := connector.CreateVersion("test-scripts", types.ActionApply, scriptsToApply, false)
+	results, version, err := connector.CreateVersion("test-scripts", types.ActionApply, scriptsToApply, false)
+	assert.Nil(t, err)
 
 	assert.NotNil(t, version)
 	assert.Equal(t, int32(1), results.SingleScripts)
@@ -129,10 +141,12 @@ func TestMongoDBCreateTenant(t *testing.T) {
 	config, err := config.FromFile(configFile)
 	assert.Nil(t, err)
 
-	connector := New(newTestContext(), config)
+	connector, err := New(newTestContext(), config)
+	assert.Nil(t, err)
 	defer connector.Dispose()
 
-	tenantsBefore := connector.GetTenants()
+	tenantsBefore, err := connector.GetTenants()
+	assert.Nil(t, err)
 	lenBefore := len(tenantsBefore)
 
 	p1 := time.Now().UnixNano()
@@ -144,7 +158,8 @@ func TestMongoDBCreateTenant(t *testing.T) {
 	migrationsToApply := []types.Migration{tenant1, tenant2}
 
 	newTenantName := fmt.Sprintf("newtenant%d", time.Now().UnixNano())
-	results, version := connector.CreateTenant(newTenantName, "create-tenant-version", types.ActionApply, migrationsToApply, false)
+	results, version, err := connector.CreateTenant(newTenantName, "create-tenant-version", types.ActionApply, migrationsToApply, false)
+	assert.Nil(t, err)
 
 	assert.NotNil(t, version)
 	assert.True(t, version.ID > 0)
@@ -153,7 +168,8 @@ func TestMongoDBCreateTenant(t *testing.T) {
 	assert.Equal(t, int32(2), results.TenantMigrationsTotal)
 	assert.Equal(t, int32(2), results.MigrationsGrandTotal)
 
-	tenantsAfter := connector.GetTenants()
+	tenantsAfter, err := connector.GetTenants()
+	assert.Nil(t, err)
 	lenAfter := len(tenantsAfter)
 
 	assert.Equal(t, lenBefore+1, lenAfter)
@@ -165,7 +181,8 @@ func TestMongoDBHealthCheck(t *testing.T) {
 	config, err := config.FromFile(configFile)
 	assert.Nil(t, err)
 
-	connector := New(newTestContext(), config)
+	connector, err := New(newTestContext(), config)
+	assert.Nil(t, err)
 	defer connector.Dispose()
 
 	err = connector.HealthCheck()
@@ -182,18 +199,21 @@ func TestMongoDBCustomTenantCollection(t *testing.T) {
 		SingleMigrations: []string{"admin"},
 	}
 
-	connector := New(newTestContext(), cfg)
+	connector, err := New(newTestContext(), cfg)
+	assert.Nil(t, err)
 	defer connector.Dispose()
 
 	// Create tenant in custom collection
 	tenantName := fmt.Sprintf("custom_tenant_%d", time.Now().UnixNano())
-	results, version := connector.CreateTenant(tenantName, "test-custom-collection", types.ActionSync, []types.Migration{}, false)
+	results, version, err := connector.CreateTenant(tenantName, "test-custom-collection", types.ActionSync, []types.Migration{}, false)
+	assert.Nil(t, err)
 
 	assert.NotNil(t, version)
 	assert.Equal(t, int32(1), results.Tenants)
 
 	// Verify tenant was created in custom collection
-	tenants := connector.GetTenants()
+	tenants, err := connector.GetTenants()
+	assert.Nil(t, err)
 	assert.Contains(t, tenants, types.Tenant{Name: tenantName})
 }
 
@@ -207,18 +227,21 @@ func TestMongoDBCustomTenantCollectionAndField(t *testing.T) {
 		SingleMigrations: []string{"admin"},
 	}
 
-	connector := New(newTestContext(), cfg)
+	connector, err := New(newTestContext(), cfg)
+	assert.Nil(t, err)
 	defer connector.Dispose()
 
 	// Create tenant in custom collection with custom field
 	tenantName := fmt.Sprintf("org_%d", time.Now().UnixNano())
-	results, version := connector.CreateTenant(tenantName, "test-custom-field", types.ActionSync, []types.Migration{}, false)
+	results, version, err := connector.CreateTenant(tenantName, "test-custom-field", types.ActionSync, []types.Migration{}, false)
+	assert.Nil(t, err)
 
 	assert.NotNil(t, version)
 	assert.Equal(t, int32(1), results.Tenants)
 
 	// Verify tenant was created with custom field
-	tenants := connector.GetTenants()
+	tenants, err := connector.GetTenants()
+	assert.Nil(t, err)
 	assert.Contains(t, tenants, types.Tenant{Name: tenantName})
 }
 
@@ -232,18 +255,21 @@ func TestMongoDBBackwardCompatibilityTenantSelectSQL(t *testing.T) {
 		SingleMigrations: []string{"admin"},
 	}
 
-	connector := New(newTestContext(), cfg)
+	connector, err := New(newTestContext(), cfg)
+	assert.Nil(t, err)
 	defer connector.Dispose()
 
 	// Create tenant using old config field names
 	tenantName := fmt.Sprintf("legacy_tenant_%d", time.Now().UnixNano())
-	results, version := connector.CreateTenant(tenantName, "test-legacy-config", types.ActionSync, []types.Migration{}, false)
+	results, version, err := connector.CreateTenant(tenantName, "test-legacy-config", types.ActionSync, []types.Migration{}, false)
+	assert.Nil(t, err)
 
 	assert.NotNil(t, version)
 	assert.Equal(t, int32(1), results.Tenants)
 
 	// Verify tenant was created
-	tenants := connector.GetTenants()
+	tenants, err := connector.GetTenants()
+	assert.Nil(t, err)
 	assert.Contains(t, tenants, types.Tenant{Name: tenantName})
 }
 
@@ -255,15 +281,18 @@ func TestMongoDBAcquireAndReleaseLockIntegration(t *testing.T) {
 	assert.Nil(t, err)
 	cfg2.LockTimeout = "200ms"
 
-	c1 := New(newTestContext(), cfg1)
+	c1, err := New(newTestContext(), cfg1)
+	assert.Nil(t, err)
 	defer c1.Dispose()
-	c2 := New(newTestContext(), cfg2)
+	c2, err := New(newTestContext(), cfg2)
+	assert.Nil(t, err)
 	defer c2.Dispose()
 
 	assert.Nil(t, c1.AcquireLock())
 
 	err = c2.AcquireLock()
 	assert.NotNil(t, err)
+	assert.ErrorIs(t, err, types.ErrLockTimeout)
 	assert.Contains(t, err.Error(), "timed out")
 
 	assert.Nil(t, c1.ReleaseLock())
@@ -277,7 +306,8 @@ func TestMongoDBExpiredLockTakeoverIntegration(t *testing.T) {
 	assert.Nil(t, err)
 	cfg.LockTimeout = "1s"
 
-	connector := New(newTestContext(), cfg)
+	connector, err := New(newTestContext(), cfg)
+	assert.Nil(t, err)
 	defer connector.Dispose()
 	mc := connector.(*mongoDBConnector)
 	assert.Nil(t, mc.init())

@@ -21,8 +21,8 @@ type staticLoader struct {
 	migrations []types.Migration
 }
 
-func (l *staticLoader) GetSourceMigrations() []types.Migration {
-	return l.migrations
+func (l *staticLoader) GetSourceMigrations() ([]types.Migration, error) {
+	return l.migrations, nil
 }
 
 func (l *staticLoader) HealthCheck() error {
@@ -31,7 +31,7 @@ func (l *staticLoader) HealthCheck() error {
 
 type panickingLoader struct{}
 
-func (l *panickingLoader) GetSourceMigrations() []types.Migration {
+func (l *panickingLoader) GetSourceMigrations() ([]types.Migration, error) {
 	panic("simulated loader panic while holding lock")
 }
 
@@ -63,11 +63,15 @@ func TestConcurrentCreateVersionIntegration(t *testing.T) {
 			assert.Nil(t, err)
 
 			// Ensure at least one tenant exists before the concurrent run
-			setupConn := db.New(newIntegrationTestContext(), cfg)
-			tenants := setupConn.GetTenants()
+			setupConn, err := db.New(newIntegrationTestContext(), cfg)
+			assert.Nil(t, err)
+			tenants, err := setupConn.GetTenants()
+			assert.Nil(t, err)
 			if len(tenants) == 0 {
-				setupConn.CreateTenant(fmt.Sprintf("lock_tenant_%d", time.Now().UnixNano()), "setup-tenant", types.ActionSync, []types.Migration{}, false)
-				tenants = setupConn.GetTenants()
+				_, _, err = setupConn.CreateTenant(fmt.Sprintf("lock_tenant_%d", time.Now().UnixNano()), "setup-tenant", types.ActionSync, []types.Migration{}, false)
+				assert.Nil(t, err)
+				tenants, err = setupConn.GetTenants()
+				assert.Nil(t, err)
 			}
 			setupConn.Dispose()
 			assert.True(t, len(tenants) >= 1)
@@ -118,6 +122,7 @@ func TestConcurrentCreateVersionIntegration(t *testing.T) {
 			var wg sync.WaitGroup
 			var mu sync.Mutex
 			versionsCreated := 0
+			var errs []error
 			var panics []interface{}
 
 			loaderFactory := func(context.Context, *config.Config) loader.Loader {
@@ -143,11 +148,23 @@ func TestConcurrentCreateVersionIntegration(t *testing.T) {
 						}
 					}()
 
-					c := coordinator.New(newIntegrationTestContext(), cfg, m, db.New, loaderFactory, notifierFactory)
+					c, err := coordinator.New(newIntegrationTestContext(), cfg, m, db.New, loaderFactory, notifierFactory)
+					if err != nil {
+						mu.Lock()
+						errs = append(errs, err)
+						mu.Unlock()
+						return
+					}
 					defer c.Dispose()
 
 					<-startGate
-					res := c.CreateVersion(fmt.Sprintf("concurrent-%s-%d-%d", database, ts, workerIdx), types.ActionApply, false)
+					res, err := c.CreateVersion(fmt.Sprintf("concurrent-%s-%d-%d", database, ts, workerIdx), types.ActionApply, false)
+					if err != nil {
+						mu.Lock()
+						errs = append(errs, err)
+						mu.Unlock()
+						return
+					}
 					if res != nil && res.Version != nil {
 						mu.Lock()
 						versionsCreated++
@@ -159,12 +176,15 @@ func TestConcurrentCreateVersionIntegration(t *testing.T) {
 			wg.Wait()
 
 			assert.Empty(t, panics, "no concurrent CreateVersion call should panic")
+			assert.Empty(t, errs, "no concurrent CreateVersion call should return an error")
 			assert.Equal(t, 1, versionsCreated, "exactly one concurrent caller should create a version and apply migrations")
 
 			// Verify each migration was recorded exactly once per target schema in DB
-			verifyConn := db.New(newIntegrationTestContext(), cfg)
+			verifyConn, err := db.New(newIntegrationTestContext(), cfg)
+			assert.Nil(t, err)
 			defer verifyConn.Dispose()
-			applied := verifyConn.GetAppliedMigrations()
+			applied, err := verifyConn.GetAppliedMigrations()
+			assert.Nil(t, err)
 
 			singleCount := 0
 			tenantCount := 0
@@ -192,7 +212,7 @@ func TestLockReleasedOnPanicIntegration(t *testing.T) {
 			assert.Nil(t, err)
 			cfg.LockTimeout = "2s"
 
-			c := coordinator.New(
+			c, err := coordinator.New(
 				newIntegrationTestContext(),
 				cfg,
 				&noopMetrics{},
@@ -200,14 +220,16 @@ func TestLockReleasedOnPanicIntegration(t *testing.T) {
 				func(context.Context, *config.Config) loader.Loader { return &panickingLoader{} },
 				func(context.Context, *config.Config) notifications.Notifier { return &noopNotifier{} },
 			)
+			assert.Nil(t, err)
 			defer c.Dispose()
 
 			assert.PanicsWithValue(t, "simulated loader panic while holding lock", func() {
-				c.CreateVersion("panic-version", types.ActionApply, false)
+				_, _ = c.CreateVersion("panic-version", types.ActionApply, false)
 			})
 
 			// A fresh connector must immediately be able to acquire the lock, proving release on panic
-			conn := db.New(newIntegrationTestContext(), cfg)
+			conn, err := db.New(newIntegrationTestContext(), cfg)
+			assert.Nil(t, err)
 			defer conn.Dispose()
 			assert.Nil(t, conn.AcquireLock())
 			assert.Nil(t, conn.ReleaseLock())

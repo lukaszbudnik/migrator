@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +11,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/lukaszbudnik/migrator/config"
-	"github.com/lukaszbudnik/migrator/coordinator"
 	"github.com/lukaszbudnik/migrator/data"
+	"github.com/lukaszbudnik/migrator/metrics"
+	"github.com/lukaszbudnik/migrator/pkg/migrator"
 	"github.com/lukaszbudnik/migrator/types"
 	"github.com/stretchr/testify/assert"
 )
@@ -30,18 +33,18 @@ func newTestRequestV2(method, url string, body io.Reader) (*http.Request, error)
 	return http.NewRequest(method, versionURL, body)
 }
 
-func testSetupRouter(config *config.Config, newCoordinator coordinator.Factory) *gin.Engine {
+func testSetupRouter(config *config.Config, newService Factory) *gin.Engine {
 	versionInfo := &types.VersionInfo{Release: "GitRef", Sha: "GitSha", APIVersions: []types.APIVersion{types.APIV2}}
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	return SetupRouter(r, versionInfo, config, newNoopMetrics(), newCoordinator)
+	return SetupRouter(r, versionInfo, config, newNoopMetrics(), newService)
 }
 
-func testSetupRouterInDebug(config *config.Config, newCoordinator coordinator.Factory) *gin.Engine {
+func testSetupRouterInDebug(config *config.Config, newService Factory) *gin.Engine {
 	versionInfo := &types.VersionInfo{Release: "GitRef", Sha: "GitSha", APIVersions: []types.APIVersion{types.APIV2}}
 	gin.SetMode(gin.DebugMode)
 	r := gin.New()
-	return SetupRouter(r, versionInfo, config, newNoopMetrics(), newCoordinator)
+	return SetupRouter(r, versionInfo, config, newNoopMetrics(), newService)
 }
 
 func TestGetDefaultPort(t *testing.T) {
@@ -96,7 +99,7 @@ func TestCreateRouterAndPrometheus(t *testing.T) {
 	assert.Nil(t, err)
 	versionInfo := &types.VersionInfo{Release: "GitRef", Sha: "GitSha", APIVersions: []types.APIVersion{types.APIV2}}
 	gin.SetMode(gin.ReleaseMode)
-	router := CreateRouterAndPrometheus(versionInfo, config, newMockedCoordinator)
+	router := CreateRouterAndPrometheus(versionInfo, config, newMockedService)
 	assert.NotNil(t, router)
 
 	w := httptest.NewRecorder()
@@ -116,7 +119,7 @@ func TestHealthCheck(t *testing.T) {
 	config, err := config.FromFile(configFile)
 	assert.Nil(t, err)
 
-	router := testSetupRouter(config, newMockedCoordinator)
+	router := testSetupRouter(config, newMockedService)
 
 	w := httptest.NewRecorder()
 	req, _ := http.NewRequest("GET", "/health", nil)
@@ -131,7 +134,7 @@ func TestHealthCheckServiceUnavailable(t *testing.T) {
 	config, err := config.FromFile(configFile)
 	assert.Nil(t, err)
 
-	router := testSetupRouter(config, newMockedCoordinatorHealthCheckError)
+	router := testSetupRouter(config, newMockedServiceHealthCheckError)
 
 	w := httptest.NewRecorder()
 	req, _ := http.NewRequest("GET", "/health", nil)
@@ -183,7 +186,7 @@ func TestGraphQLSchema(t *testing.T) {
 	config, err := config.FromFile(configFile)
 	assert.Nil(t, err)
 
-	router := testSetupRouter(config, newMockedCoordinator)
+	router := testSetupRouter(config, newMockedService)
 
 	w := httptest.NewRecorder()
 	req, _ := newTestRequestV2("GET", "/schema", nil)
@@ -198,7 +201,7 @@ func TestGraphQLQueryWithVariables(t *testing.T) {
 	config, err := config.FromFile(configFile)
 	assert.Nil(t, err)
 
-	router := testSetupRouter(config, newMockedCoordinator)
+	router := testSetupRouter(config, newMockedService)
 
 	w := httptest.NewRecorder()
 	req, _ := newTestRequestV2("POST", "/service", strings.NewReader(`
@@ -219,7 +222,7 @@ func TestGraphQLQueryError(t *testing.T) {
 	config, err := config.FromFile(configFile)
 	assert.Nil(t, err)
 
-	router := testSetupRouter(config, newMockedCoordinator)
+	router := testSetupRouter(config, newMockedService)
 
 	w := httptest.NewRecorder()
 	req, _ := newTestRequestV2("POST", "/service", strings.NewReader(`
@@ -235,11 +238,49 @@ func TestGraphQLQueryError(t *testing.T) {
 	assert.Equal(t, `{"errors":[{"message":"Invalid request, please see documentation for valid JSON payload"}]}`, strings.TrimSpace(w.Body.String()))
 }
 
-func TestPanicHandlerGlobal(t *testing.T) {
-	config, err := config.FromFile(configFile)
+func TestHealthCheckFactoryError(t *testing.T) {
+	cfg, err := config.FromFile(configFile)
 	assert.Nil(t, err)
 
-	router := testSetupRouterInDebug(config, newMockedErrorCoordinator(0))
+	errFactory := func(context.Context, *config.Config, metrics.Metrics) (migrator.Service, error) {
+		return nil, errors.New("factory init failed")
+	}
+	router := testSetupRouter(cfg, errFactory)
+
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest("GET", "/health", nil)
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.Contains(t, w.Body.String(), `"status":"DOWN"`)
+	assert.Contains(t, w.Body.String(), "factory init failed")
+}
+
+func TestServiceHandlerFactoryError(t *testing.T) {
+	cfg, err := config.FromFile(configFile)
+	assert.Nil(t, err)
+
+	errFactory := func(context.Context, *config.Config, metrics.Metrics) (migrator.Service, error) {
+		return nil, errors.New("factory init failed")
+	}
+	router := testSetupRouter(cfg, errFactory)
+
+	w := httptest.NewRecorder()
+	req, _ := newTestRequestV2("POST", "/service", strings.NewReader(`{"query":"{ tenants { name } }"}`))
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Contains(t, w.Body.String(), "factory init failed")
+}
+
+func TestPanicHandlerGlobal(t *testing.T) {
+	cfg, err := config.FromFile(configFile)
+	assert.Nil(t, err)
+
+	panicFactory := func(context.Context, *config.Config, metrics.Metrics) (migrator.Service, error) {
+		panic(errors.New("unexpected non-string panic"))
+	}
+	router := testSetupRouterInDebug(cfg, panicFactory)
 
 	w := httptest.NewRecorder()
 	req, _ := http.NewRequest("GET", "/health", nil)
@@ -247,14 +288,14 @@ func TestPanicHandlerGlobal(t *testing.T) {
 
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 	assert.Equal(t, "application/json; charset=utf-8", w.Result().Header.Get("Content-Type"))
-	assert.Equal(t, `{"errors":[{"message":"Mocked Coordinator: threshold 0 reached"}]}`, strings.TrimSpace(w.Body.String()))
+	assert.Equal(t, `{"errors":[{"message":"unexpected non-string panic"}]}`, strings.TrimSpace(w.Body.String()))
 }
 
-func TestPanicHandlerGraphql(t *testing.T) {
-	config, err := config.FromFile(configFile)
+func TestServiceErrorGraphql(t *testing.T) {
+	cfg, err := config.FromFile(configFile)
 	assert.Nil(t, err)
 
-	router := testSetupRouter(config, newMockedErrorCoordinator(0))
+	router := testSetupRouter(cfg, newMockedErrorService(0))
 
 	w := httptest.NewRecorder()
 	req, _ := newTestRequestV2("POST", "/service", strings.NewReader(`
@@ -270,7 +311,7 @@ func TestPanicHandlerGraphql(t *testing.T) {
 
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 	assert.Equal(t, "application/json; charset=utf-8", w.Result().Header.Get("Content-Type"))
-	assert.Contains(t, body, "panic occurred: Mocked Coordinator: threshold 0 reached")
+	assert.Contains(t, body, "mocked service: threshold 0 reached")
 }
 
 func TestDeprecationHeadersWithOldFields(t *testing.T) {
@@ -280,7 +321,7 @@ func TestDeprecationHeadersWithOldFields(t *testing.T) {
 		TenantInsertSQL:  "insert into tenants (name) values (?)",
 	}
 
-	router := testSetupRouter(config, newMockedCoordinator)
+	router := testSetupRouter(config, newMockedService)
 
 	w := httptest.NewRecorder()
 	req, _ := newTestRequestV2("GET", "/config", nil)
@@ -300,7 +341,7 @@ func TestDeprecationHeadersWithNewFields(t *testing.T) {
 		TenantInsert:     "insert into tenants (name) values (?)",
 	}
 
-	router := testSetupRouter(config, newMockedCoordinator)
+	router := testSetupRouter(config, newMockedService)
 
 	w := httptest.NewRecorder()
 	req, _ := newTestRequestV2("GET", "/config", nil)
@@ -321,7 +362,7 @@ func TestDeprecationHeadersWithBothFields(t *testing.T) {
 		TenantInsertSQL:  "old value",
 	}
 
-	router := testSetupRouter(config, newMockedCoordinator)
+	router := testSetupRouter(config, newMockedService)
 
 	w := httptest.NewRecorder()
 	req, _ := newTestRequestV2("GET", "/config", nil)

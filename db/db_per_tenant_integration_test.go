@@ -76,11 +76,15 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 			assert.Nil(t, err)
 
 			// Ensure at least one initial tenant exists
-			setupConn := db.New(newIntegrationTestContext(), cfg)
-			initialTenants := setupConn.GetTenants()
+			setupConn, err := db.New(newIntegrationTestContext(), cfg)
+			assert.Nil(t, err)
+			initialTenants, err := setupConn.GetTenants()
+			assert.Nil(t, err)
 			if len(initialTenants) == 0 {
-				setupConn.CreateTenant(fmt.Sprintf("pt_init_%d", time.Now().UnixNano()), "pt-init-tenant", types.ActionSync, []types.Migration{}, false)
-				initialTenants = setupConn.GetTenants()
+				_, _, err = setupConn.CreateTenant(fmt.Sprintf("pt_init_%d", time.Now().UnixNano()), "pt-init-tenant", types.ActionSync, []types.Migration{}, false)
+				assert.Nil(t, err)
+				initialTenants, err = setupConn.GetTenants()
+				assert.Nil(t, err)
 			}
 			setupConn.Dispose()
 			assert.True(t, len(initialTenants) >= 1)
@@ -158,7 +162,7 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 
 			ldr := &mutableLoader{migrations: []types.Migration{mSingle, t1, t2}}
 			newCoord := func() coordinator.Coordinator {
-				return coordinator.New(
+				coord, err := coordinator.New(
 					newIntegrationTestContext(),
 					cfg,
 					&noopMetrics{},
@@ -166,11 +170,14 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 					func(context.Context, *config.Config) loader.Loader { return ldr },
 					func(context.Context, *config.Config) notifications.Notifier { return &noopNotifier{} },
 				)
+				assert.Nil(t, err)
+				return coord
 			}
 
 			// 1. Apply initial migrations to existing tenants
 			c := newCoord()
-			v1Res := c.CreateVersion(fmt.Sprintf("pt-v1-%d", ts), types.ActionApply, false)
+			v1Res, err := c.CreateVersion(fmt.Sprintf("pt-v1-%d", ts), types.ActionApply, false)
+			assert.Nil(t, err)
 			assert.NotNil(t, v1Res.Version)
 			assert.Equal(t, int32(1), v1Res.Summary.SingleMigrations)
 			assert.Equal(t, int32(2), v1Res.Summary.TenantMigrations)
@@ -185,7 +192,8 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 
 			// 3. Next CreateVersion applies t1 & t2 ONLY to extTenant, and t3 to ALL tenants (without re-running mSingle, or t1/t2 on existing tenants!)
 			c = newCoord()
-			v2Res := c.CreateVersion(fmt.Sprintf("pt-v2-%d", ts), types.ActionApply, false)
+			v2Res, err := c.CreateVersion(fmt.Sprintf("pt-v2-%d", ts), types.ActionApply, false)
+			assert.Nil(t, err)
 			assert.NotNil(t, v2Res.Version)
 			assert.Equal(t, int32(tenantsAfterExt), v2Res.Summary.Tenants)
 			assert.Equal(t, int32(0), v2Res.Summary.SingleMigrations)
@@ -207,7 +215,8 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 			// 4. Insert a second external tenant simulating a pre-built legacy tenant; Sync marks ONLY its 3 missing rows
 			legacyTenant := fmt.Sprintf("pt_legacy_%d", ts)
 			insertExternalTenant(t, database, cfg, legacyTenant)
-			syncRes := c.CreateVersion(fmt.Sprintf("pt-sync-%d", ts), types.ActionSync, false)
+			syncRes, err := c.CreateVersion(fmt.Sprintf("pt-sync-%d", ts), types.ActionSync, false)
+			assert.Nil(t, err)
 			assert.NotNil(t, syncRes.Version)
 			assert.Equal(t, int32(0), syncRes.Summary.SingleMigrations)
 			assert.Equal(t, int32(3), syncRes.Summary.TenantMigrations)
@@ -217,7 +226,8 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 			}
 
 			// 5. Subsequent Apply is a complete no-op
-			noopRes := c.CreateVersion(fmt.Sprintf("pt-noop-%d", ts), types.ActionApply, false)
+			noopRes, err := c.CreateVersion(fmt.Sprintf("pt-noop-%d", ts), types.ActionApply, false)
+			assert.Nil(t, err)
 			assert.Nil(t, noopRes.Version)
 
 			// 6. Edit t1 checksum, insert a third lagging tenant, run Repair -> only already-applied tenants are repaired, NOT the lagging tenant!
@@ -229,7 +239,8 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 			laggingTenant := fmt.Sprintf("pt_lag_%d", ts)
 			insertExternalTenant(t, database, cfg, laggingTenant)
 
-			repairRes := c.CreateVersion(fmt.Sprintf("pt-repair-%d", ts), types.ActionRepair, false)
+			repairRes, err := c.CreateVersion(fmt.Sprintf("pt-repair-%d", ts), types.ActionRepair, false)
+			assert.Nil(t, err)
 			assert.NotNil(t, repairRes.Version)
 			assert.Equal(t, int32(1), repairRes.Summary.TenantMigrations)
 			assert.Equal(t, int32(tenantsAfterExt+1), repairRes.Summary.TenantMigrationsTotal) // all prior tenants, NOT laggingTenant
@@ -238,7 +249,8 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 			}
 
 			// 7. Subsequent Apply executes t1 (edited), t2, t3 on laggingTenant only!
-			lagApplyRes := c.CreateVersion(fmt.Sprintf("pt-lag-apply-%d", ts), types.ActionApply, false)
+			lagApplyRes, err := c.CreateVersion(fmt.Sprintf("pt-lag-apply-%d", ts), types.ActionApply, false)
+			assert.Nil(t, err)
 			assert.NotNil(t, lagApplyRes.Version)
 			assert.Equal(t, int32(3), lagApplyRes.Summary.TenantMigrationsTotal)
 			for _, dbm := range lagApplyRes.Version.DBMigrations {

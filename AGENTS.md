@@ -28,7 +28,7 @@ Run all applicable checks before finishing any code change:
 3. `go vet ./...` — zero warnings
 4. Ensure test DB containers are up: `docker compose -f test/docker-compose-it.yaml up -d --wait`
 5. `./coverage.sh` — all unit and 4-DB integration tests pass
-6. `go test -race -count=1 ./...` — zero data races
+6. `go test -race -p 1 -count=1 ./...` — zero data races (`-p 1` serializes package runs sharing the MySQL/MongoDB Docker containers' server-wide lock)
 7. If `server/`, `coordinator/`, or HTTP/GraphQL behavior changed: rebuild `migrator-dev` (`docker compose -f test/docker-compose-it.yaml up -d --build --wait migrator-dev`) and run `./test/http-integration-tests.sh`
 8. Update `README.md` (new config fields, GraphQL APIs, or operator notes) and `ROADMAP.md` (acceptance checkboxes and inline heading status `✅ (YYYY-MM-DD)`) for roadmap work
 
