@@ -374,3 +374,35 @@ func TestDeprecationHeadersWithBothFields(t *testing.T) {
 	assert.Empty(t, w.Header().Get("Sunset"))
 	assert.Empty(t, w.Header().Get("Warning"))
 }
+
+func TestServiceAndSchemaReusedAcrossRequests(t *testing.T) {
+	cfg, err := config.FromFile(configFile)
+	assert.Nil(t, err)
+
+	calls := 0
+	countingFactory := func(ctx context.Context, cfg *config.Config, met metrics.Metrics) (migrator.Service, error) {
+		calls++
+		return newMockedService(ctx, cfg, met)
+	}
+	router := testSetupRouter(cfg, countingFactory)
+
+	for _, reqSpec := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{method: "GET", path: "/health"},
+		{method: "POST", path: "/v2/service", body: `{"query":"{ tenants { name } }"}`},
+		{method: "POST", path: "/v2/service", body: `{"query":"{ tenants { name } }"}`},
+	} {
+		w := httptest.NewRecorder()
+		var body io.Reader
+		if reqSpec.body != "" {
+			body = strings.NewReader(reqSpec.body)
+		}
+		req, _ := http.NewRequest(reqSpec.method, reqSpec.path, body)
+		router.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Code)
+	}
+	assert.Equal(t, 1, calls)
+}

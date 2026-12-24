@@ -2,6 +2,8 @@ package loader
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"regexp"
 	"sort"
 	"strings"
@@ -12,35 +14,73 @@ import (
 
 // Loader interface abstracts all loading operations performed by migrator
 type Loader interface {
-	GetSourceMigrations() ([]types.Migration, error)
-	HealthCheck() error
+	GetSourceMigrations(ctx context.Context) ([]types.Migration, error)
+	HealthCheck(ctx context.Context) error
 }
 
 // Factory is a factory method for creating Loader instance
 type Factory func(context.Context, *config.Config) Loader
 
 // New returns new instance of Loader
-func New(ctx context.Context, config *config.Config) Loader {
+func New(_ context.Context, config *config.Config) Loader {
 	if strings.HasPrefix(config.BaseLocation, "s3://") {
 		return &s3Loader{
-			baseLoader:       baseLoader{ctx, config},
+			baseLoader:       baseLoader{config: config},
 			clientFactory:    &defaultS3ClientFactory{},
 			paginatorFactory: &defaultS3PaginatorFactory{},
 		}
 	}
 	if matched, _ := regexp.Match(`^https://.*\.blob\.core\.windows\.net/.*`, []byte(config.BaseLocation)); matched {
 		return &azureBlobLoader{
-			baseLoader:    baseLoader{ctx, config},
+			baseLoader:    baseLoader{config: config},
 			clientFactory: &defaultAzureBlobClientFactory{},
 		}
 	}
-	return &diskLoader{baseLoader{ctx, config}}
+	return &diskLoader{baseLoader{config: config}}
 }
 
 // baseLoader is the base struct for implementing Loader interface
 type baseLoader struct {
-	ctx    context.Context
 	config *config.Config
+}
+
+func normalizeCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func checksumSHA256(contents []byte) string {
+	sum := sha256.Sum256(contents)
+	return hex.EncodeToString(sum[:])
+}
+
+func (bl *baseLoader) loadAllPhases(loadFn func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error) ([]types.Migration, error) {
+	migrations := []types.Migration{}
+
+	migrationsMap := make(map[string][]types.Migration)
+	if err := loadFn(bl.config.SingleMigrations, types.MigrationTypeSingleMigration, migrationsMap); err != nil {
+		return nil, err
+	}
+	if err := loadFn(bl.config.TenantMigrations, types.MigrationTypeTenantMigration, migrationsMap); err != nil {
+		return nil, err
+	}
+	bl.sortMigrations(migrationsMap, &migrations)
+
+	migrationsMap = make(map[string][]types.Migration)
+	if err := loadFn(bl.config.SingleScripts, types.MigrationTypeSingleScript, migrationsMap); err != nil {
+		return nil, err
+	}
+	bl.sortMigrations(migrationsMap, &migrations)
+
+	migrationsMap = make(map[string][]types.Migration)
+	if err := loadFn(bl.config.TenantScripts, types.MigrationTypeTenantScript, migrationsMap); err != nil {
+		return nil, err
+	}
+	bl.sortMigrations(migrationsMap, &migrations)
+
+	return migrations, nil
 }
 
 func (bl *baseLoader) sortMigrations(migrationsMap map[string][]types.Migration, migrations *[]types.Migration) {
@@ -51,10 +91,6 @@ func (bl *baseLoader) sortMigrations(migrationsMap map[string][]types.Migration,
 	sort.Strings(keys)
 
 	for _, key := range keys {
-		ms := migrationsMap[key]
-		sort.SliceStable(ms, func(i, j int) bool {
-			return ms[i].File < ms[j].File
-		})
-		*migrations = append(*migrations, ms...)
+		*migrations = append(*migrations, migrationsMap[key]...)
 	}
 }

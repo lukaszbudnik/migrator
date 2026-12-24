@@ -290,20 +290,28 @@ func (r *RootResolver) Status(ctx context.Context, args struct {
 func (r *RootResolver) CreateVersion(ctx context.Context, args struct {
 	Input types.VersionInput
 }) (*types.CreateResults, error) {
-	return r.Service.Apply(ctx, migrator.ApplyOptions{
+	res, err := r.Service.Apply(ctx, migrator.ApplyOptions{
 		VersionName: args.Input.VersionName,
 		Action:      args.Input.Action,
 		DryRun:      args.Input.DryRun,
 	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // CreateTenant creates new tenant
 func (r *RootResolver) CreateTenant(ctx context.Context, args struct {
 	Input types.TenantInput
 }) (*types.CreateResults, error) {
-	return r.Service.CreateTenant(ctx, args.Input.TenantName, migrator.ApplyOptions{
+	res, err := r.Service.CreateTenant(ctx, args.Input.TenantName, migrator.ApplyOptions{
 		VersionName: args.Input.VersionName,
 		Action:      args.Input.Action,
 		DryRun:      args.Input.DryRun,
 	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
 }

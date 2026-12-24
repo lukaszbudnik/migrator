@@ -2,8 +2,6 @@ package loader
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/url"
@@ -72,11 +70,10 @@ func (abl *azureBlobLoader) getClientFactory() AzureBlobClientFactory {
 }
 
 // GetSourceMigrations returns all migrations from Azure Blob location
-func (abl *azureBlobLoader) GetSourceMigrations() ([]types.Migration, error) {
-	if abl.ctx != nil {
-		if err := abl.ctx.Err(); err != nil {
-			return nil, err
-		}
+func (abl *azureBlobLoader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
+	ctx = normalizeCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	// migrator expects that container as a part of the service url
 	// the URL can contain optional prefixes like prod/artefacts
@@ -84,65 +81,30 @@ func (abl *azureBlobLoader) GetSourceMigrations() ([]types.Migration, error) {
 	// https://lukaszbudniktest.blob.core.windows.net/mycontainer/
 	// https://lukaszbudniktest.blob.core.windows.net/mycontainer/prod/artefacts/
 
-	// Parse URL to extract service URL and container name
 	serviceURL, containerName, optionalPrefixes, err := abl.parseBaseLocation()
 	if err != nil {
 		return nil, err
 	}
 
-	client, err := abl.getClientFactory().NewClient(abl.ctx, serviceURL, containerName)
+	client, err := abl.getClientFactory().NewClient(ctx, serviceURL, containerName)
 	if err != nil {
 		return nil, err
 	}
 
-	return abl.doGetSourceMigrations(client, containerName, optionalPrefixes)
+	return abl.doGetSourceMigrations(ctx, client, containerName, optionalPrefixes)
 }
 
-func (abl *azureBlobLoader) doGetSourceMigrations(client AzureBlobClient, containerName, optionalPrefixes string) ([]types.Migration, error) {
-	migrations := []types.Migration{}
-
-	singleMigrationsObjects, err := abl.getObjectList(client, containerName, optionalPrefixes, abl.config.SingleMigrations)
-	if err != nil {
-		return nil, err
-	}
-	tenantMigrationsObjects, err := abl.getObjectList(client, containerName, optionalPrefixes, abl.config.TenantMigrations)
-	if err != nil {
-		return nil, err
-	}
-	singleScriptsObjects, err := abl.getObjectList(client, containerName, optionalPrefixes, abl.config.SingleScripts)
-	if err != nil {
-		return nil, err
-	}
-	tenantScriptsObjects, err := abl.getObjectList(client, containerName, optionalPrefixes, abl.config.TenantScripts)
-	if err != nil {
-		return nil, err
-	}
-
-	migrationsMap := make(map[string][]types.Migration)
-	if err := abl.getObjects(client, containerName, migrationsMap, singleMigrationsObjects, types.MigrationTypeSingleMigration); err != nil {
-		return nil, err
-	}
-	if err := abl.getObjects(client, containerName, migrationsMap, tenantMigrationsObjects, types.MigrationTypeTenantMigration); err != nil {
-		return nil, err
-	}
-	abl.sortMigrations(migrationsMap, &migrations)
-
-	migrationsMap = make(map[string][]types.Migration)
-	if err := abl.getObjects(client, containerName, migrationsMap, singleScriptsObjects, types.MigrationTypeSingleScript); err != nil {
-		return nil, err
-	}
-	abl.sortMigrations(migrationsMap, &migrations)
-
-	migrationsMap = make(map[string][]types.Migration)
-	if err := abl.getObjects(client, containerName, migrationsMap, tenantScriptsObjects, types.MigrationTypeTenantScript); err != nil {
-		return nil, err
-	}
-	abl.sortMigrations(migrationsMap, &migrations)
-
-	return migrations, nil
+func (abl *azureBlobLoader) doGetSourceMigrations(ctx context.Context, client AzureBlobClient, containerName, optionalPrefixes string) ([]types.Migration, error) {
+	return abl.loadAllPhases(func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+		objects, err := abl.getObjectList(ctx, client, containerName, optionalPrefixes, dirs)
+		if err != nil {
+			return err
+		}
+		return abl.getObjects(ctx, client, containerName, target, objects, migrationType)
+	})
 }
 
-func (abl *azureBlobLoader) getObjectList(client AzureBlobClient, containerName, optionalPrefixes string, prefixes []string) ([]string, error) {
+func (abl *azureBlobLoader) getObjectList(ctx context.Context, client AzureBlobClient, containerName, optionalPrefixes string, prefixes []string) ([]string, error) {
 	objects := []string{}
 
 	for _, prefix := range prefixes {
@@ -158,7 +120,10 @@ func (abl *azureBlobLoader) getObjectList(client AzureBlobClient, containerName,
 		})
 
 		for pager.More() {
-			page, err := pager.NextPage(abl.ctx)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			page, err := pager.NextPage(ctx)
 			if err != nil {
 				return nil, fmt.Errorf("failed to list Azure blobs for prefix %q: %w", fullPrefix, err)
 			}
@@ -174,8 +139,8 @@ func (abl *azureBlobLoader) getObjectList(client AzureBlobClient, containerName,
 	return objects, nil
 }
 
-func (abl *azureBlobLoader) readBlob(client AzureBlobClient, containerName, blobName string) ([]byte, error) {
-	response, err := client.DownloadStream(abl.ctx, containerName, blobName, nil)
+func (abl *azureBlobLoader) readBlob(ctx context.Context, client AzureBlobClient, containerName, blobName string) ([]byte, error) {
+	response, err := client.DownloadStream(ctx, containerName, blobName, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to download Azure blob %q: %w", blobName, err)
 	}
@@ -188,38 +153,45 @@ func (abl *azureBlobLoader) readBlob(client AzureBlobClient, containerName, blob
 	return contents, nil
 }
 
-func (abl *azureBlobLoader) getObjects(client AzureBlobClient, containerName string, migrationsMap map[string][]types.Migration, objects []string, migrationType types.MigrationType) error {
+func (abl *azureBlobLoader) getObjects(ctx context.Context, client AzureBlobClient, containerName string, migrationsMap map[string][]types.Migration, objects []string, migrationType types.MigrationType) error {
 	for _, o := range objects {
-		contents, err := abl.readBlob(client, containerName, o)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		contents, err := abl.readBlob(ctx, client, containerName, o)
 		if err != nil {
 			return err
 		}
 
-		hasher := sha256.New()
-		hasher.Write(contents)
 		file := fmt.Sprintf("%s/%s", abl.config.BaseLocation, o)
 		from := strings.LastIndex(file, "/")
 		sourceDir := file[0:from]
 		name := file[from+1:]
-		m := types.Migration{Name: name, SourceDir: sourceDir, File: file, MigrationType: migrationType, Contents: string(contents), CheckSum: hex.EncodeToString(hasher.Sum(nil))}
+		m := types.Migration{
+			Name:          name,
+			SourceDir:     sourceDir,
+			File:          file,
+			MigrationType: migrationType,
+			Contents:      string(contents),
+			CheckSum:      checksumSHA256(contents),
+		}
 
 		migrationsMap[m.Name] = append(migrationsMap[m.Name], m)
 	}
 	return nil
 }
 
-func (abl *azureBlobLoader) HealthCheck() error {
-	if abl.ctx != nil {
-		if err := abl.ctx.Err(); err != nil {
-			return err
-		}
+func (abl *azureBlobLoader) HealthCheck(ctx context.Context) error {
+	ctx = normalizeCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	serviceURL, containerName, prefix, err := abl.parseBaseLocation()
 	if err != nil {
 		return err
 	}
 
-	client, err := abl.getClientFactory().NewClient(abl.ctx, serviceURL, containerName)
+	client, err := abl.getClientFactory().NewClient(ctx, serviceURL, containerName)
 	if err != nil {
 		return err
 	}
@@ -229,7 +201,7 @@ func (abl *azureBlobLoader) HealthCheck() error {
 	})
 
 	if pager.More() {
-		_, err = pager.NextPage(abl.ctx)
+		_, err = pager.NextPage(ctx)
 		return err
 	}
 
@@ -242,15 +214,23 @@ func (abl *azureBlobLoader) parseBaseLocation() (string, string, string, error) 
 	if err != nil {
 		return "", "", "", fmt.Errorf("invalid Azure Blob baseLocation %q: %w", baseLocation, err)
 	}
+	if u.Scheme == "" || u.Host == "" {
+		return "", "", "", fmt.Errorf("invalid Azure Blob baseLocation %q: scheme and host are required", baseLocation)
+	}
 
 	serviceURL := fmt.Sprintf("%s://%s", u.Scheme, u.Host)
 
 	var containerName string
 	var optionalPrefixes string
 
-	pathComponents := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(pathComponents) > 0 {
-		containerName = pathComponents[0]
+	trimmedPath := strings.Trim(u.Path, "/")
+	if trimmedPath == "" {
+		return "", "", "", fmt.Errorf("invalid Azure Blob baseLocation %q: container name is required", baseLocation)
+	}
+	pathComponents := strings.Split(trimmedPath, "/")
+	containerName = pathComponents[0]
+	if containerName == "" {
+		return "", "", "", fmt.Errorf("invalid Azure Blob baseLocation %q: container name is required", baseLocation)
 	}
 
 	if len(pathComponents) > 1 {

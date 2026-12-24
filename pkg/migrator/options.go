@@ -2,15 +2,19 @@ package migrator
 
 import (
 	"io/fs"
+
+	"github.com/lukaszbudnik/migrator/db"
+	"github.com/lukaszbudnik/migrator/loader"
+	"github.com/lukaszbudnik/migrator/notifications"
 )
 
 type options struct {
 	fsys             fs.FS
 	fsysSet          bool
 	metrics          Metrics
-	connectorFactory ConnectorFactory
-	loaderFactory    LoaderFactory
-	notifierFactory  NotifierFactory
+	connectorFactory db.Factory
+	loaderFactory    loader.Factory
+	notifierFactory  notifications.Factory
 }
 
 // Option customizes a Migrator instance constructed by New.
@@ -33,22 +37,19 @@ func WithMetrics(m Metrics) Option {
 	}
 }
 
-// WithConnectorFactory overrides the default database connector factory.
-func WithConnectorFactory(f ConnectorFactory) Option {
+func withConnectorFactory(f db.Factory) Option {
 	return func(o *options) {
 		o.connectorFactory = f
 	}
 }
 
-// WithLoaderFactory overrides the default migration loader factory.
-func WithLoaderFactory(f LoaderFactory) Option {
+func withLoaderFactory(f loader.Factory) Option {
 	return func(o *options) {
 		o.loaderFactory = f
 	}
 }
 
-// WithNotifierFactory overrides the default webhook notifier factory.
-func WithNotifierFactory(f NotifierFactory) Option {
+func withNotifierFactory(f notifications.Factory) Option {
 	return func(o *options) {
 		o.notifierFactory = f
 	}

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"testing"
 
 	"github.com/lukaszbudnik/migrator/config"
@@ -48,10 +49,10 @@ func TestMySQLGetTenantInsertSQLDefault(t *testing.T) {
 	config.Driver = "mysql"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
+	connector := baseConnector{config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
-	tenantInsertSQL := connector.getTenantInsertSQL()
+	tenantInsertSQL := connector.getTenantInsertSQL(context.Background())
 
 	assert.Equal(t, "insert into migrator.migrator_tenants (name) values (?)", tenantInsertSQL)
 }

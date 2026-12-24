@@ -19,11 +19,11 @@ type mutableLoader struct {
 	migrations []types.Migration
 }
 
-func (l *mutableLoader) GetSourceMigrations() ([]types.Migration, error) {
+func (l *mutableLoader) GetSourceMigrations(context.Context) ([]types.Migration, error) {
 	return l.migrations, nil
 }
 
-func (l *mutableLoader) HealthCheck() error {
+func (l *mutableLoader) HealthCheck(context.Context) error {
 	return nil
 }
 
@@ -39,12 +39,12 @@ func TestCheckSumValidationAndRepairIntegration(t *testing.T) {
 			// Ensure at least one tenant exists
 			setupConn, err := db.New(newIntegrationTestContext(), cfg)
 			assert.Nil(t, err)
-			tenants, err := setupConn.GetTenants()
+			tenants, err := setupConn.GetTenants(context.Background())
 			assert.Nil(t, err)
 			if len(tenants) == 0 {
-				_, _, err = setupConn.CreateTenant(fmt.Sprintf("chk_tenant_%d", time.Now().UnixNano()), "setup-chk-tenant", types.ActionSync, []types.Migration{}, false)
+				_, _, err = setupConn.CreateTenant(context.Background(), fmt.Sprintf("chk_tenant_%d", time.Now().UnixNano()), "setup-chk-tenant", types.ActionSync, []types.Migration{}, false)
 				assert.Nil(t, err)
-				tenants, err = setupConn.GetTenants()
+				tenants, err = setupConn.GetTenants(context.Background())
 				assert.Nil(t, err)
 			}
 			setupConn.Dispose()
@@ -120,10 +120,10 @@ func TestCheckSumValidationAndRepairIntegration(t *testing.T) {
 
 			// 1. Initial apply succeeds and validates cleanly
 			c := newCoord(cfg)
-			res, err := c.CreateVersion(fmt.Sprintf("chk-v1-%d", ts), types.ActionApply, false)
+			res, err := c.CreateVersion(context.Background(), fmt.Sprintf("chk-v1-%d", ts), types.ActionApply, false)
 			assert.Nil(t, err)
 			assert.NotNil(t, res.Version)
-			valid, offending, err := c.VerifySourceMigrationsCheckSums()
+			valid, offending, err := c.VerifySourceMigrationsCheckSums(context.Background())
 			assert.Nil(t, err)
 			assert.True(t, valid)
 			assert.Empty(t, offending)
@@ -142,13 +142,13 @@ func TestCheckSumValidationAndRepairIntegration(t *testing.T) {
 
 			// 3. Validate reports both modified files
 			c = newCoord(cfg)
-			valid, offending, err = c.VerifySourceMigrationsCheckSums()
+			valid, offending, err = c.VerifySourceMigrationsCheckSums(context.Background())
 			assert.Nil(t, err)
 			assert.False(t, valid)
 			assert.Len(t, offending, 2)
 
 			// 4. CreateVersion(Apply) is blocked with descriptive error
-			_, err = c.CreateVersion(fmt.Sprintf("chk-blocked-%d", ts), types.ActionApply, false)
+			_, err = c.CreateVersion(context.Background(), fmt.Sprintf("chk-blocked-%d", ts), types.ActionApply, false)
 			assert.ErrorIs(t, err, types.ErrChecksumMismatch)
 			errMsg := err.Error()
 			assert.Contains(t, errMsg, "Checksum validation failed for 2 migration(s)")
@@ -156,21 +156,21 @@ func TestCheckSumValidationAndRepairIntegration(t *testing.T) {
 			assert.Contains(t, errMsg, t1Edited.File)
 
 			// 5. CreateTenant(Apply) is also blocked
-			_, err = c.CreateTenant(fmt.Sprintf("chk-tenant-blocked-%d", ts), types.ActionApply, false, fmt.Sprintf("blocked_t_%d", ts))
+			_, err = c.CreateTenant(context.Background(), fmt.Sprintf("chk-tenant-blocked-%d", ts), types.ActionApply, false, fmt.Sprintf("blocked_t_%d", ts))
 			assert.ErrorIs(t, err, types.ErrChecksumMismatch)
 
 			// 6. Dry-run Repair does not persist changes
-			dryRepair, err := c.CreateVersion(fmt.Sprintf("chk-repair-dry-%d", ts), types.ActionRepair, true)
+			dryRepair, err := c.CreateVersion(context.Background(), fmt.Sprintf("chk-repair-dry-%d", ts), types.ActionRepair, true)
 			assert.Nil(t, err)
 			assert.Equal(t, int32(1), dryRepair.Summary.SingleMigrations)
 			assert.Equal(t, int32(1), dryRepair.Summary.TenantMigrations)
-			valid, _, err = c.VerifySourceMigrationsCheckSums()
+			valid, _, err = c.VerifySourceMigrationsCheckSums(context.Background())
 			assert.Nil(t, err)
 			assert.False(t, valid, "dry-run repair must not persist repaired checksums")
 
 			// 7. Real Repair records audit version for m1 and t1 without applying m2
 			repairVerName := fmt.Sprintf("chk-repair-%d", ts)
-			repairRes, err := c.CreateVersion(repairVerName, types.ActionRepair, false)
+			repairRes, err := c.CreateVersion(context.Background(), repairVerName, types.ActionRepair, false)
 			assert.Nil(t, err)
 			assert.NotNil(t, repairRes.Version)
 			assert.Equal(t, repairVerName, repairRes.Version.Name)
@@ -179,18 +179,18 @@ func TestCheckSumValidationAndRepairIntegration(t *testing.T) {
 			assert.Equal(t, int32(1+len(tenants)), repairRes.Summary.MigrationsGrandTotal)
 
 			// 8. Validate now passes!
-			valid, offending, err = c.VerifySourceMigrationsCheckSums()
+			valid, offending, err = c.VerifySourceMigrationsCheckSums(context.Background())
 			assert.Nil(t, err)
 			assert.True(t, valid)
 			assert.Empty(t, offending)
 
 			// 9. Audit trail: versions(file: m1.File) contains both original v1 and repair version
-			versionsForM1, err := c.GetVersionsByFile(m1.File)
+			versionsForM1, err := c.GetVersionsByFile(context.Background(), m1.File)
 			assert.Nil(t, err)
 			assert.Len(t, versionsForM1, 2)
 
 			// 10. Subsequent CreateVersion(Apply) succeeds and applies ONLY pending m2
-			applyRes, err := c.CreateVersion(fmt.Sprintf("chk-v3-%d", ts), types.ActionApply, false)
+			applyRes, err := c.CreateVersion(context.Background(), fmt.Sprintf("chk-v3-%d", ts), types.ActionApply, false)
 			assert.Nil(t, err)
 			assert.NotNil(t, applyRes.Version)
 			assert.Equal(t, int32(1), applyRes.Summary.SingleMigrations)
@@ -207,10 +207,10 @@ func TestCheckSumValidationAndRepairIntegration(t *testing.T) {
 			cfgDisabled := *cfg
 			cfgDisabled.ValidateCheckSums = &validateFalse
 			cDisabled := newCoord(&cfgDisabled)
-			valid, _, err = cDisabled.VerifySourceMigrationsCheckSums()
+			valid, _, err = cDisabled.VerifySourceMigrationsCheckSums(context.Background())
 			assert.Nil(t, err)
 			assert.False(t, valid)
-			noErrRes, err := cDisabled.CreateVersion(fmt.Sprintf("chk-bypass-%d", ts), types.ActionApply, false)
+			noErrRes, err := cDisabled.CreateVersion(context.Background(), fmt.Sprintf("chk-bypass-%d", ts), types.ActionApply, false)
 			assert.Nil(t, err)
 			assert.NotNil(t, noErrRes)
 			assert.Nil(t, noErrRes.Version) // nothing new to apply

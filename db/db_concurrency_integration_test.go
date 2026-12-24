@@ -21,21 +21,21 @@ type staticLoader struct {
 	migrations []types.Migration
 }
 
-func (l *staticLoader) GetSourceMigrations() ([]types.Migration, error) {
+func (l *staticLoader) GetSourceMigrations(context.Context) ([]types.Migration, error) {
 	return l.migrations, nil
 }
 
-func (l *staticLoader) HealthCheck() error {
+func (l *staticLoader) HealthCheck(context.Context) error {
 	return nil
 }
 
 type panickingLoader struct{}
 
-func (l *panickingLoader) GetSourceMigrations() ([]types.Migration, error) {
+func (l *panickingLoader) GetSourceMigrations(context.Context) ([]types.Migration, error) {
 	panic("simulated loader panic while holding lock")
 }
 
-func (l *panickingLoader) HealthCheck() error {
+func (l *panickingLoader) HealthCheck(context.Context) error {
 	return nil
 }
 
@@ -47,7 +47,7 @@ func (m *noopMetrics) IncrementGaugeValue(string, []string) error    { return ni
 
 type noopNotifier struct{}
 
-func (n *noopNotifier) Notify(*types.Summary) (string, error) { return "ok", nil }
+func (n *noopNotifier) Notify(context.Context, *types.Summary) (string, error) { return "ok", nil }
 
 func newIntegrationTestContext() context.Context {
 	return context.WithValue(context.Background(), common.RequestIDKey{}, time.Now().UnixNano())
@@ -65,12 +65,12 @@ func TestConcurrentCreateVersionIntegration(t *testing.T) {
 			// Ensure at least one tenant exists before the concurrent run
 			setupConn, err := db.New(newIntegrationTestContext(), cfg)
 			assert.Nil(t, err)
-			tenants, err := setupConn.GetTenants()
+			tenants, err := setupConn.GetTenants(context.Background())
 			assert.Nil(t, err)
 			if len(tenants) == 0 {
-				_, _, err = setupConn.CreateTenant(fmt.Sprintf("lock_tenant_%d", time.Now().UnixNano()), "setup-tenant", types.ActionSync, []types.Migration{}, false)
+				_, _, err = setupConn.CreateTenant(context.Background(), fmt.Sprintf("lock_tenant_%d", time.Now().UnixNano()), "setup-tenant", types.ActionSync, []types.Migration{}, false)
 				assert.Nil(t, err)
-				tenants, err = setupConn.GetTenants()
+				tenants, err = setupConn.GetTenants(context.Background())
 				assert.Nil(t, err)
 			}
 			setupConn.Dispose()
@@ -158,7 +158,7 @@ func TestConcurrentCreateVersionIntegration(t *testing.T) {
 					defer c.Dispose()
 
 					<-startGate
-					res, err := c.CreateVersion(fmt.Sprintf("concurrent-%s-%d-%d", database, ts, workerIdx), types.ActionApply, false)
+					res, err := c.CreateVersion(context.Background(), fmt.Sprintf("concurrent-%s-%d-%d", database, ts, workerIdx), types.ActionApply, false)
 					if err != nil {
 						mu.Lock()
 						errs = append(errs, err)
@@ -183,7 +183,7 @@ func TestConcurrentCreateVersionIntegration(t *testing.T) {
 			verifyConn, err := db.New(newIntegrationTestContext(), cfg)
 			assert.Nil(t, err)
 			defer verifyConn.Dispose()
-			applied, err := verifyConn.GetAppliedMigrations()
+			applied, err := verifyConn.GetAppliedMigrations(context.Background())
 			assert.Nil(t, err)
 
 			singleCount := 0
@@ -224,15 +224,15 @@ func TestLockReleasedOnPanicIntegration(t *testing.T) {
 			defer c.Dispose()
 
 			assert.PanicsWithValue(t, "simulated loader panic while holding lock", func() {
-				_, _ = c.CreateVersion("panic-version", types.ActionApply, false)
+				_, _ = c.CreateVersion(context.Background(), "panic-version", types.ActionApply, false)
 			})
 
 			// A fresh connector must immediately be able to acquire the lock, proving release on panic
 			conn, err := db.New(newIntegrationTestContext(), cfg)
 			assert.Nil(t, err)
 			defer conn.Dispose()
-			assert.Nil(t, conn.AcquireLock())
-			assert.Nil(t, conn.ReleaseLock())
+			assert.Nil(t, conn.AcquireLock(context.Background()))
+			assert.Nil(t, conn.ReleaseLock(context.Background()))
 		})
 	}
 }

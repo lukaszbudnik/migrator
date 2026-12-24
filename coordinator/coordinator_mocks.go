@@ -18,7 +18,7 @@ import (
 type mockedDiskLoader struct {
 }
 
-func (m *mockedDiskLoader) GetSourceMigrations() ([]types.Migration, error) {
+func (m *mockedDiskLoader) GetSourceMigrations(context.Context) ([]types.Migration, error) {
 	// 5 migrations in total
 	// 4 migrations with type MigrationTypeSingleMigration
 	// 3 migrations with sourceDir source and type MigrationTypeSingleMigration
@@ -33,7 +33,7 @@ func (m *mockedDiskLoader) GetSourceMigrations() ([]types.Migration, error) {
 	return []types.Migration{m1, m2, m3, m4, m5}, nil
 }
 
-func (m *mockedDiskLoader) HealthCheck() error {
+func (m *mockedDiskLoader) HealthCheck(context.Context) error {
 	return nil
 }
 
@@ -45,7 +45,7 @@ type mockedDiskLoaderHealthCheckError struct {
 	mockedDiskLoader
 }
 
-func (m *mockedDiskLoaderHealthCheckError) HealthCheck() error {
+func (m *mockedDiskLoaderHealthCheckError) HealthCheck(context.Context) error {
 	return errors.New("trouble maker")
 }
 
@@ -55,9 +55,11 @@ func newMockedDiskLoaderHealthCheckError(_ context.Context, _ *config.Config) lo
 
 type mockedNotifier struct {
 	returnError bool
+	calls       int
 }
 
-func (m *mockedNotifier) Notify(summary *types.Summary) (string, error) {
+func (m *mockedNotifier) Notify(_ context.Context, _ *types.Summary) (string, error) {
+	m.calls++
 	if m.returnError {
 		return "", errors.New("algo salió terriblemente mal")
 	}
@@ -75,12 +77,12 @@ func newErrorMockedNotifier(_ context.Context, _ *config.Config) notifications.N
 type mockedBrokenCheckSumDiskLoader struct {
 }
 
-func (m *mockedBrokenCheckSumDiskLoader) GetSourceMigrations() ([]types.Migration, error) {
+func (m *mockedBrokenCheckSumDiskLoader) GetSourceMigrations(context.Context) ([]types.Migration, error) {
 	m1 := types.Migration{Name: "201602220000.sql", SourceDir: "source", File: "source/201602220000.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "select abc", CheckSum: "xxx"}
 	return []types.Migration{m1}, nil
 }
 
-func (m *mockedBrokenCheckSumDiskLoader) HealthCheck() error {
+func (m *mockedBrokenCheckSumDiskLoader) HealthCheck(context.Context) error {
 	return nil
 }
 
@@ -91,13 +93,13 @@ func newBrokenCheckSumMockedDiskLoader(_ context.Context, _ *config.Config) load
 type mockedDifferentScriptCheckSumMockedDiskLoader struct {
 }
 
-func (m *mockedDifferentScriptCheckSumMockedDiskLoader) GetSourceMigrations() ([]types.Migration, error) {
+func (m *mockedDifferentScriptCheckSumMockedDiskLoader) GetSourceMigrations(context.Context) ([]types.Migration, error) {
 	m1 := types.Migration{Name: "201602220000.sql", SourceDir: "source", File: "source/201602220000.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "select abc"}
 	m2 := types.Migration{Name: "recreate-indexes.sql", SourceDir: "tenants-scripts", File: "tenants-scripts/recreate-indexes.sql", MigrationType: types.MigrationTypeTenantScript, Contents: "select abc", CheckSum: "sha256-1"}
 	return []types.Migration{m1, m2}, nil
 }
 
-func (m *mockedDifferentScriptCheckSumMockedDiskLoader) HealthCheck() error {
+func (m *mockedDifferentScriptCheckSumMockedDiskLoader) HealthCheck(context.Context) error {
 	return nil
 }
 
@@ -111,65 +113,65 @@ type mockedConnector struct {
 func (m *mockedConnector) Dispose() {
 }
 
-func (m *mockedConnector) AcquireLock() error {
+func (m *mockedConnector) AcquireLock(context.Context) error {
 	return nil
 }
 
-func (m *mockedConnector) ReleaseLock() error {
+func (m *mockedConnector) ReleaseLock(context.Context) error {
 	return nil
 }
 
-func (m *mockedConnector) CreateTenant(string, string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version, error) {
+func (m *mockedConnector) CreateTenant(context.Context, string, string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version, error) {
 	return &types.Summary{}, &types.Version{}, nil
 }
 
-func (m *mockedConnector) CreateVersion(string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version, error) {
+func (m *mockedConnector) CreateVersion(context.Context, string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version, error) {
 	return &types.Summary{}, &types.Version{}, nil
 }
 
-func (m *mockedConnector) CreateVersionWithPlan(string, types.Action, []types.PlannedMigration, int32, bool) (*types.Summary, *types.Version, error) {
+func (m *mockedConnector) CreateVersionWithPlan(context.Context, string, types.Action, []types.PlannedMigration, int32, bool) (*types.Summary, *types.Version, error) {
 	return &types.Summary{}, &types.Version{}, nil
 }
 
-func (m *mockedConnector) GetTenants() ([]types.Tenant, error) {
+func (m *mockedConnector) GetTenants(context.Context) ([]types.Tenant, error) {
 	a := types.Tenant{Name: "a"}
 	b := types.Tenant{Name: "b"}
 	c := types.Tenant{Name: "c"}
 	return []types.Tenant{a, b, c}, nil
 }
 
-func (m *mockedConnector) GetVersions() ([]types.Version, error) {
+func (m *mockedConnector) GetVersions(context.Context) ([]types.Version, error) {
 	a := types.Version{ID: 12, Name: "a", Created: graphql.Time{Time: time.Now().AddDate(0, 0, -2)}}
 	b := types.Version{ID: 121, Name: "bb", Created: graphql.Time{Time: time.Now().AddDate(0, 0, -1)}}
 	c := types.Version{ID: 122, Name: "ccc", Created: graphql.Time{Time: time.Now()}}
 	return []types.Version{a, b, c}, nil
 }
 
-func (m *mockedConnector) GetVersionsByFile(file string) ([]types.Version, error) {
+func (m *mockedConnector) GetVersionsByFile(context.Context, string) ([]types.Version, error) {
 	a := types.Version{ID: 12, Name: "a", Created: graphql.Time{Time: time.Now().AddDate(0, 0, -2)}}
 	return []types.Version{a}, nil
 }
 
-func (m *mockedConnector) GetVersionByID(ID int32) (*types.Version, error) {
+func (m *mockedConnector) GetVersionByID(_ context.Context, ID int32) (*types.Version, error) {
 	a := types.Version{ID: ID, Name: "a", Created: graphql.Time{Time: time.Now().AddDate(0, 0, -2)}}
 	return &a, nil
 }
 
-func (m *mockedConnector) GetAppliedMigrations() ([]types.DBMigration, error) {
+func (m *mockedConnector) GetAppliedMigrations(context.Context) ([]types.DBMigration, error) {
 	m1 := types.Migration{Name: "201602220000.sql", SourceDir: "source", File: "source/201602220000.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "select abc"}
 	d1 := time.Date(2016, 02, 22, 16, 41, 1, 123, time.UTC)
 	ms := []types.DBMigration{{Migration: m1, Schema: "source", Created: graphql.Time{Time: d1}}}
 	return ms, nil
 }
 
-func (m *mockedConnector) GetDBMigrationByID(ID int32) (*types.DBMigration, error) {
+func (m *mockedConnector) GetDBMigrationByID(_ context.Context, ID int32) (*types.DBMigration, error) {
 	mdef := types.Migration{Name: "201602220000.sql", SourceDir: "source", File: "source/201602220000.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "select abc"}
 	date := time.Date(2016, 02, 22, 16, 41, 1, 123, time.UTC)
 	db := types.DBMigration{Migration: mdef, ID: ID, Schema: "source", Created: graphql.Time{Time: date}}
 	return &db, nil
 }
 
-func (m *mockedConnector) HealthCheck() error {
+func (m *mockedConnector) HealthCheck(context.Context) error {
 	return nil
 }
 
@@ -181,7 +183,7 @@ type mockedConnectorHealthCheckError struct {
 	mockedConnector
 }
 
-func (m *mockedConnectorHealthCheckError) HealthCheck() error {
+func (m *mockedConnectorHealthCheckError) HealthCheck(context.Context) error {
 	return errors.New("trouble maker")
 }
 
@@ -193,7 +195,7 @@ type mockedDifferentScriptCheckSumMockedConnector struct {
 	mockedConnector
 }
 
-func (m *mockedDifferentScriptCheckSumMockedConnector) GetAppliedMigrations() ([]types.DBMigration, error) {
+func (m *mockedDifferentScriptCheckSumMockedConnector) GetAppliedMigrations(context.Context) ([]types.DBMigration, error) {
 	m1 := types.Migration{Name: "201602220000.sql", SourceDir: "source", File: "source/201602220000.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "select abc"}
 	d1 := time.Date(2016, 02, 22, 16, 41, 1, 123, time.UTC)
 	m2 := types.Migration{Name: "recreate-indexes.sql", SourceDir: "tenants-scripts", File: "tenants-scripts/recreate-indexes.sql", MigrationType: types.MigrationTypeTenantScript, Contents: "select abc", CheckSum: "sha256-2"}

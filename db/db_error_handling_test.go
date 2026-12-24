@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -28,11 +29,11 @@ func TestInitCannotBeginTransactionError(t *testing.T) {
 
 	config := &config.Config{}
 	config.Driver = "sqlmock"
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: nil, db: db, initialised: false}
+	connector := baseConnector{config: config, dialect: nil, db: db, initialised: false}
 
 	mock.ExpectBegin().WillReturnError(errors.New("trouble maker"))
 
-	initErr := connector.init()
+	_, initErr := connector.init(context.Background())
 
 	assert.NotNil(t, initErr)
 	assert.Contains(t, initErr.Error(), "could not start DB transaction: trouble maker")
@@ -50,7 +51,7 @@ func TestInitCannotCreateMigratorSchema(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: false}
 
 	expectInitSlowPathLock(mock)
 	mock.ExpectBegin()
@@ -59,7 +60,7 @@ func TestInitCannotCreateMigratorSchema(t *testing.T) {
 	mock.ExpectRollback()
 	expectInitSlowPathUnlock(mock)
 
-	initErr := connector.init()
+	_, initErr := connector.init(context.Background())
 
 	assert.NotNil(t, initErr)
 	assert.Contains(t, initErr.Error(), "could not create migrator schema: trouble maker")
@@ -78,7 +79,7 @@ func TestInitCannotCreateMigratorMigrationsTable(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: false}
 
 	expectInitSlowPathLock(mock)
 	mock.ExpectBegin()
@@ -88,7 +89,7 @@ func TestInitCannotCreateMigratorMigrationsTable(t *testing.T) {
 	mock.ExpectRollback()
 	expectInitSlowPathUnlock(mock)
 
-	initErr := connector.init()
+	_, initErr := connector.init(context.Background())
 
 	assert.NotNil(t, initErr)
 	assert.Contains(t, initErr.Error(), "could not create migrations table: trouble maker")
@@ -107,7 +108,7 @@ func TestInitCannotCreateMigratorVersionsTable(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: false}
 
 	expectInitSlowPathLock(mock)
 	mock.ExpectBegin()
@@ -119,7 +120,7 @@ func TestInitCannotCreateMigratorVersionsTable(t *testing.T) {
 	mock.ExpectRollback()
 	expectInitSlowPathUnlock(mock)
 
-	initErr := connector.init()
+	_, initErr := connector.init(context.Background())
 
 	assert.NotNil(t, initErr)
 	assert.Contains(t, initErr.Error(), "could not create versions table: trouble maker")
@@ -138,7 +139,7 @@ func TestInitCannotCreateMigratorTenantsTable(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: false}
 
 	expectInitSlowPathLock(mock)
 	mock.ExpectBegin()
@@ -151,7 +152,7 @@ func TestInitCannotCreateMigratorTenantsTable(t *testing.T) {
 	mock.ExpectRollback()
 	expectInitSlowPathUnlock(mock)
 
-	initErr := connector.init()
+	_, initErr := connector.init(context.Background())
 
 	assert.NotNil(t, initErr)
 	assert.Contains(t, initErr.Error(), "could not create default tenants table: trouble maker")
@@ -170,7 +171,7 @@ func TestInitCannotCommitTransaction(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: false}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: false}
 
 	expectInitSlowPathLock(mock)
 	mock.ExpectBegin()
@@ -183,7 +184,7 @@ func TestInitCannotCommitTransaction(t *testing.T) {
 	mock.ExpectCommit().WillReturnError(errors.New("trouble maker"))
 	expectInitSlowPathUnlock(mock)
 
-	initErr := connector.init()
+	_, initErr := connector.init(context.Background())
 
 	assert.NotNil(t, initErr)
 	assert.Contains(t, initErr.Error(), "could not commit transaction: trouble maker")
@@ -201,12 +202,13 @@ func TestInitFastPathSkipsLockAndTxWhenMetadataReady(t *testing.T) {
 	cfg := &config.Config{Driver: "postgres"}
 	d, err := newDialect(cfg)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: false}
+	connector := baseConnector{config: cfg, dialect: d, db: sqlDB, initialised: false}
 
 	// All 3 metadata tables + 3 status/error columns already exist -> no lock, no transaction, no DDL
 	mock.ExpectQuery("select .*information_schema.tables").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(6))
 
-	assert.Nil(t, connector.init())
+	_, initErr := connector.init(context.Background())
+	assert.Nil(t, initErr)
 	assert.True(t, connector.initialised)
 	assert.Nil(t, mock.ExpectationsWereMet())
 }
@@ -218,7 +220,7 @@ func TestInitDoubleCheckSkipsDDLAfterLockAcquired(t *testing.T) {
 	cfg := &config.Config{Driver: "postgres"}
 	d, err := newDialect(cfg)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: false}
+	connector := baseConnector{config: cfg, dialect: d, db: sqlDB, initialised: false}
 
 	// First check returns 0; another replica finishes while we wait for lock; second check returns 6
 	mock.ExpectQuery("select .*information_schema.tables").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
@@ -226,7 +228,8 @@ func TestInitDoubleCheckSkipsDDLAfterLockAcquired(t *testing.T) {
 	mock.ExpectQuery("select .*information_schema.tables").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(6))
 	expectInitSlowPathUnlock(mock)
 
-	assert.Nil(t, connector.init())
+	_, initErr := connector.init(context.Background())
+	assert.Nil(t, initErr)
 	assert.True(t, connector.initialised)
 	assert.Nil(t, mock.ExpectationsWereMet())
 }
@@ -242,11 +245,11 @@ func TestInitUsesAlreadyHeldLockAndSkipsTenantsTableWithCustomTenantSelect(t *te
 	}
 	d, err := newDialect(cfg)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: false}
+	connector := baseConnector{config: cfg, dialect: d, db: sqlDB, initialised: false}
 
 	// Acquire lock first (as coordinator does before CreateVersion)
 	mock.ExpectQuery(`select pg_try_advisory_lock\(\$1\)`).WithArgs(migratorAdvisoryLockID).WillReturnRows(sqlmock.NewRows([]string{"pg_try_advisory_lock"}).AddRow(true))
-	assert.Nil(t, connector.AcquireLock())
+	assert.Nil(t, connector.AcquireLock(context.Background()))
 
 	// init() sees lock already held -> does NOT re-acquire or release lock, and does NOT create migrator_tenants
 	mock.ExpectQuery("select .*information_schema.tables").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
@@ -257,12 +260,13 @@ func TestInitUsesAlreadyHeldLockAndSkipsTenantsTableWithCustomTenantSelect(t *te
 	mock.ExpectExec("alter table").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 
-	assert.Nil(t, connector.init())
+	_, initErr := connector.init(context.Background())
+	assert.Nil(t, initErr)
 	assert.True(t, connector.initialised)
 	assert.True(t, connector.hasLock(), "caller's lock must remain held after init()")
 
 	mock.ExpectQuery(`select pg_advisory_unlock\(\$1\)`).WithArgs(migratorAdvisoryLockID).WillReturnRows(sqlmock.NewRows([]string{"pg_advisory_unlock"}).AddRow(true))
-	assert.Nil(t, connector.ReleaseLock())
+	assert.Nil(t, connector.ReleaseLock(context.Background()))
 	assert.Nil(t, mock.ExpectationsWereMet())
 }
 
@@ -274,12 +278,12 @@ func TestGetTenantsError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectQuery("select").WillReturnError(errors.New("trouble maker"))
 
-	tenants, err := connector.GetTenants()
+	tenants, err := connector.GetTenants(context.Background())
 	assert.Nil(t, tenants)
 	assert.EqualError(t, err, "could not query tenants: trouble maker")
 
@@ -296,12 +300,12 @@ func TestGetAppliedMigrationsError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectQuery("select").WillReturnError(errors.New("trouble maker"))
 
-	applied, err := connector.GetAppliedMigrations()
+	applied, err := connector.GetAppliedMigrations(context.Background())
 	assert.Nil(t, applied)
 	assert.EqualError(t, err, "could not query DB migrations: trouble maker")
 
@@ -318,7 +322,7 @@ func TestCreateVersionTransactionBeginError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	rows := sqlmock.NewRows([]string{"name"}).AddRow("tenantname")
 	mock.ExpectQuery("select").WillReturnRows(rows)
@@ -328,7 +332,7 @@ func TestCreateVersionTransactionBeginError(t *testing.T) {
 	tenant1 := types.Migration{Name: fmt.Sprintf("%v.sql", t1), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", t1), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
 	migrationsToApply := []types.Migration{tenant1}
 
-	_, _, err = connector.CreateVersion("commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateVersion(context.Background(), "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.EqualError(t, err, "could not start transaction: trouble maker tx.Begin()")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -344,7 +348,7 @@ func TestCreateVersionInsertVersionPreparedStatementError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	tenants := sqlmock.NewRows([]string{"name"}).AddRow("tenantname")
 	mock.ExpectQuery("select").WillReturnRows(tenants)
@@ -356,7 +360,7 @@ func TestCreateVersionInsertVersionPreparedStatementError(t *testing.T) {
 	tenant1 := types.Migration{Name: fmt.Sprintf("%v.sql", t1), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", t1), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
 	migrationsToApply := []types.Migration{tenant1}
 
-	_, _, err = connector.CreateVersion("commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateVersion(context.Background(), "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.EqualError(t, err, "could not create prepared statement for version: trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -372,7 +376,7 @@ func TestCreateVersionInsertMigrationPreparedStatementError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	tenants := sqlmock.NewRows([]string{"name"}).AddRow("tenantname")
 	mock.ExpectQuery("select").WillReturnRows(tenants)
@@ -388,7 +392,7 @@ func TestCreateVersionInsertMigrationPreparedStatementError(t *testing.T) {
 	tenant1 := types.Migration{Name: fmt.Sprintf("%v.sql", t1), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", t1), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
 	migrationsToApply := []types.Migration{tenant1}
 
-	_, _, err = connector.CreateVersion("commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateVersion(context.Background(), "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.EqualError(t, err, "could not create prepared statement for migration: trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -404,7 +408,7 @@ func TestCreateVersionMigrationSQLError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	t1 := time.Now().UnixNano()
 	tenant1 := types.Migration{Name: fmt.Sprintf("%v.sql", t1), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", t1), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -424,7 +428,7 @@ func TestCreateVersionMigrationSQLError(t *testing.T) {
 	mock.ExpectQuery("insert into migrator.migrator_versions").WithArgs("commit-sha", "failed").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(99))
 	mock.ExpectExec("insert into migrator.migrator_migrations").WithArgs(tenant1.Name, tenant1.SourceDir, tenant1.File, tenant1.MigrationType, "tenantname", tenant1.Contents, tenant1.CheckSum, 99, "failed", "trouble maker").WillReturnResult(sqlmock.NewResult(1, 1))
 
-	_, _, err = connector.CreateVersion("commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateVersion(context.Background(), "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.EqualError(t, err, fmt.Sprintf("SQL migration %v failed with error: trouble maker", tenant1.File))
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -440,7 +444,7 @@ func TestCreateVersionInsertMigrationError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	time := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", time), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", time), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -460,7 +464,7 @@ func TestCreateVersionInsertMigrationError(t *testing.T) {
 	txInsertMigration.ExpectExec().WithArgs(m.Name, m.SourceDir, m.File, m.MigrationType, tenant, m.Contents, m.CheckSum, 0, "applied", "").WillReturnError(errors.New("trouble maker"))
 	mock.ExpectRollback()
 
-	_, _, err = connector.CreateVersion("commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateVersion(context.Background(), "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.EqualError(t, err, "failed to add migration entry: trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -476,7 +480,7 @@ func TestCreateVersionGetVersionError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", tn), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", tn), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -499,7 +503,7 @@ func TestCreateVersionGetVersionError(t *testing.T) {
 
 	mock.ExpectRollback()
 
-	_, _, err = connector.CreateVersion("commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateVersion(context.Background(), "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.EqualError(t, err, "could not query versions: get version trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -515,7 +519,7 @@ func TestCreateVersionVersionNotFound(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", tn), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", tn), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -539,7 +543,7 @@ func TestCreateVersionVersionNotFound(t *testing.T) {
 
 	mock.ExpectRollback()
 
-	_, _, err = connector.CreateVersion("commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateVersion(context.Background(), "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.ErrorIs(t, err, types.ErrNotFound)
 	assert.EqualError(t, err, "not found: version ID 0")
 
@@ -556,7 +560,7 @@ func TestCreateVersionMigrationsCommitError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", tn), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", tn), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -579,7 +583,7 @@ func TestCreateVersionMigrationsCommitError(t *testing.T) {
 	mock.ExpectQuery("select").WillReturnRows(rows)
 	mock.ExpectCommit().WillReturnError(errors.New("tx trouble maker"))
 
-	_, _, err = connector.CreateVersion("commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateVersion(context.Background(), "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.EqualError(t, err, "could not commit transaction: tx trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -595,7 +599,7 @@ func TestCreateTenantTransactionBeginError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	mock.ExpectBegin().WillReturnError(errors.New("trouble maker tx.Begin()"))
 
@@ -603,7 +607,7 @@ func TestCreateTenantTransactionBeginError(t *testing.T) {
 	tenant1 := types.Migration{Name: fmt.Sprintf("%v.sql", t1), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", t1), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
 	migrationsToApply := []types.Migration{tenant1}
 
-	_, _, err = connector.CreateTenant("newtenant", "commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateTenant(context.Background(), "newtenant", "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.EqualError(t, err, "could not start transaction: trouble maker tx.Begin()")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -619,7 +623,7 @@ func TestCreateTenantCreateSchemaError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	mock.ExpectBegin()
 	mock.ExpectExec("create schema").WillReturnError(errors.New("trouble maker"))
@@ -629,7 +633,7 @@ func TestCreateTenantCreateSchemaError(t *testing.T) {
 	tenant1 := types.Migration{Name: fmt.Sprintf("%v.sql", t1), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", t1), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
 	migrationsToApply := []types.Migration{tenant1}
 
-	_, _, err = connector.CreateTenant("newtenant", "commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateTenant(context.Background(), "newtenant", "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.EqualError(t, err, "create schema failed: trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -645,7 +649,7 @@ func TestCreateTenantInsertTenantPreparedStatementError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	mock.ExpectBegin()
 	mock.ExpectExec("create schema").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -656,7 +660,7 @@ func TestCreateTenantInsertTenantPreparedStatementError(t *testing.T) {
 	tenant1 := types.Migration{Name: fmt.Sprintf("%v.sql", t1), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", t1), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
 	migrationsToApply := []types.Migration{tenant1}
 
-	_, _, err = connector.CreateTenant("newtenant", "commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateTenant(context.Background(), "newtenant", "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.EqualError(t, err, "could not create prepared statement: trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -672,7 +676,7 @@ func TestCreateTenantInsertTenantError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	tenant := "tenant"
 
@@ -686,7 +690,7 @@ func TestCreateTenantInsertTenantError(t *testing.T) {
 	m1 := types.Migration{Name: fmt.Sprintf("%v.sql", t1), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", t1), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
 	migrationsToApply := []types.Migration{m1}
 
-	_, _, err = connector.CreateTenant(tenant, "commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateTenant(context.Background(), tenant, "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.EqualError(t, err, "failed to add tenant entry: trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -702,7 +706,7 @@ func TestCreateTenantCommitError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	tn := time.Now().UnixNano()
 	m := types.Migration{Name: fmt.Sprintf("%v.sql", tn), SourceDir: "tenants", File: fmt.Sprintf("tenants/%v.sql", tn), MigrationType: types.MigrationTypeTenantMigration, Contents: "insert into {schema}.settings values (456, '456') "}
@@ -727,7 +731,7 @@ func TestCreateTenantCommitError(t *testing.T) {
 	mock.ExpectQuery("select").WillReturnRows(rows)
 	mock.ExpectCommit().WillReturnError(errors.New("tx trouble maker"))
 
-	_, _, err = connector.CreateTenant(tenant, "commit-sha", types.ActionApply, migrationsToApply, false)
+	_, _, err = connector.CreateTenant(context.Background(), tenant, "commit-sha", types.ActionApply, migrationsToApply, false)
 	assert.EqualError(t, err, "could not commit transaction: tx trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -743,12 +747,12 @@ func TestGetVersionsError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectQuery("select").WillReturnError(errors.New("trouble maker"))
 
-	_, err = connector.GetVersions()
+	_, err = connector.GetVersions(context.Background())
 	assert.EqualError(t, err, "could not query versions: trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -764,12 +768,12 @@ func TestGetVersionsByFileError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectQuery("select").WillReturnError(errors.New("trouble maker"))
 
-	_, err = connector.GetVersionsByFile("file")
+	_, err = connector.GetVersionsByFile(context.Background(), "file")
 	assert.EqualError(t, err, "could not query versions: trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -785,12 +789,12 @@ func TestGetVersionsByIDError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectQuery("select").WillReturnError(errors.New("trouble maker"))
 
-	_, err = connector.GetVersionByID(0)
+	_, err = connector.GetVersionByID(context.Background(), 0)
 	assert.EqualError(t, err, "could not query versions: trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -806,12 +810,12 @@ func TestGetDBMigrationByIDError(t *testing.T) {
 	config.Driver = "postgres"
 	dialect, err := newDialect(config)
 	assert.Nil(t, err)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: db, initialised: true}
+	connector := baseConnector{config: config, dialect: dialect, db: db, initialised: true}
 
 	// don't have to provide full SQL here - patterns at work
 	mock.ExpectQuery("select").WillReturnError(errors.New("trouble maker"))
 
-	_, err = connector.GetDBMigrationByID(0)
+	_, err = connector.GetDBMigrationByID(context.Background(), 0)
 	assert.EqualError(t, err, "could not query DB migrations: trouble maker")
 
 	if err := mock.ExpectationsWereMet(); err != nil {

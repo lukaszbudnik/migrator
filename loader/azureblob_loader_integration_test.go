@@ -32,10 +32,10 @@ func TestAzureGetSourceMigrationsIntegration(t *testing.T) {
 	}
 
 	loader := &azureBlobLoader{
-		baseLoader:    baseLoader{context.TODO(), config},
+		baseLoader:    baseLoader{config: config},
 		clientFactory: &defaultAzureBlobClientFactory{},
 	}
-	migrations, err := loader.GetSourceMigrations()
+	migrations, err := loader.GetSourceMigrations(context.Background())
 	assert.NoError(t, err)
 
 	assert.Len(t, migrations, 12)
@@ -72,10 +72,10 @@ func TestAzureGetSourceMigrationsWithOptionalPrefixIntegration(t *testing.T) {
 	}
 
 	loader := &azureBlobLoader{
-		baseLoader:    baseLoader{context.TODO(), config},
+		baseLoader:    baseLoader{config: config},
 		clientFactory: &defaultAzureBlobClientFactory{},
 	}
-	migrations, err := loader.GetSourceMigrations()
+	migrations, err := loader.GetSourceMigrations(context.Background())
 	assert.NoError(t, err)
 
 	assert.Len(t, migrations, 12)
@@ -112,9 +112,9 @@ func TestAzureHealthCheckIntegration(t *testing.T) {
 	}
 
 	loader := &azureBlobLoader{
-		baseLoader:    baseLoader{context.TODO(), config},
+		baseLoader:    baseLoader{config: config},
 		clientFactory: &defaultAzureBlobClientFactory{},
 	}
-	err := loader.HealthCheck()
+	err := loader.HealthCheck(context.Background())
 	assert.Nil(t, err)
 }

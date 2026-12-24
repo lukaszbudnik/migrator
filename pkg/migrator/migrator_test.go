@@ -2,8 +2,11 @@ package migrator_test
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/lukaszbudnik/migrator/config"
 	"github.com/lukaszbudnik/migrator/db"
@@ -15,7 +18,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type ctxKey string
+
 type memConnector struct {
+	mu           sync.Mutex
 	tenants      []types.Tenant
 	applied      []types.DBMigration
 	versions     []types.Version
@@ -28,13 +34,31 @@ type memConnector struct {
 	lastDryRun   bool
 	lastPlan     []types.PlannedMigration
 	createCalled int
+	lastCtxVal   any
+	onApply      func(context.Context)
+	onGetTenants func(context.Context)
 }
 
-func (c *memConnector) GetTenants() ([]types.Tenant, error) { return c.tenants, nil }
-func (c *memConnector) GetVersions() ([]types.Version, error) {
-	return c.versions, nil
+func (c *memConnector) GetTenants(ctx context.Context) ([]types.Tenant, error) {
+	c.mu.Lock()
+	c.lastCtxVal = ctx.Value(ctxKey("req"))
+	fn := c.onGetTenants
+	out := append([]types.Tenant(nil), c.tenants...)
+	c.mu.Unlock()
+	if fn != nil {
+		fn(ctx)
+	}
+	return out, nil
 }
-func (c *memConnector) GetVersionsByFile(file string) ([]types.Version, error) {
+func (c *memConnector) GetVersions(ctx context.Context) ([]types.Version, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastCtxVal = ctx.Value(ctxKey("req"))
+	return append([]types.Version(nil), c.versions...), nil
+}
+func (c *memConnector) GetVersionsByFile(ctx context.Context, file string) ([]types.Version, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	var out []types.Version
 	for _, v := range c.versions {
 		for _, m := range v.DBMigrations {
@@ -46,29 +70,46 @@ func (c *memConnector) GetVersionsByFile(file string) ([]types.Version, error) {
 	}
 	return out, nil
 }
-func (c *memConnector) GetVersionByID(id int32) (*types.Version, error) {
+func (c *memConnector) GetVersionByID(ctx context.Context, id int32) (*types.Version, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for i := range c.versions {
 		if c.versions[i].ID == id {
-			return &c.versions[i], nil
+			v := c.versions[i]
+			return &v, nil
 		}
 	}
 	return nil, migrator.ErrNotFound
 }
-func (c *memConnector) GetDBMigrationByID(id int32) (*types.DBMigration, error) {
+func (c *memConnector) GetDBMigrationByID(ctx context.Context, id int32) (*types.DBMigration, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for i := range c.applied {
 		if c.applied[i].ID == id {
-			return &c.applied[i], nil
+			m := c.applied[i]
+			return &m, nil
 		}
 	}
 	return nil, migrator.ErrNotFound
 }
-func (c *memConnector) GetAppliedMigrations() ([]types.DBMigration, error) {
-	return c.applied, nil
+func (c *memConnector) GetAppliedMigrations(ctx context.Context) ([]types.DBMigration, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]types.DBMigration(nil), c.applied...), nil
 }
-func (c *memConnector) CreateVersion(string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version, error) {
+func (c *memConnector) CreateVersion(context.Context, string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version, error) {
 	return &types.Summary{}, &types.Version{}, nil
 }
-func (c *memConnector) CreateVersionWithPlan(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error) {
+func (c *memConnector) CreateVersionWithPlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error) {
+	c.mu.Lock()
+	fn := c.onApply
+	c.lastCtxVal = ctx.Value(ctxKey("req"))
+	c.mu.Unlock()
+	if fn != nil {
+		fn(ctx)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.createCalled++
 	c.lastAction = action
 	c.lastDryRun = dryRun
@@ -106,20 +147,35 @@ func (c *memConnector) CreateVersionWithPlan(versionName string, action types.Ac
 		MigrationsGrandTotal: total,
 	}, &ver, nil
 }
-func (c *memConnector) CreateTenant(tenant, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error) {
+func (c *memConnector) CreateTenant(ctx context.Context, tenant, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error) {
+	c.mu.Lock()
 	if !dryRun {
 		c.tenants = append(c.tenants, types.Tenant{Name: tenant})
 	}
+	c.mu.Unlock()
 	plan := make([]types.PlannedMigration, 0, len(migrations))
 	for _, m := range migrations {
 		plan = append(plan, types.PlannedMigration{Migration: m, Schemas: []string{tenant}})
 	}
-	return c.CreateVersionWithPlan(versionName, action, plan, 1, dryRun)
+	return c.CreateVersionWithPlan(ctx, versionName, action, plan, 1, dryRun)
 }
-func (c *memConnector) AcquireLock() error { return c.lockErr }
-func (c *memConnector) ReleaseLock() error { return nil }
-func (c *memConnector) HealthCheck() error { return c.healthErr }
-func (c *memConnector) Dispose()           { c.disposed++ }
+func (c *memConnector) AcquireLock(context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lockErr
+}
+func (c *memConnector) ReleaseLock(context.Context) error { return nil }
+func (c *memConnector) HealthCheck(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastCtxVal = ctx.Value(ctxKey("req"))
+	return c.healthErr
+}
+func (c *memConnector) Dispose() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.disposed++
+}
 
 func newTestMigrator(t *testing.T, fsys fstest.MapFS, conn *memConnector, extraOpts ...migrator.Option) *migrator.Migrator {
 	t.Helper()
@@ -131,7 +187,7 @@ func newTestMigrator(t *testing.T, fsys fstest.MapFS, conn *memConnector, extraO
 	}
 	opts := append([]migrator.Option{
 		migrator.WithFS(fsys),
-		migrator.WithConnectorFactory(func(context.Context, *config.Config) (db.Connector, error) {
+		migrator.WithConnectorFactoryForTest(func(context.Context, *config.Config) (db.Connector, error) {
 			return conn, nil
 		}),
 	}, extraOpts...)
@@ -144,8 +200,29 @@ func TestConfigValidationAndHelpers(t *testing.T) {
 	_, err := migrator.New(context.Background(), nil)
 	assert.ErrorIs(t, err, migrator.ErrInvalidConfig)
 
-	_, err = migrator.New(context.Background(), &migrator.Config{})
-	assert.ErrorIs(t, err, migrator.ErrInvalidConfig)
+	cases := []struct {
+		name string
+		cfg  migrator.Config
+		want string
+	}{
+		{name: "missing baseLocation", cfg: migrator.Config{Driver: "postgres", DataSource: "dsn", SingleMigrations: []string{"ref"}}, want: "baseLocation"},
+		{name: "missing driver", cfg: migrator.Config{BaseLocation: ".", DataSource: "dsn", SingleMigrations: []string{"ref"}}, want: "driver"},
+		{name: "missing dataSource", cfg: migrator.Config{BaseLocation: ".", Driver: "postgres", SingleMigrations: []string{"ref"}}, want: "dataSource"},
+		{name: "missing singleMigrations", cfg: migrator.Config{BaseLocation: ".", Driver: "postgres", DataSource: "dsn"}, want: "singleMigrations"},
+		{name: "invalid logLevel", cfg: migrator.Config{BaseLocation: ".", Driver: "postgres", DataSource: "dsn", SingleMigrations: []string{"ref"}, LogLevel: "TRACE"}, want: "logLevel"},
+		{name: "invalid lockTimeout", cfg: migrator.Config{BaseLocation: ".", Driver: "postgres", DataSource: "dsn", SingleMigrations: []string{"ref"}, LockTimeout: "-5s"}, want: "lockTimeout"},
+		{name: "invalid transactionMode", cfg: migrator.Config{BaseLocation: ".", Driver: "postgres", DataSource: "dsn", SingleMigrations: []string{"ref"}, TransactionMode: "bogus"}, want: "transactionMode"},
+		{name: "invalid onTenantFailure", cfg: migrator.Config{BaseLocation: ".", Driver: "postgres", DataSource: "dsn", SingleMigrations: []string{"ref"}, OnTenantFailure: "ignore"}, want: "onTenantFailure"},
+		{name: "negative tenantConcurrency", cfg: migrator.Config{BaseLocation: ".", Driver: "postgres", DataSource: "dsn", SingleMigrations: []string{"ref"}, TenantConcurrency: -1}, want: "tenantConcurrency"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgCopy := tc.cfg
+			_, err := migrator.New(context.Background(), &cfgCopy)
+			require.ErrorIs(t, err, migrator.ErrInvalidConfig)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
 
 	_, err = migrator.New(context.Background(), &migrator.Config{
 		Driver:           "postgres",
@@ -153,6 +230,28 @@ func TestConfigValidationAndHelpers(t *testing.T) {
 		SingleMigrations: []string{"ref"},
 	}, migrator.WithFS(nil))
 	assert.ErrorIs(t, err, migrator.ErrInvalidConfig)
+
+	// WithFS and custom loader factory cannot both be set
+	_, err = migrator.New(context.Background(), &migrator.Config{
+		Driver:           "postgres",
+		DataSource:       "postgres://unused",
+		SingleMigrations: []string{"ref"},
+	}, migrator.WithFS(fstest.MapFS{}), migrator.WithLoaderFactoryForTest(func(context.Context, *config.Config) loader.Loader {
+		return &staticTestLoader{}
+	}))
+	assert.ErrorIs(t, err, migrator.ErrInvalidConfig)
+
+	// Custom loader factory does NOT require BaseLocation
+	m, err := migrator.New(context.Background(), &migrator.Config{
+		Driver:           "postgres",
+		DataSource:       "postgres://unused",
+		SingleMigrations: []string{"ref"},
+	},
+		migrator.WithLoaderFactoryForTest(func(context.Context, *config.Config) loader.Loader { return &staticTestLoader{} }),
+		migrator.WithConnectorFactoryForTest(func(context.Context, *config.Config) (db.Connector, error) { return &memConnector{}, nil }),
+	)
+	require.NoError(t, err)
+	require.NoError(t, m.Close())
 
 	_, err = migrator.New(context.Background(), &migrator.Config{
 		BaseLocation:     ".",
@@ -199,20 +298,142 @@ func TestMigratorDefensiveConfigCopy(t *testing.T) {
 	}
 	fsys := fstest.MapFS{"ref/001.sql": {Data: []byte("select 1;")}}
 	conn := &memConnector{}
-	m, err := migrator.New(context.Background(), cfg, migrator.WithFS(fsys), migrator.WithConnectorFactory(func(context.Context, *config.Config) (db.Connector, error) {
+	m, err := migrator.New(context.Background(), cfg, migrator.WithFS(fsys), migrator.WithConnectorFactoryForTest(func(context.Context, *config.Config) (db.Connector, error) {
 		return conn, nil
 	}))
 	require.NoError(t, err)
 	defer func() { _ = m.Close() }()
 
-	// Mutate caller's config after construction
+	_, err = m.Apply(context.Background(), migrator.ApplyOptions{VersionName: "v1"})
+	require.NoError(t, err)
+
+	// Mutate caller's config after construction (both slice AND ValidateCheckSums pointer)
 	cfg.SingleMigrations[0] = "mutated"
 	validateTrue = false
+	fsys["ref/001.sql"] = &fstest.MapFile{Data: []byte("select 2;")}
 
 	src, err := m.SourceMigrations(context.Background(), nil)
 	require.NoError(t, err)
 	require.Len(t, src, 1)
 	assert.Equal(t, "ref/001.sql", src[0].File)
+
+	// Checksum validation MUST still be enabled despite mutating caller's validateTrue=false
+	_, err = m.Apply(context.Background(), migrator.ApplyOptions{VersionName: "v2"})
+	assert.ErrorIs(t, err, migrator.ErrChecksumMismatch)
+}
+
+func TestMigratorPerCallContextPropagationAndConstructorCtxIndependence(t *testing.T) {
+	initCtx, initCancel := context.WithCancel(context.Background())
+	fsys := fstest.MapFS{"ref/001.sql": {Data: []byte("select 1;")}}
+	conn := &memConnector{}
+	cfg := &migrator.Config{
+		Driver:           "postgres",
+		DataSource:       "postgres://unused",
+		SingleMigrations: []string{"ref"},
+	}
+	m, err := migrator.New(initCtx, cfg, migrator.WithFS(fsys), migrator.WithConnectorFactoryForTest(func(context.Context, *config.Config) (db.Connector, error) {
+		return conn, nil
+	}))
+	require.NoError(t, err)
+	defer func() { _ = m.Close() }()
+
+	// Cancel constructor context immediately; future calls must still succeed with their own ctx
+	initCancel()
+
+	reqCtx := context.WithValue(context.Background(), ctxKey("req"), "call-42")
+	_, err = m.Tenants(reqCtx)
+	require.NoError(t, err)
+	assert.Equal(t, "call-42", conn.lastCtxVal)
+
+	applyCtx := context.WithValue(context.Background(), ctxKey("req"), "apply-99")
+	_, err = m.Apply(applyCtx, migrator.ApplyOptions{VersionName: "v-ctx"})
+	require.NoError(t, err)
+	assert.Equal(t, "apply-99", conn.lastCtxVal)
+
+	hcCtx := context.WithValue(context.Background(), ctxKey("req"), "hc-7")
+	assert.Equal(t, migrator.HealthStatusUp, m.HealthCheck(hcCtx).Status)
+	assert.Equal(t, "hc-7", conn.lastCtxVal)
+}
+
+func TestMigratorConcurrentWritesSerializeAndRespectTimeout(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	conn := &memConnector{
+		onApply: func(context.Context) {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
+			<-release
+		},
+	}
+	cfg := &migrator.Config{
+		Driver:           "postgres",
+		DataSource:       "postgres://unused",
+		SingleMigrations: []string{"ref"},
+		LockTimeout:      "60ms",
+	}
+	fsys := fstest.MapFS{"ref/001.sql": {Data: []byte("select 1;")}}
+	m, err := migrator.New(context.Background(), cfg, migrator.WithFS(fsys), migrator.WithConnectorFactoryForTest(func(context.Context, *config.Config) (db.Connector, error) {
+		return conn, nil
+	}))
+	require.NoError(t, err)
+	defer func() { _ = m.Close() }()
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := m.Apply(context.Background(), migrator.ApplyOptions{VersionName: "w1"})
+		firstDone <- err
+	}()
+	<-entered
+
+	// Second writer times out with ErrLockTimeout (not ErrLockAlreadyHeld)
+	_, err = m.Apply(context.Background(), migrator.ApplyOptions{VersionName: "w2-timeout"})
+	assert.ErrorIs(t, err, migrator.ErrLockTimeout)
+
+	// Third writer aborts promptly when its per-call ctx is canceled
+	waitCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+	_, err = m.Apply(waitCtx, migrator.ApplyOptions{VersionName: "w3-cancel"})
+	assert.ErrorIs(t, err, context.Canceled)
+
+	// Unblock writer 1 and confirm writer 4 succeeds
+	close(release)
+	require.NoError(t, <-firstDone)
+	_, err = m.Apply(context.Background(), migrator.ApplyOptions{VersionName: "w4-ok"})
+	require.NoError(t, err)
+}
+
+func TestMigratorConcurrentCallsAndClose(t *testing.T) {
+	conn := &memConnector{tenants: []types.Tenant{{Name: "acme"}}}
+	fsys := fstest.MapFS{
+		"ref/001.sql":     {Data: []byte("select 1;")},
+		"tenants/002.sql": {Data: []byte("select 2;")},
+	}
+	m := newTestMigrator(t, fsys, conn)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ctx := context.Background()
+			_, _ = m.Tenants(ctx)
+			_, _ = m.Status(ctx, nil)
+			_, _ = m.Pending(ctx, nil)
+			_ = m.HealthCheck(ctx)
+			_, _ = m.Apply(ctx, migrator.ApplyOptions{VersionName: fmt.Sprintf("v-%d", id), DryRun: true})
+		}(i)
+	}
+	time.Sleep(5 * time.Millisecond)
+	require.NoError(t, m.Close())
+	wg.Wait()
+	require.NoError(t, m.Close())
+	assert.Equal(t, 1, conn.disposed)
 }
 
 func TestMigratorServiceLifecycleAndErrors(t *testing.T) {
@@ -245,11 +466,18 @@ func TestMigratorServiceLifecycleAndErrors(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, pending, 2)
 
-	// Apply
+	// Apply & ActionSync & unknown Action
+	_, err = m.Apply(ctx, migrator.ApplyOptions{VersionName: "bad-action", Action: migrator.Action(99)})
+	assert.ErrorIs(t, err, migrator.ErrInvalidAction)
+
 	res, err := m.Apply(ctx, migrator.ApplyOptions{VersionName: "v1"})
 	require.NoError(t, err)
 	require.NotNil(t, res.Version)
 	assert.Equal(t, int32(2), res.Summary.MigrationsGrandTotal)
+
+	syncRes, err := m.Apply(ctx, migrator.ApplyOptions{VersionName: "v-sync", Action: migrator.ActionSync})
+	require.NoError(t, err)
+	assert.Equal(t, migrator.VersionStatusCompleted, syncRes.Summary.Status)
 
 	// Tenants, Versions, VersionByID, DBMigrationByID
 	tenants, err := m.Tenants(ctx)
@@ -360,14 +588,17 @@ func (n *noopMetrics) IncrementGaugeValue(string, []string) error    { n.calls++
 
 type staticTestLoader struct{ migrations []migrator.Migration }
 
-func (l *staticTestLoader) GetSourceMigrations() ([]migrator.Migration, error) {
+func (l *staticTestLoader) GetSourceMigrations(context.Context) ([]migrator.Migration, error) {
 	return l.migrations, nil
 }
-func (l *staticTestLoader) HealthCheck() error { return nil }
+func (l *staticTestLoader) HealthCheck(context.Context) error { return nil }
 
 type recordingNotifier struct{ count int }
 
-func (n *recordingNotifier) Notify(*migrator.Summary) (string, error) { n.count++; return "ok", nil }
+func (n *recordingNotifier) Notify(context.Context, *migrator.Summary) (string, error) {
+	n.count++
+	return "ok", nil
+}
 
 func TestMigratorOptionsAndLockErrors(t *testing.T) {
 	ctx := context.Background()
@@ -394,9 +625,9 @@ func TestMigratorOptionsAndLockErrors(t *testing.T) {
 
 	m, err := migrator.New(ctx, cfg,
 		migrator.WithMetrics(met),
-		migrator.WithLoaderFactory(func(context.Context, *config.Config) loader.Loader { return ldr }),
-		migrator.WithNotifierFactory(func(context.Context, *config.Config) notifications.Notifier { return notifier }),
-		migrator.WithConnectorFactory(func(context.Context, *config.Config) (db.Connector, error) { return conn, nil }),
+		migrator.WithLoaderFactoryForTest(func(context.Context, *config.Config) loader.Loader { return ldr }),
+		migrator.WithNotifierFactoryForTest(func(context.Context, *config.Config) notifications.Notifier { return notifier }),
+		migrator.WithConnectorFactoryForTest(func(context.Context, *config.Config) (db.Connector, error) { return conn, nil }),
 	)
 	require.NoError(t, err)
 	defer func() { _ = m.Close() }()

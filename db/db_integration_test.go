@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -27,7 +28,7 @@ func TestGetTenants(t *testing.T) {
 			assert.Nil(t, err)
 			defer connector.Dispose()
 
-			tenants, err := connector.GetTenants()
+			tenants, err := connector.GetTenants(context.Background())
 			assert.Nil(t, err)
 
 			assert.True(t, len(tenants) >= 3)
@@ -51,11 +52,11 @@ func TestCreateVersion(t *testing.T) {
 			assert.Nil(t, err)
 			defer connector.Dispose()
 
-			tenants, err := connector.GetTenants()
+			tenants, err := connector.GetTenants(context.Background())
 			assert.Nil(t, err)
 			noOfTenants := len(tenants)
 
-			dbMigrationsBefore, err := connector.GetAppliedMigrations()
+			dbMigrationsBefore, err := connector.GetAppliedMigrations(context.Background())
 			assert.Nil(t, err)
 			lenBefore := len(dbMigrationsBefore)
 
@@ -88,7 +89,7 @@ func TestCreateVersion(t *testing.T) {
 
 			migrationsToApply := []types.Migration{public1, public2, public3, tenant1, tenant2, tenant3, public4, public5, tenant4}
 
-			results, version, err := connector.CreateVersion("commit-sha", types.ActionApply, migrationsToApply, false)
+			results, version, err := connector.CreateVersion(context.Background(), "commit-sha", types.ActionApply, migrationsToApply, false)
 			assert.Nil(t, err)
 
 			assert.NotNil(t, version)
@@ -106,7 +107,7 @@ func TestCreateVersion(t *testing.T) {
 			assert.Equal(t, int32(noOfTenants*1+2), results.ScriptsGrandTotal)
 			assert.Greater(t, results.Duration, float64(0))
 
-			dbMigrationsAfter, err := connector.GetAppliedMigrations()
+			dbMigrationsAfter, err := connector.GetAppliedMigrations(context.Background())
 			assert.Nil(t, err)
 			lenAfter := len(dbMigrationsAfter)
 
@@ -133,7 +134,7 @@ func TestCreateVersionEmptyMigrationArray(t *testing.T) {
 
 			migrationsToApply := []types.Migration{}
 
-			results, version, err := connector.CreateVersion("commit-sha", types.ActionApply, migrationsToApply, false)
+			results, version, err := connector.CreateVersion(context.Background(), "commit-sha", types.ActionApply, migrationsToApply, false)
 			assert.Nil(t, err)
 			// empty migrations slice - no version created
 			assert.Nil(t, version)
@@ -154,10 +155,10 @@ func TestGetTenantsSQLDefault(t *testing.T) {
 
 			dialect, err := newDialect(config)
 			assert.Nil(t, err)
-			connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
+			connector := baseConnector{config: config, dialect: dialect, db: nil, initialised: false}
 			defer connector.Dispose()
 
-			tenantSelectSQL := connector.getTenantSelectSQL()
+			tenantSelectSQL := connector.getTenantSelectSQL(context.Background())
 
 			assert.Equal(t, "select name from migrator.migrator_tenants", tenantSelectSQL)
 		})
@@ -189,7 +190,7 @@ func TestCreateTenant(t *testing.T) {
 
 			uniqueTenant := fmt.Sprintf("new_test_tenant_%v", time.Now().UnixNano())
 
-			results, version, err := connector.CreateTenant(uniqueTenant, "commit-sha", types.ActionApply, migrationsToApply, false)
+			results, version, err := connector.CreateTenant(context.Background(), uniqueTenant, "commit-sha", types.ActionApply, migrationsToApply, false)
 			assert.Nil(t, err)
 
 			assert.NotNil(t, version)
@@ -220,7 +221,7 @@ func TestGetVersions(t *testing.T) {
 			assert.Nil(t, err)
 			defer connector.Dispose()
 
-			versions, err := connector.GetVersions()
+			versions, err := connector.GetVersions(context.Background())
 			assert.Nil(t, err)
 
 			assert.True(t, len(versions) >= 2)
@@ -243,11 +244,11 @@ func TestGetVersionsByFile(t *testing.T) {
 			assert.Nil(t, err)
 			defer connector.Dispose()
 
-			versions, err := connector.GetVersions()
+			versions, err := connector.GetVersions(context.Background())
 			assert.Nil(t, err)
 			existingVersion := versions[0]
 
-			versions, err = connector.GetVersionsByFile(versions[0].DBMigrations[0].File)
+			versions, err = connector.GetVersionsByFile(context.Background(), versions[0].DBMigrations[0].File)
 			assert.Nil(t, err)
 			version := versions[0]
 			assert.Equal(t, existingVersion.ID, version.ID)
@@ -270,11 +271,11 @@ func TestGetVersionByID(t *testing.T) {
 			assert.Nil(t, err)
 			defer connector.Dispose()
 
-			versions, err := connector.GetVersions()
+			versions, err := connector.GetVersions(context.Background())
 			assert.Nil(t, err)
 			existingVersion := versions[0]
 
-			version, err := connector.GetVersionByID(existingVersion.ID)
+			version, err := connector.GetVersionByID(context.Background(), existingVersion.ID)
 			assert.Nil(t, err)
 			assert.Equal(t, existingVersion.ID, version.ID)
 			assert.True(t, len(version.DBMigrations) > 0)
@@ -295,7 +296,7 @@ func TestGetVersionByIDNotFound(t *testing.T) {
 			assert.Nil(t, err)
 			defer connector.Dispose()
 
-			version, err := connector.GetVersionByID(-1)
+			version, err := connector.GetVersionByID(context.Background(), -1)
 			assert.Nil(t, version)
 			assert.ErrorIs(t, err, types.ErrNotFound)
 		})
@@ -315,12 +316,12 @@ func TestGetDBMigrationByID(t *testing.T) {
 			assert.Nil(t, err)
 			defer connector.Dispose()
 
-			versions, err := connector.GetVersions()
+			versions, err := connector.GetVersions(context.Background())
 			assert.Nil(t, err)
 			existingVersion := versions[0]
 			existingDBMigration := existingVersion.DBMigrations[0]
 
-			dbMigration, err := connector.GetDBMigrationByID(existingDBMigration.ID)
+			dbMigration, err := connector.GetDBMigrationByID(context.Background(), existingDBMigration.ID)
 			assert.Nil(t, err)
 			assert.Equal(t, existingDBMigration.ID, dbMigration.ID)
 		})
@@ -340,7 +341,7 @@ func TestGetDBMigrationByIDNotFound(t *testing.T) {
 			assert.Nil(t, err)
 			defer connector.Dispose()
 
-			dbMigration, err := connector.GetDBMigrationByID(-1)
+			dbMigration, err := connector.GetDBMigrationByID(context.Background(), -1)
 			assert.Nil(t, dbMigration)
 			assert.ErrorIs(t, err, types.ErrNotFound)
 		})
@@ -367,18 +368,18 @@ func TestAcquireAndReleaseLockIntegration(t *testing.T) {
 			defer c2.Dispose()
 
 			// c1 acquires the lock
-			assert.Nil(t, c1.AcquireLock())
+			assert.Nil(t, c1.AcquireLock(context.Background()))
 
 			// c2 cannot acquire while c1 holds the lock and times out
-			err = c2.AcquireLock()
+			err = c2.AcquireLock(context.Background())
 			assert.NotNil(t, err)
 			assert.ErrorIs(t, err, types.ErrLockTimeout)
 			assert.Contains(t, err.Error(), "timed out")
 
 			// once c1 releases the lock, c2 acquires it immediately
-			assert.Nil(t, c1.ReleaseLock())
-			assert.Nil(t, c2.AcquireLock())
-			assert.Nil(t, c2.ReleaseLock())
+			assert.Nil(t, c1.ReleaseLock(context.Background()))
+			assert.Nil(t, c2.AcquireLock(context.Background()))
+			assert.Nil(t, c2.ReleaseLock(context.Background()))
 		})
 	}
 }

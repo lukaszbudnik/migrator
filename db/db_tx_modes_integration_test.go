@@ -61,7 +61,7 @@ func TestMySQLMigrationModePartialFailureAndResumeIntegration(t *testing.T) {
 
 	setupConn, err := db.New(newIntegrationTestContext(), cfg)
 	require.NoError(t, err)
-	_, _, err = setupConn.CreateTenant(tenant, fmt.Sprintf("tx-mysql-setup-%d", ts), types.ActionSync, []types.Migration{}, false)
+	_, _, err = setupConn.CreateTenant(context.Background(), tenant, fmt.Sprintf("tx-mysql-setup-%d", ts), types.ActionSync, []types.Migration{}, false)
 	require.NoError(t, err)
 	setupConn.Dispose()
 
@@ -111,7 +111,7 @@ func TestMySQLMigrationModePartialFailureAndResumeIntegration(t *testing.T) {
 	defer c.Dispose()
 
 	// Run 1: migration 1 commits, migration 2 fails, migration 3 is skipped
-	res1, err := c.CreateVersion(fmt.Sprintf("mysql-partial-%d", ts), types.ActionApply, false)
+	res1, err := c.CreateVersion(context.Background(), fmt.Sprintf("mysql-partial-%d", ts), types.ActionApply, false)
 	require.NoError(t, err)
 	require.NotNil(t, res1.Version)
 	assert.Equal(t, types.VersionStatusPartial, res1.Summary.Status)
@@ -133,14 +133,14 @@ func TestMySQLMigrationModePartialFailureAndResumeIntegration(t *testing.T) {
 	assert.False(t, sqlTableExists(t, rawDB, "mysql", tenant, tbl3), "migration 3 must not have executed")
 
 	// Pending query reports exactly migrations 2 & 3 remaining (never migration 1)
-	pending, err := c.GetPendingMigrations(&coordinator.PendingMigrationFilters{Tenant: &tenant})
+	pending, err := c.GetPendingMigrations(context.Background(), &coordinator.PendingMigrationFilters{Tenant: &tenant})
 	require.NoError(t, err)
 	require.Len(t, pending, 2)
 	assert.Equal(t, m2Bad.File, pending[0].File)
 	assert.Equal(t, m3.File, pending[1].File)
 
 	// Status query reports exact MySQL failure and counts
-	st1, err := c.GetStatus(&tenant)
+	st1, err := c.GetStatus(context.Background(), &tenant)
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), st1.TotalTenants)
 	assert.Equal(t, int32(0), st1.UpToDateTenants)
@@ -161,7 +161,7 @@ func TestMySQLMigrationModePartialFailureAndResumeIntegration(t *testing.T) {
 	m2Fixed.CheckSum = fmt.Sprintf("mysql-m2-fixed-%d", ts)
 	ldr.migrations[1] = m2Fixed
 
-	res2, err := c.CreateVersion(fmt.Sprintf("mysql-resume-%d", ts), types.ActionApply, false)
+	res2, err := c.CreateVersion(context.Background(), fmt.Sprintf("mysql-resume-%d", ts), types.ActionApply, false)
 	require.NoError(t, err)
 	require.NotNil(t, res2.Version)
 	assert.Equal(t, types.VersionStatusCompleted, res2.Summary.Status)
@@ -173,7 +173,7 @@ func TestMySQLMigrationModePartialFailureAndResumeIntegration(t *testing.T) {
 	assert.True(t, sqlTableExists(t, rawDB, "mysql", tenant, tbl3))
 
 	// Status now shows tenant fully up to date with lastFailure cleared!
-	st2, err := c.GetStatus(&tenant)
+	st2, err := c.GetStatus(context.Background(), &tenant)
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), st2.UpToDateTenants)
 	assert.Equal(t, int32(0), st2.OutOfDateTenants)
@@ -202,9 +202,9 @@ func TestPostgresAndMSSQLTenantModeIsolationIntegration(t *testing.T) {
 
 			setupConn, err := db.New(newIntegrationTestContext(), cfg)
 			require.NoError(t, err)
-			_, _, err = setupConn.CreateTenant(goodTenant, fmt.Sprintf("setup-good-%d", ts), types.ActionSync, []types.Migration{}, false)
+			_, _, err = setupConn.CreateTenant(context.Background(), goodTenant, fmt.Sprintf("setup-good-%d", ts), types.ActionSync, []types.Migration{}, false)
 			require.NoError(t, err)
-			_, _, err = setupConn.CreateTenant(badTenant, fmt.Sprintf("setup-bad-%d", ts), types.ActionSync, []types.Migration{}, false)
+			_, _, err = setupConn.CreateTenant(context.Background(), badTenant, fmt.Sprintf("setup-bad-%d", ts), types.ActionSync, []types.Migration{}, false)
 			require.NoError(t, err)
 			setupConn.Dispose()
 
@@ -252,7 +252,7 @@ func TestPostgresAndMSSQLTenantModeIsolationIntegration(t *testing.T) {
 			defer c.Dispose()
 
 			// Run 1: goodTenant succeeds atomically, badTenant fails on m2 and rolls back m1 atomically!
-			res1, err := c.CreateVersion(fmt.Sprintf("tenant-mode-partial-%d", ts), types.ActionApply, false)
+			res1, err := c.CreateVersion(context.Background(), fmt.Sprintf("tenant-mode-partial-%d", ts), types.ActionApply, false)
 			require.NoError(t, err)
 			require.NotNil(t, res1.Version)
 			assert.Equal(t, types.VersionStatusPartial, res1.Summary.Status)
@@ -267,7 +267,7 @@ func TestPostgresAndMSSQLTenantModeIsolationIntegration(t *testing.T) {
 			assert.False(t, sqlTableExists(t, rawDB, database, badTenant, step1Tbl), "badTenant migration 1 must be rolled back in tenant transactionMode")
 
 			// Verify status overview clearly distinguishes healthy vs failed tenant + exact error
-			st1, err := c.GetStatus(nil)
+			st1, err := c.GetStatus(context.Background(), nil)
 			require.NoError(t, err)
 			assert.Equal(t, int32(2), st1.TotalTenants)
 			assert.Equal(t, int32(1), st1.UpToDateTenants)
@@ -292,10 +292,10 @@ func TestPostgresAndMSSQLTenantModeIsolationIntegration(t *testing.T) {
 			assert.NotEmpty(t, byName[badTenant].LastFailure.Error)
 
 			// Pending query shows 0 for goodTenant, 2 for badTenant
-			goodPending, err := c.GetPendingMigrations(&coordinator.PendingMigrationFilters{Tenant: &goodTenant})
+			goodPending, err := c.GetPendingMigrations(context.Background(), &coordinator.PendingMigrationFilters{Tenant: &goodTenant})
 			require.NoError(t, err)
 			assert.Empty(t, goodPending)
-			badPending, err := c.GetPendingMigrations(&coordinator.PendingMigrationFilters{Tenant: &badTenant})
+			badPending, err := c.GetPendingMigrations(context.Background(), &coordinator.PendingMigrationFilters{Tenant: &badTenant})
 			require.NoError(t, err)
 			assert.Len(t, badPending, 2)
 
@@ -303,7 +303,7 @@ func TestPostgresAndMSSQLTenantModeIsolationIntegration(t *testing.T) {
 			_, err = rawDB.Exec(fmt.Sprintf("drop table %s.%s", badTenant, conflictTbl))
 			require.NoError(t, err)
 
-			res2, err := c.CreateVersion(fmt.Sprintf("tenant-mode-recover-%d", ts), types.ActionApply, false)
+			res2, err := c.CreateVersion(context.Background(), fmt.Sprintf("tenant-mode-recover-%d", ts), types.ActionApply, false)
 			require.NoError(t, err)
 			require.NotNil(t, res2.Version)
 			assert.Equal(t, types.VersionStatusCompleted, res2.Summary.Status)
@@ -312,7 +312,7 @@ func TestPostgresAndMSSQLTenantModeIsolationIntegration(t *testing.T) {
 			assert.True(t, sqlTableExists(t, rawDB, database, badTenant, step1Tbl))
 			assert.True(t, sqlTableExists(t, rawDB, database, badTenant, conflictTbl))
 
-			st2, err := c.GetStatus(nil)
+			st2, err := c.GetStatus(context.Background(), nil)
 			require.NoError(t, err)
 			assert.Equal(t, int32(2), st2.UpToDateTenants)
 			assert.Equal(t, int32(0), st2.OutOfDateTenants)
@@ -337,7 +337,7 @@ func TestVersionModeRollbackRecordsFailedAuditErrorIntegration(t *testing.T) {
 
 			setupConn, err := db.New(newIntegrationTestContext(), cfg)
 			require.NoError(t, err)
-			_, _, err = setupConn.CreateTenant(tenant, fmt.Sprintf("setup-ver-%d", ts), types.ActionSync, []types.Migration{}, false)
+			_, _, err = setupConn.CreateTenant(context.Background(), tenant, fmt.Sprintf("setup-ver-%d", ts), types.ActionSync, []types.Migration{}, false)
 			require.NoError(t, err)
 			setupConn.Dispose()
 
@@ -375,7 +375,7 @@ func TestVersionModeRollbackRecordsFailedAuditErrorIntegration(t *testing.T) {
 			defer c.Dispose()
 
 			verName := fmt.Sprintf("ver-mode-fail-%d", ts)
-			_, err = c.CreateVersion(verName, types.ActionApply, false)
+			_, err = c.CreateVersion(context.Background(), verName, types.ActionApply, false)
 			require.Error(t, err)
 
 			// DDL from migration 1 must be rolled back atomically
@@ -384,7 +384,7 @@ func TestVersionModeRollbackRecordsFailedAuditErrorIntegration(t *testing.T) {
 			assert.False(t, sqlTableExists(t, rawDB, database, tenant, probeTbl), "version mode must roll back DDL atomically")
 
 			// Audit version with status=failed and exact DB error must be persisted and visible in status
-			stFail, err := c.GetStatus(&tenant)
+			stFail, err := c.GetStatus(context.Background(), &tenant)
 			require.NoError(t, err)
 			assert.Equal(t, int32(1), stFail.FailedTenants)
 			assert.Equal(t, int32(2), stFail.TotalPendingMigrations)
@@ -401,13 +401,13 @@ func TestVersionModeRollbackRecordsFailedAuditErrorIntegration(t *testing.T) {
 			m2Fixed.CheckSum = fmt.Sprintf("ver-m2-ok-%d", ts)
 			ldr.migrations[1] = m2Fixed
 
-			resOK, err := c.CreateVersion(fmt.Sprintf("ver-mode-ok-%d", ts), types.ActionApply, false)
+			resOK, err := c.CreateVersion(context.Background(), fmt.Sprintf("ver-mode-ok-%d", ts), types.ActionApply, false)
 			require.NoError(t, err)
 			require.NotNil(t, resOK.Version)
 			assert.Equal(t, types.VersionStatusCompleted, resOK.Version.Status)
 			assert.True(t, sqlTableExists(t, rawDB, database, tenant, probeTbl))
 
-			stOK, err := c.GetStatus(&tenant)
+			stOK, err := c.GetStatus(context.Background(), &tenant)
 			require.NoError(t, err)
 			assert.Equal(t, int32(0), stOK.FailedTenants)
 			assert.Equal(t, int32(1), stOK.UpToDateTenants)
@@ -435,7 +435,7 @@ func TestMongoDBPartialFailureErrorCaptureAndResumeIntegration(t *testing.T) {
 
 	setupConn, err := db.New(newIntegrationTestContext(), &scopedCfg)
 	require.NoError(t, err)
-	_, _, err = setupConn.CreateTenant(tenant, fmt.Sprintf("mongo-setup-%d", ts), types.ActionSync, []types.Migration{}, false)
+	_, _, err = setupConn.CreateTenant(context.Background(), tenant, fmt.Sprintf("mongo-setup-%d", ts), types.ActionSync, []types.Migration{}, false)
 	require.NoError(t, err)
 	setupConn.Dispose()
 
@@ -478,7 +478,7 @@ func TestMongoDBPartialFailureErrorCaptureAndResumeIntegration(t *testing.T) {
 	defer c.Dispose()
 
 	// Run 1: m1 applied, m2 fails with MongoDB server error, m3 skipped
-	res1, err := c.CreateVersion(fmt.Sprintf("mongo-partial-%d", ts), types.ActionApply, false)
+	res1, err := c.CreateVersion(context.Background(), fmt.Sprintf("mongo-partial-%d", ts), types.ActionApply, false)
 	require.NoError(t, err)
 	require.NotNil(t, res1.Version)
 	assert.Equal(t, types.VersionStatusPartial, res1.Summary.Status)
@@ -491,13 +491,13 @@ func TestMongoDBPartialFailureErrorCaptureAndResumeIntegration(t *testing.T) {
 	assert.NotEmpty(t, res1.Version.DBMigrations[1].Error)
 
 	// Pending shows m2 & m3; status shows active lastFailure with exact MongoDB error
-	pending, err := c.GetPendingMigrations(&coordinator.PendingMigrationFilters{Tenant: &tenant})
+	pending, err := c.GetPendingMigrations(context.Background(), &coordinator.PendingMigrationFilters{Tenant: &tenant})
 	require.NoError(t, err)
 	require.Len(t, pending, 2)
 	assert.Equal(t, m2Bad.File, pending[0].File)
 	assert.Equal(t, m3.File, pending[1].File)
 
-	st1, err := c.GetStatus(&tenant)
+	st1, err := c.GetStatus(context.Background(), &tenant)
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), st1.FailedTenants)
 	assert.Equal(t, int32(2), st1.TotalPendingMigrations)
@@ -511,13 +511,13 @@ func TestMongoDBPartialFailureErrorCaptureAndResumeIntegration(t *testing.T) {
 	m2Fixed.CheckSum = fmt.Sprintf("mongo-m2-ok-%d", ts)
 	ldr.migrations[1] = m2Fixed
 
-	res2, err := c.CreateVersion(fmt.Sprintf("mongo-resume-%d", ts), types.ActionApply, false)
+	res2, err := c.CreateVersion(context.Background(), fmt.Sprintf("mongo-resume-%d", ts), types.ActionApply, false)
 	require.NoError(t, err)
 	require.NotNil(t, res2.Version)
 	assert.Equal(t, types.VersionStatusCompleted, res2.Summary.Status)
 	assert.Equal(t, int32(2), res2.Summary.MigrationsGrandTotal)
 
-	st2, err := c.GetStatus(&tenant)
+	st2, err := c.GetStatus(context.Background(), &tenant)
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), st2.UpToDateTenants)
 	assert.Equal(t, int32(0), st2.FailedTenants)
@@ -563,7 +563,7 @@ func TestParallelTenantConcurrencyAll4DBsIntegration(t *testing.T) {
 			for i := 0; i < numTenants; i++ {
 				name := fmt.Sprintf("tx_par_%d_%d", ts, i)
 				tenantNames = append(tenantNames, name)
-				_, _, err = setupConn.CreateTenant(name, fmt.Sprintf("par-setup-%d-%d", ts, i), types.ActionSync, []types.Migration{}, false)
+				_, _, err = setupConn.CreateTenant(context.Background(), name, fmt.Sprintf("par-setup-%d-%d", ts, i), types.ActionSync, []types.Migration{}, false)
 				require.NoError(t, err)
 			}
 			setupConn.Dispose()
@@ -625,7 +625,7 @@ func TestParallelTenantConcurrencyAll4DBsIntegration(t *testing.T) {
 			require.NoError(t, err)
 			defer c.Dispose()
 
-			res, err := c.CreateVersion(fmt.Sprintf("parallel-run-%d", ts), types.ActionApply, false)
+			res, err := c.CreateVersion(context.Background(), fmt.Sprintf("parallel-run-%d", ts), types.ActionApply, false)
 			require.NoError(t, err)
 			require.NotNil(t, res.Version)
 			assert.Equal(t, types.VersionStatusCompleted, res.Summary.Status)
@@ -636,13 +636,116 @@ func TestParallelTenantConcurrencyAll4DBsIntegration(t *testing.T) {
 			assert.Equal(t, int32(numTenants*2), res.Summary.MigrationsGrandTotal)
 			assert.Equal(t, int32(0), res.Summary.FailedTenants)
 
-			st, err := c.GetStatus(nil)
+			st, err := c.GetStatus(context.Background(), nil)
 			require.NoError(t, err)
 			assert.Equal(t, int32(numTenants), st.TotalTenants)
 			assert.Equal(t, int32(numTenants), st.UpToDateTenants)
 			assert.Equal(t, int32(0), st.OutOfDateTenants)
 			assert.Equal(t, int32(0), st.FailedTenants)
 			assert.Equal(t, int32(0), st.TotalPendingMigrations)
+		})
+	}
+}
+
+// TestOnTenantFailureStopPartialResultsIntegration verifies that under onTenantFailure=stop,
+// granular SQL (tenant/migration) and MongoDB runs return BOTH non-nil partial summary/version
+// and a non-nil error while halting before subsequent tenants and suppressing success metrics/webhooks.
+func TestOnTenantFailureStopPartialResultsIntegration(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		database string
+		txMode   string
+	}{
+		{name: "postgresql-tenant", database: "postgresql", txMode: config.TransactionModeTenant},
+		{name: "mysql-migration", database: "mysql", txMode: config.TransactionModeMigration},
+		{name: "mongodb-migration", database: "mongodb", txMode: config.TransactionModeMigration},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.FromFile(fmt.Sprintf("../test/migrator-%s.yaml", tc.database))
+			require.NoError(t, err)
+
+			ts := time.Now().UnixNano()
+			goodTenant := fmt.Sprintf("stop_a_%d", ts)
+			badTenant := fmt.Sprintf("stop_b_%d", ts)
+
+			setupConn, err := db.New(newIntegrationTestContext(), cfg)
+			require.NoError(t, err)
+			_, _, err = setupConn.CreateTenant(context.Background(), goodTenant, fmt.Sprintf("stop-setup-a-%d", ts), types.ActionSync, []types.Migration{}, false)
+			require.NoError(t, err)
+			_, _, err = setupConn.CreateTenant(context.Background(), badTenant, fmt.Sprintf("stop-setup-b-%d", ts), types.ActionSync, []types.Migration{}, false)
+			require.NoError(t, err)
+			setupConn.Dispose()
+
+			scopedCfg := *cfg
+			scopedCfg.TransactionMode = tc.txMode
+			scopedCfg.OnTenantFailure = config.OnTenantFailureStop
+
+			var m1, m2 types.Migration
+			if tc.database == "mongodb" {
+				scopedCfg.TenantSelect = "migrator_tenants.name"
+				m1 = types.Migration{
+					Name:          fmt.Sprintf("%d_s1.js", ts),
+					SourceDir:     "tenants",
+					File:          fmt.Sprintf("tenants/%d_s1.js", ts),
+					MigrationType: types.MigrationTypeTenantMigration,
+					Contents:      fmt.Sprintf("db.stop_%d.insertOne({ok: true})", ts),
+					CheckSum:      fmt.Sprintf("stop-m1-%d", ts),
+				}
+				m2 = types.Migration{
+					Name:          fmt.Sprintf("%d_s2.js", ts),
+					SourceDir:     "tenants",
+					File:          fmt.Sprintf("tenants/%d_s2.js", ts),
+					MigrationType: types.MigrationTypeTenantMigration,
+					Contents:      "db.stop.insertOne({invalid json",
+					CheckSum:      fmt.Sprintf("stop-m2-%d", ts),
+				}
+			} else {
+				scopedCfg.TenantSelect = fmt.Sprintf("select name from migrator.migrator_tenants where name in ('%s', '%s') order by name asc", goodTenant, badTenant)
+				tbl := fmt.Sprintf("stop_tbl_%d", ts)
+				rawDB := openRawSQLDB(t, cfg)
+				defer rawDB.Close()
+				_, err = rawDB.Exec(fmt.Sprintf("create table %s.%s (id int)", badTenant, tbl))
+				require.NoError(t, err)
+				m1 = types.Migration{
+					Name:          fmt.Sprintf("%d_s1.sql", ts),
+					SourceDir:     "tenants",
+					File:          fmt.Sprintf("tenants/%d_s1.sql", ts),
+					MigrationType: types.MigrationTypeTenantMigration,
+					Contents:      fmt.Sprintf("create table {schema}.%s (id int)", tbl),
+					CheckSum:      fmt.Sprintf("stop-m1-%d", ts),
+				}
+				m2 = types.Migration{
+					Name:          fmt.Sprintf("%d_s2.sql", ts),
+					SourceDir:     "tenants",
+					File:          fmt.Sprintf("tenants/%d_s2.sql", ts),
+					MigrationType: types.MigrationTypeTenantMigration,
+					Contents:      fmt.Sprintf("insert into {schema}.%s values (1)", tbl),
+					CheckSum:      fmt.Sprintf("stop-m2-%d", ts),
+				}
+			}
+
+			ldr := &mutableLoader{migrations: []types.Migration{m1, m2}}
+			conn, err := db.New(newIntegrationTestContext(), &scopedCfg)
+			require.NoError(t, err)
+			defer conn.Dispose()
+
+			var summary *types.Summary
+			var version *types.Version
+			if tc.database == "mongodb" {
+				plan := []types.PlannedMigration{
+					{Migration: m1, Schemas: []string{goodTenant, badTenant}},
+					{Migration: m2, Schemas: []string{goodTenant, badTenant}},
+				}
+				summary, version, err = conn.CreateVersionWithPlan(context.Background(), fmt.Sprintf("stop-plan-%d", ts), types.ActionApply, plan, 2, false)
+			} else {
+				summary, version, err = conn.CreateVersion(context.Background(), fmt.Sprintf("stop-ver-%d", ts), types.ActionApply, ldr.migrations, false)
+			}
+			require.Error(t, err)
+			require.NotNil(t, summary)
+			require.NotNil(t, version)
+			assert.GreaterOrEqual(t, summary.FailedTenants, int32(1))
+			assert.GreaterOrEqual(t, summary.FailedMigrations, int32(1))
+			assert.Contains(t, []types.VersionStatus{types.VersionStatusPartial, types.VersionStatusFailed}, summary.Status)
 		})
 	}
 }

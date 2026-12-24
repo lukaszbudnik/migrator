@@ -38,14 +38,14 @@ func TestFSLoaderGetSourceMigrationsParityAndOrdering(t *testing.T) {
 		TenantScripts:    []string{"tenants-scripts"},
 	}
 
-	ldr := NewFromFS(context.Background(), cfg, fsys)
-	require.NoError(t, ldr.HealthCheck())
+	ctx := context.Background()
+	ldr := NewFromFS(ctx, cfg, fsys)
+	require.NoError(t, ldr.HealthCheck(ctx))
 
-	migrations, err := ldr.GetSourceMigrations()
+	migrations, err := ldr.GetSourceMigrations(ctx)
 	require.NoError(t, err)
 	require.Len(t, migrations, 12)
 
-	// Deterministic POSIX paths and stable ordering matching diskLoader
 	assert.Equal(t, "migrations/config/201602160001.sql", migrations[0].File)
 	assert.Equal(t, "migrations/config", migrations[0].SourceDir)
 	assert.Equal(t, "201602160001.sql", migrations[0].Name)
@@ -54,7 +54,6 @@ func TestFSLoaderGetSourceMigrationsParityAndOrdering(t *testing.T) {
 	sum := sha256.Sum256([]byte("create table c1 (id int);"))
 	assert.Equal(t, hex.EncodeToString(sum[:]), migrations[0].CheckSum)
 
-	// Same filename 201602160002.sql tie-breaks by File path (config < tenants)
 	assert.Equal(t, "migrations/config/201602160002.sql", migrations[1].File)
 	assert.Equal(t, "migrations/tenants/201602160002.sql", migrations[2].File)
 	assert.Equal(t, "migrations/ref/201602160003.sql", migrations[3].File)
@@ -70,6 +69,29 @@ func TestFSLoaderGetSourceMigrationsParityAndOrdering(t *testing.T) {
 	assert.Equal(t, "migrations/tenants-scripts/b.sql", migrations[11].File)
 }
 
+func TestFSLoaderPreservesYAMLOrderForMatchingFilenames(t *testing.T) {
+	fsys := fstest.MapFS{
+		"ref/202601010001.sql":    {Data: []byte("select 'ref';")},
+		"config/202601010001.sql": {Data: []byte("select 'config';")},
+		"alpha/202601010001.sql":  {Data: []byte("select 'alpha';")},
+	}
+	cfg := &config.Config{
+		BaseLocation:     ".",
+		SingleMigrations: []string{"ref", "config"},
+		TenantMigrations: []string{"alpha"},
+	}
+
+	ctx := context.Background()
+	ldr := NewFromFS(ctx, cfg, fsys)
+	migrations, err := ldr.GetSourceMigrations(ctx)
+	require.NoError(t, err)
+	require.Len(t, migrations, 3)
+
+	assert.Equal(t, "ref/202601010001.sql", migrations[0].File)
+	assert.Equal(t, "config/202601010001.sql", migrations[1].File)
+	assert.Equal(t, "alpha/202601010001.sql", migrations[2].File)
+}
+
 func TestFSLoaderBaseLocationDotAndErrors(t *testing.T) {
 	fsys := fstest.MapFS{
 		"ref/001.sql": {Data: []byte("select 1;")},
@@ -79,10 +101,11 @@ func TestFSLoaderBaseLocationDotAndErrors(t *testing.T) {
 		BaseLocation:     ".",
 		SingleMigrations: []string{"ref"},
 	}
-	ldr := NewFromFS(context.Background(), cfg, fsys)
-	require.NoError(t, ldr.HealthCheck())
+	ctx := context.Background()
+	ldr := NewFromFS(ctx, cfg, fsys)
+	require.NoError(t, ldr.HealthCheck(ctx))
 
-	migrations, err := ldr.GetSourceMigrations()
+	migrations, err := ldr.GetSourceMigrations(ctx)
 	require.NoError(t, err)
 	require.Len(t, migrations, 1)
 	assert.Equal(t, "ref/001.sql", migrations[0].File)
@@ -93,9 +116,9 @@ func TestFSLoaderBaseLocationDotAndErrors(t *testing.T) {
 		BaseLocation:     ".",
 		SingleMigrations: []string{"missing"},
 	}
-	missingLdr := NewFromFS(context.Background(), missingCfg, fsys)
-	assert.Error(t, missingLdr.HealthCheck())
-	_, err = missingLdr.GetSourceMigrations()
+	missingLdr := NewFromFS(ctx, missingCfg, fsys)
+	assert.Error(t, missingLdr.HealthCheck(ctx))
+	_, err = missingLdr.GetSourceMigrations(ctx)
 	assert.Error(t, err)
 
 	// BaseLocation pointing to a file fails HealthCheck
@@ -103,19 +126,23 @@ func TestFSLoaderBaseLocationDotAndErrors(t *testing.T) {
 		BaseLocation:     "file.txt",
 		SingleMigrations: []string{"ref"},
 	}
-	assert.Error(t, NewFromFS(context.Background(), fileCfg, fsys).HealthCheck())
+	assert.Error(t, NewFromFS(ctx, fileCfg, fsys).HealthCheck(ctx))
 
 	// Nil fs.FS returns ErrInvalidConfig
-	nilLdr := NewFromFS(context.Background(), cfg, nil)
-	assert.ErrorIs(t, nilLdr.HealthCheck(), types.ErrInvalidConfig)
-	_, err = nilLdr.GetSourceMigrations()
+	nilLdr := NewFromFS(ctx, cfg, nil)
+	assert.ErrorIs(t, nilLdr.HealthCheck(ctx), types.ErrInvalidConfig)
+	_, err = nilLdr.GetSourceMigrations(ctx)
 	assert.ErrorIs(t, err, types.ErrInvalidConfig)
 
-	// Canceled context returns context.Canceled
-	ctx, cancel := context.WithCancel(context.Background())
+	// Canceled constructor ctx must NOT poison future calls; canceled per-call ctx returns context.Canceled
+	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	canceledLdr := NewFromFS(ctx, cfg, fsys)
-	assert.ErrorIs(t, canceledLdr.HealthCheck(), context.Canceled)
-	_, err = canceledLdr.GetSourceMigrations()
+	fromCanceledInit := NewFromFS(canceledCtx, cfg, fsys)
+	require.NoError(t, fromCanceledInit.HealthCheck(context.Background()))
+	_, err = fromCanceledInit.GetSourceMigrations(context.Background())
+	require.NoError(t, err)
+
+	assert.ErrorIs(t, fromCanceledInit.HealthCheck(canceledCtx), context.Canceled)
+	_, err = fromCanceledInit.GetSourceMigrations(canceledCtx)
 	assert.ErrorIs(t, err, context.Canceled)
 }

@@ -7,18 +7,19 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lukaszbudnik/migrator/config"
 	"github.com/lukaszbudnik/migrator/coordinator"
 	"github.com/lukaszbudnik/migrator/db"
 	"github.com/lukaszbudnik/migrator/loader"
 	"github.com/lukaszbudnik/migrator/notifications"
 )
 
-// Migrator is the embeddable multi-tenant database migration client.
+// Migrator is the embeddable, concurrency-safe multi-tenant database migration client.
 type Migrator struct {
-	mu     sync.RWMutex
-	coord  coordinator.Coordinator
-	closed bool
+	mu          sync.RWMutex
+	writeMu     chan struct{}
+	lockTimeout time.Duration
+	coord       coordinator.Coordinator
+	closed      bool
 }
 
 var _ Service = (*Migrator)(nil)
@@ -47,48 +48,14 @@ func cloneConfig(src *Config) Config {
 	return dst
 }
 
-func validateConfig(cfg *Config) error {
-	if strings.TrimSpace(cfg.BaseLocation) == "" {
-		return fmt.Errorf("%w: baseLocation is required", ErrInvalidConfig)
-	}
-	if strings.TrimSpace(cfg.Driver) == "" {
-		return fmt.Errorf("%w: driver is required", ErrInvalidConfig)
-	}
-	if strings.TrimSpace(cfg.DataSource) == "" {
-		return fmt.Errorf("%w: dataSource is required", ErrInvalidConfig)
-	}
-	if len(cfg.SingleMigrations) == 0 {
-		return fmt.Errorf("%w: singleMigrations must contain at least one directory", ErrInvalidConfig)
-	}
-	if cfg.LogLevel != "" && cfg.LogLevel != "DEBUG" && cfg.LogLevel != "INFO" && cfg.LogLevel != "ERROR" && cfg.LogLevel != "PANIC" {
-		return fmt.Errorf("%w: invalid logLevel %q", ErrInvalidConfig, cfg.LogLevel)
-	}
-	if strings.TrimSpace(cfg.LockTimeout) != "" {
-		if d, err := time.ParseDuration(strings.TrimSpace(cfg.LockTimeout)); err != nil || d <= 0 {
-			return fmt.Errorf("%w: invalid lockTimeout %q: must be a positive duration", ErrInvalidConfig, cfg.LockTimeout)
-		}
-	}
-	if m := strings.ToLower(strings.TrimSpace(cfg.TransactionMode)); m != "" &&
-		m != config.TransactionModeVersion && m != config.TransactionModeTenant && m != config.TransactionModeMigration {
-		return fmt.Errorf("%w: invalid transactionMode %q: must be one of version, tenant, migration", ErrInvalidConfig, cfg.TransactionMode)
-	}
-	if p := strings.ToLower(strings.TrimSpace(cfg.OnTenantFailure)); p != "" &&
-		p != config.OnTenantFailureStop && p != config.OnTenantFailureContinue {
-		return fmt.Errorf("%w: invalid onTenantFailure %q: must be one of stop, continue", ErrInvalidConfig, cfg.OnTenantFailure)
-	}
-	if cfg.TenantConcurrency < 0 {
-		return fmt.Errorf("%w: tenantConcurrency must be >= 0", ErrInvalidConfig)
-	}
-	return nil
-}
-
 // New constructs a Migrator instance from cfg and optional functional options.
+// ctx is checked only during construction and is never retained; each Service
+// method propagates its own per-call context.
 func New(ctx context.Context, cfg *Config, opts ...Option) (*Migrator, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	if cfg == nil {
 		return nil, fmt.Errorf("%w: config must not be nil", ErrInvalidConfig)
@@ -104,14 +71,21 @@ func New(ctx context.Context, cfg *Config, opts ...Option) (*Migrator, error) {
 	if o.fsysSet && o.fsys == nil {
 		return nil, fmt.Errorf("%w: migration fs.FS must not be nil", ErrInvalidConfig)
 	}
+	if o.fsysSet && o.loaderFactory != nil {
+		return nil, fmt.Errorf("%w: WithFS and custom loader factory cannot both be set", ErrInvalidConfig)
+	}
 
 	cfgCopy := cloneConfig(cfg)
 	if o.fsys != nil && strings.TrimSpace(cfgCopy.BaseLocation) == "" {
 		cfgCopy.BaseLocation = "."
 	}
 
-	if err := validateConfig(&cfgCopy); err != nil {
-		return nil, err
+	cfgForValidation := cfgCopy
+	if o.loaderFactory != nil && strings.TrimSpace(cfgForValidation.BaseLocation) == "" {
+		cfgForValidation.BaseLocation = "."
+	}
+	if err := cfgForValidation.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 
 	connFactory := o.connectorFactory
@@ -136,53 +110,107 @@ func New(ctx context.Context, cfg *Config, opts ...Option) (*Migrator, error) {
 		notifierFactory = notifications.New
 	}
 
-	coord, err := coordinator.New(ctx, &cfgCopy, o.metrics, connFactory, ldrFactory, notifierFactory)
+	// Pass context.Background() so a bounded startup ctx never poisons subsequent calls.
+	coord, err := coordinator.New(context.Background(), &cfgCopy, o.metrics, connFactory, ldrFactory, notifierFactory)
 	if err != nil {
 		return nil, err
 	}
 
-	return &Migrator{coord: coord}, nil
+	writeMu := make(chan struct{}, 1)
+	writeMu <- struct{}{}
+
+	return &Migrator{
+		writeMu:     writeMu,
+		lockTimeout: cfgCopy.GetLockTimeout(),
+		coord:       coord,
+	}, nil
 }
 
-func (m *Migrator) begin(ctx context.Context) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+func (m *Migrator) begin(ctx context.Context) (context.Context, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	m.mu.RLock()
 	if m.closed {
 		m.mu.RUnlock()
-		return ErrClosed
+		return nil, ErrClosed
 	}
-	return nil
+	return ctx, nil
+}
+
+func (m *Migrator) acquireWriteSlot(ctx context.Context) error {
+	select {
+	case <-m.writeMu:
+		return nil
+	default:
+	}
+
+	timer := time.NewTimer(m.lockTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-m.writeMu:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("context canceled while waiting for database lock: %w", ctx.Err())
+	case <-timer.C:
+		return fmt.Errorf("%w: timed out after %v waiting for database lock", ErrLockTimeout, m.lockTimeout)
+	}
+}
+
+func (m *Migrator) releaseWriteSlot() {
+	m.writeMu <- struct{}{}
 }
 
 // Apply creates a new version and executes pending migrations and scripts (or sync/repair).
+// Concurrent Apply and CreateTenant calls on the same Migrator serialize cleanly up to Config.LockTimeout.
+// Under onTenantFailure=stop in granular SQL modes (tenant/migration) or MongoDB, a mid-run failure
+// returns both partial *CreateResults and a non-nil error without recording success metrics or webhooks.
 func (m *Migrator) Apply(ctx context.Context, opts ApplyOptions) (*CreateResults, error) {
-	if err := m.begin(ctx); err != nil {
+	ctx, err := m.begin(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer m.mu.RUnlock()
-	return m.coord.CreateVersion(opts.VersionName, opts.Action, opts.DryRun)
+
+	if err := m.acquireWriteSlot(ctx); err != nil {
+		return nil, err
+	}
+	defer m.releaseWriteSlot()
+
+	return m.coord.CreateVersion(ctx, opts.VersionName, opts.Action, opts.DryRun)
 }
 
 // CreateTenant provisions a new tenant schema/database, registers it, and applies tenant migrations and scripts.
+// Concurrent Apply and CreateTenant calls on the same Migrator serialize cleanly up to Config.LockTimeout.
+// Under onTenantFailure=stop in granular SQL modes (tenant/migration) or MongoDB, a mid-run failure
+// returns both partial *CreateResults and a non-nil error without recording success metrics or webhooks.
 func (m *Migrator) CreateTenant(ctx context.Context, tenant string, opts ApplyOptions) (*CreateResults, error) {
-	if err := m.begin(ctx); err != nil {
+	ctx, err := m.begin(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer m.mu.RUnlock()
-	return m.coord.CreateTenant(opts.VersionName, opts.Action, opts.DryRun, tenant)
+
+	if err := m.acquireWriteSlot(ctx); err != nil {
+		return nil, err
+	}
+	defer m.releaseWriteSlot()
+
+	return m.coord.CreateTenant(ctx, opts.VersionName, opts.Action, opts.DryRun, tenant)
 }
 
 // Status returns a read-only fleet-wide and per-tenant migration status overview.
 func (m *Migrator) Status(ctx context.Context, tenant *string) (StatusOverview, error) {
-	if err := m.begin(ctx); err != nil {
+	ctx, err := m.begin(ctx)
+	if err != nil {
 		return StatusOverview{}, err
 	}
 	defer m.mu.RUnlock()
-	overview, err := m.coord.GetStatus(tenant)
+	overview, err := m.coord.GetStatus(ctx, tenant)
 	if err != nil {
 		return StatusOverview{}, err
 	}
@@ -194,11 +222,12 @@ func (m *Migrator) Status(ctx context.Context, tenant *string) (StatusOverview, 
 
 // Pending returns migrations and scripts that would execute on the next Apply call.
 func (m *Migrator) Pending(ctx context.Context, filters *PendingMigrationFilters) ([]PendingMigration, error) {
-	if err := m.begin(ctx); err != nil {
+	ctx, err := m.begin(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer m.mu.RUnlock()
-	pending, err := m.coord.GetPendingMigrations(filters)
+	pending, err := m.coord.GetPendingMigrations(ctx, filters)
 	if err != nil {
 		return nil, err
 	}
@@ -210,11 +239,12 @@ func (m *Migrator) Pending(ctx context.Context, filters *PendingMigrationFilters
 
 // Validate checks stored migration checksums against the configured migration source.
 func (m *Migrator) Validate(ctx context.Context) (ValidationResult, error) {
-	if err := m.begin(ctx); err != nil {
+	ctx, err := m.begin(ctx)
+	if err != nil {
 		return ValidationResult{}, err
 	}
 	defer m.mu.RUnlock()
-	valid, offending, err := m.coord.VerifySourceMigrationsCheckSums()
+	valid, offending, err := m.coord.VerifySourceMigrationsCheckSums(ctx)
 	if err != nil {
 		return ValidationResult{}, err
 	}
@@ -229,64 +259,71 @@ func (m *Migrator) Validate(ctx context.Context) (ValidationResult, error) {
 
 // Tenants returns all registered tenants.
 func (m *Migrator) Tenants(ctx context.Context) ([]Tenant, error) {
-	if err := m.begin(ctx); err != nil {
+	ctx, err := m.begin(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer m.mu.RUnlock()
-	return m.coord.GetTenants()
+	return m.coord.GetTenants(ctx)
 }
 
 // Versions returns all versions, optionally filtered to versions containing file.
 func (m *Migrator) Versions(ctx context.Context, file *string) ([]Version, error) {
-	if err := m.begin(ctx); err != nil {
+	ctx, err := m.begin(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer m.mu.RUnlock()
 	if file != nil {
-		return m.coord.GetVersionsByFile(*file)
+		return m.coord.GetVersionsByFile(ctx, *file)
 	}
-	return m.coord.GetVersions()
+	return m.coord.GetVersions(ctx)
 }
 
 // VersionByID returns a single version by ID.
 func (m *Migrator) VersionByID(ctx context.Context, id int32) (*Version, error) {
-	if err := m.begin(ctx); err != nil {
+	ctx, err := m.begin(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer m.mu.RUnlock()
-	return m.coord.GetVersionByID(id)
+	return m.coord.GetVersionByID(ctx, id)
 }
 
 // DBMigrationByID returns a single recorded DB migration by ID.
 func (m *Migrator) DBMigrationByID(ctx context.Context, id int32) (*DBMigration, error) {
-	if err := m.begin(ctx); err != nil {
+	ctx, err := m.begin(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer m.mu.RUnlock()
-	return m.coord.GetDBMigrationByID(id)
+	return m.coord.GetDBMigrationByID(ctx, id)
 }
 
 // SourceMigrations returns source migrations matching optional filters.
 func (m *Migrator) SourceMigrations(ctx context.Context, filters *SourceMigrationFilters) ([]Migration, error) {
-	if err := m.begin(ctx); err != nil {
+	ctx, err := m.begin(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer m.mu.RUnlock()
-	return m.coord.GetSourceMigrations(filters)
+	return m.coord.GetSourceMigrations(ctx, filters)
 }
 
 // SourceMigrationByFile returns a single source migration identified by its file path.
 func (m *Migrator) SourceMigrationByFile(ctx context.Context, file string) (*Migration, error) {
-	if err := m.begin(ctx); err != nil {
+	ctx, err := m.begin(ctx)
+	if err != nil {
 		return nil, err
 	}
 	defer m.mu.RUnlock()
-	return m.coord.GetSourceMigrationByFile(file)
+	return m.coord.GetSourceMigrationByFile(ctx, file)
 }
 
 // HealthCheck verifies connectivity to both the database and the migration source.
 func (m *Migrator) HealthCheck(ctx context.Context) HealthResponse {
-	if err := m.begin(ctx); err != nil {
+	ctx, err := m.begin(ctx)
+	if err != nil {
 		return HealthResponse{
 			Status: HealthStatusDown,
 			Checks: []HealthChecks{{
@@ -297,7 +334,7 @@ func (m *Migrator) HealthCheck(ctx context.Context) HealthResponse {
 		}
 	}
 	defer m.mu.RUnlock()
-	return m.coord.HealthCheck()
+	return m.coord.HealthCheck(ctx)
 }
 
 // Close releases underlying database connections and locks. It is idempotent.

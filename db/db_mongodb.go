@@ -22,9 +22,12 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
+// Lock acquisition order: initMu -> initDDLMu -> connMu -> lockMu.
 type mongoDBConnector struct {
-	ctx               context.Context
 	config            *config.Config
+	initMu            sync.Mutex
+	initDDLMu         sync.Mutex
+	connMu            sync.RWMutex
 	client            *mongo.Client
 	db                *mongo.Database
 	initialised       bool
@@ -37,33 +40,56 @@ type mongoDBConnector struct {
 	lockRenewEnd      chan struct{}
 }
 
-func newMongoDBConnector(ctx context.Context, config *config.Config) Connector {
+func newMongoDBConnector(_ context.Context, config *config.Config) Connector {
 	return &mongoDBConnector{
-		ctx:         ctx,
 		config:      config,
 		initialised: false,
 	}
 }
 
-func (mc *mongoDBConnector) connect() error {
-	if mc.client != nil {
-		return nil
+func (mc *mongoDBConnector) isInitialised() bool {
+	mc.connMu.RLock()
+	defer mc.connMu.RUnlock()
+	return mc.initialised
+}
+
+func (mc *mongoDBConnector) markInitialised() {
+	mc.connMu.Lock()
+	mc.initialised = true
+	mc.connMu.Unlock()
+}
+
+func (mc *mongoDBConnector) getClientAndDB(ctx context.Context) (*mongo.Client, *mongo.Database, error) {
+	mc.connMu.RLock()
+	client := mc.client
+	mdb := mc.db
+	mc.connMu.RUnlock()
+	if client != nil && mdb != nil {
+		return client, mdb, nil
+	}
+
+	mc.connMu.Lock()
+	defer mc.connMu.Unlock()
+	if mc.client != nil && mc.db != nil {
+		return mc.client, mc.db, nil
 	}
 
 	clientOptions := options.Client().ApplyURI(mc.config.DataSource)
-	client, err := mongo.Connect(mc.ctx, clientOptions)
+	opened, err := mongo.Connect(ctx, clientOptions)
 	if err != nil {
-		return fmt.Errorf("failed to connect to MongoDB: %v", err)
+		return nil, nil, fmt.Errorf("failed to connect to MongoDB: %w", err)
 	}
 
-	if err := client.Ping(mc.ctx, nil); err != nil {
-		_ = client.Disconnect(mc.ctx)
-		return fmt.Errorf("failed to ping MongoDB: %v", err)
+	if err := opened.Ping(ctx, nil); err != nil {
+		discCtx, cancel := context.WithTimeout(context.Background(), defaultLockReleaseTimeout)
+		_ = opened.Disconnect(discCtx)
+		cancel()
+		return nil, nil, fmt.Errorf("failed to ping MongoDB: %w", err)
 	}
 
-	mc.client = client
-	mc.db = client.Database(migratorSchema)
-	return nil
+	mc.client = opened
+	mc.db = opened.Database(migratorSchema)
+	return mc.client, mc.db, nil
 }
 
 func (mc *mongoDBConnector) hasLock() bool {
@@ -72,8 +98,8 @@ func (mc *mongoDBConnector) hasLock() bool {
 	return mc.lockOwner != ""
 }
 
-func (mc *mongoDBConnector) isMetadataReady() (bool, error) {
-	names, err := mc.db.ListCollectionNames(mc.ctx, bson.M{})
+func (mc *mongoDBConnector) isMetadataReady(ctx context.Context, mdb *mongo.Database) (bool, error) {
+	names, err := mdb.ListCollectionNames(ctx, bson.M{})
 	if err != nil {
 		return false, err
 	}
@@ -84,123 +110,144 @@ func (mc *mongoDBConnector) isMetadataReady() (bool, error) {
 	return existing[migratorTenantsTable] && existing[migratorVersionsTable] && existing[migratorMigrationsTable] && existing[migratorLocksTable], nil
 }
 
-func (mc *mongoDBConnector) init() error {
-	if mc.initialised {
-		return nil
+func (mc *mongoDBConnector) init(ctx context.Context) (*mongo.Client, *mongo.Database, error) {
+	ctx = normalizeCtx(ctx)
+	if mc.isInitialised() {
+		return mc.getClientAndDB(ctx)
 	}
 
-	if err := mc.connect(); err != nil {
-		return err
+	mc.initMu.Lock()
+	defer mc.initMu.Unlock()
+
+	if mc.isInitialised() {
+		return mc.getClientAndDB(ctx)
+	}
+
+	client, mdb, err := mc.getClientAndDB(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Fast path: if all metadata collections already exist, avoid taking the lock on read-only requests
-	ready, err := mc.isMetadataReady()
+	ready, err := mc.isMetadataReady(ctx, mdb)
 	if err != nil {
-		return fmt.Errorf("failed to check MongoDB metadata collections: %v", err)
+		return nil, nil, fmt.Errorf("failed to check MongoDB metadata collections: %w", err)
 	}
 	if ready {
-		mc.initialised = true
-		return nil
+		mc.markInitialised()
+		return client, mdb, nil
 	}
 
 	// Slow path (first startup): serialize collection & index creation under the DB lock
-	if !mc.hasLock() {
-		if err := mc.AcquireLock(); err != nil {
-			return fmt.Errorf("could not acquire lock for initialisation: %v", err)
-		}
-		defer func() {
-			if err := mc.ReleaseLock(); err != nil {
-				common.LogError(mc.ctx, "Failed to release lock after initialisation: %v", err)
-			}
-		}()
-
-		ready, err := mc.isMetadataReady()
+	mc.initDDLMu.Lock()
+	if mc.hasLock() {
+		err := mc.createCollections(ctx, mdb)
+		mc.initDDLMu.Unlock()
 		if err != nil {
-			return fmt.Errorf("failed to check MongoDB metadata collections: %v", err)
+			return nil, nil, err
 		}
-		if ready {
-			mc.initialised = true
-			return nil
+		mc.markInitialised()
+		return client, mdb, nil
+	}
+	mc.initDDLMu.Unlock()
+
+	if err := mc.acquireLockCore(ctx); err != nil {
+		return nil, nil, fmt.Errorf("could not acquire lock for initialisation: %w", err)
+	}
+	defer func() {
+		if err := mc.releaseLockCore(context.WithoutCancel(ctx)); err != nil {
+			common.LogError(ctx, "Failed to release lock after initialisation: %v", err)
 		}
+	}()
+
+	ready, err = mc.isMetadataReady(ctx, mdb)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to check MongoDB metadata collections: %w", err)
+	}
+	if ready {
+		mc.markInitialised()
+		return client, mdb, nil
 	}
 
 	// Create collections and indexes
-	if err := mc.createCollections(); err != nil {
-		return err
+	if err := mc.createCollections(ctx, mdb); err != nil {
+		return nil, nil, err
 	}
 
-	mc.initialised = true
-	return nil
+	mc.markInitialised()
+	return client, mdb, nil
 }
 
-func (mc *mongoDBConnector) ensureLockIndex() error {
-	locksCol := mc.db.Collection(migratorLocksTable)
-	_, err := locksCol.Indexes().CreateOne(mc.ctx, mongo.IndexModel{
+func (mc *mongoDBConnector) ensureLockIndex(ctx context.Context, mdb *mongo.Database) error {
+	locksCol := mdb.Collection(migratorLocksTable)
+	_, err := locksCol.Indexes().CreateOne(ctx, mongo.IndexModel{
 		Keys:    bson.D{{Key: "expires_at", Value: 1}},
 		Options: options.Index().SetExpireAfterSeconds(0),
 	})
 	if err != nil {
-		return fmt.Errorf("failed to create locks index: %v", err)
+		return fmt.Errorf("failed to create locks index: %w", err)
 	}
 	return nil
 }
 
-func (mc *mongoDBConnector) createCollections() error {
+func (mc *mongoDBConnector) createCollections(ctx context.Context, mdb *mongo.Database) error {
 	// Create tenants collection
-	tenantsCol := mc.db.Collection(migratorTenantsTable)
-	_, err := tenantsCol.Indexes().CreateOne(mc.ctx, mongo.IndexModel{
+	tenantsCol := mdb.Collection(migratorTenantsTable)
+	_, err := tenantsCol.Indexes().CreateOne(ctx, mongo.IndexModel{
 		Keys:    bson.D{{Key: "name", Value: 1}},
 		Options: options.Index().SetUnique(true),
 	})
 	if err != nil {
-		return fmt.Errorf("failed to create tenants index: %v", err)
+		return fmt.Errorf("failed to create tenants index: %w", err)
 	}
 
 	// Create versions collection
-	versionsCol := mc.db.Collection(migratorVersionsTable)
-	_, err = versionsCol.Indexes().CreateOne(mc.ctx, mongo.IndexModel{
+	versionsCol := mdb.Collection(migratorVersionsTable)
+	_, err = versionsCol.Indexes().CreateOne(ctx, mongo.IndexModel{
 		Keys: bson.D{{Key: "created", Value: -1}},
 	})
 	if err != nil {
-		return fmt.Errorf("failed to create versions index: %v", err)
+		return fmt.Errorf("failed to create versions index: %w", err)
 	}
 
 	// Create migrations collection
-	migrationsCol := mc.db.Collection(migratorMigrationsTable)
-	_, err = migrationsCol.Indexes().CreateOne(mc.ctx, mongo.IndexModel{
+	migrationsCol := mdb.Collection(migratorMigrationsTable)
+	_, err = migrationsCol.Indexes().CreateOne(ctx, mongo.IndexModel{
 		Keys: bson.D{{Key: "version_id", Value: 1}},
 	})
 	if err != nil {
-		return fmt.Errorf("failed to create migrations index: %v", err)
+		return fmt.Errorf("failed to create migrations index: %w", err)
 	}
 
-	if err := mc.ensureLockIndex(); err != nil {
+	if err := mc.ensureLockIndex(ctx, mdb); err != nil {
 		return err
 	}
 
 	return nil
 }
 
-func (mc *mongoDBConnector) GetTenants() ([]types.Tenant, error) {
-	if err := mc.init(); err != nil {
+func (mc *mongoDBConnector) GetTenants(ctx context.Context) ([]types.Tenant, error) {
+	ctx = normalizeCtx(ctx)
+	_, mdb, err := mc.init(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("failed to initialize MongoDB: %w", err)
 	}
 
 	// Support custom tenant collection via config
-	collectionName := mc.getTenantCollectionName()
-	col := mc.db.Collection(collectionName)
+	collectionName := mc.getTenantCollectionName(ctx)
+	col := mdb.Collection(collectionName)
 
 	// Support custom field name via config
 	fieldName := mc.getTenantFieldName()
 
-	cursor, err := col.Find(mc.ctx, bson.M{})
+	cursor, err := col.Find(ctx, bson.M{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to get tenants: %w", err)
 	}
-	defer cursor.Close(mc.ctx)
+	defer func() { _ = cursor.Close(context.WithoutCancel(ctx)) }()
 
 	tenants := []types.Tenant{}
-	for cursor.Next(mc.ctx) {
+	for cursor.Next(ctx) {
 		var doc bson.M
 		if err := cursor.Decode(&doc); err != nil {
 			return nil, fmt.Errorf("failed to decode tenant document: %w", err)
@@ -216,22 +263,24 @@ func (mc *mongoDBConnector) GetTenants() ([]types.Tenant, error) {
 	return tenants, nil
 }
 
-func (mc *mongoDBConnector) GetVersions() ([]types.Version, error) {
-	if err := mc.init(); err != nil {
+func (mc *mongoDBConnector) GetVersions(ctx context.Context) ([]types.Version, error) {
+	ctx = normalizeCtx(ctx)
+	_, mdb, err := mc.init(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("failed to initialize MongoDB: %w", err)
 	}
 
-	versionsCol := mc.db.Collection(migratorVersionsTable)
-	migrationsCol := mc.db.Collection(migratorMigrationsTable)
+	versionsCol := mdb.Collection(migratorVersionsTable)
+	migrationsCol := mdb.Collection(migratorMigrationsTable)
 
-	cursor, err := versionsCol.Find(mc.ctx, bson.M{}, options.Find().SetSort(bson.D{{Key: "_id", Value: -1}}))
+	cursor, err := versionsCol.Find(ctx, bson.M{}, options.Find().SetSort(bson.D{{Key: "_id", Value: -1}}))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get versions: %w", err)
 	}
-	defer cursor.Close(mc.ctx)
+	defer func() { _ = cursor.Close(context.WithoutCancel(ctx)) }()
 
 	versions := []types.Version{}
-	for cursor.Next(mc.ctx) {
+	for cursor.Next(ctx) {
 		var doc bson.M
 		if err := cursor.Decode(&doc); err != nil {
 			return nil, fmt.Errorf("failed to decode version document: %w", err)
@@ -247,20 +296,20 @@ func (mc *mongoDBConnector) GetVersions() ([]types.Version, error) {
 		}
 
 		// Get migrations for this version
-		migCursor, err := migrationsCol.Find(mc.ctx, bson.M{"version_id": versionID}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
+		migCursor, err := migrationsCol.Find(ctx, bson.M{"version_id": versionID}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
 		if err != nil {
 			return nil, fmt.Errorf("failed to get migrations for version %d: %w", versionID, err)
 		}
-		for migCursor.Next(mc.ctx) {
+		for migCursor.Next(ctx) {
 			var migDoc bson.M
 			if err := migCursor.Decode(&migDoc); err != nil {
-				_ = migCursor.Close(mc.ctx)
+				_ = migCursor.Close(context.WithoutCancel(ctx))
 				return nil, fmt.Errorf("failed to decode migration document for version %d: %w", versionID, err)
 			}
 			version.DBMigrations = append(version.DBMigrations, mc.docToDBMigration(migDoc))
 		}
 		migErr := migCursor.Err()
-		_ = migCursor.Close(mc.ctx)
+		_ = migCursor.Close(context.WithoutCancel(ctx))
 		if migErr != nil {
 			return nil, fmt.Errorf("failed to iterate migrations cursor for version %d: %w", versionID, migErr)
 		}
@@ -274,20 +323,22 @@ func (mc *mongoDBConnector) GetVersions() ([]types.Version, error) {
 	return versions, nil
 }
 
-func (mc *mongoDBConnector) GetVersionsByFile(file string) ([]types.Version, error) {
-	if err := mc.init(); err != nil {
+func (mc *mongoDBConnector) GetVersionsByFile(ctx context.Context, file string) ([]types.Version, error) {
+	ctx = normalizeCtx(ctx)
+	_, mdb, err := mc.init(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("failed to initialize MongoDB: %w", err)
 	}
 
-	migrationsCol := mc.db.Collection(migratorMigrationsTable)
-	cursor, err := migrationsCol.Find(mc.ctx, bson.M{"filename": file})
+	migrationsCol := mdb.Collection(migratorMigrationsTable)
+	cursor, err := migrationsCol.Find(ctx, bson.M{"filename": file})
 	if err != nil {
 		return nil, fmt.Errorf("failed to query versions by file %q: %w", file, err)
 	}
-	defer cursor.Close(mc.ctx)
+	defer func() { _ = cursor.Close(context.WithoutCancel(ctx)) }()
 
 	versionIDs := make(map[int32]bool)
-	for cursor.Next(mc.ctx) {
+	for cursor.Next(ctx) {
 		var doc bson.M
 		if err := cursor.Decode(&doc); err != nil {
 			return nil, fmt.Errorf("failed to decode migration document: %w", err)
@@ -300,7 +351,7 @@ func (mc *mongoDBConnector) GetVersionsByFile(file string) ([]types.Version, err
 
 	versions := []types.Version{}
 	for versionID := range versionIDs {
-		version, err := mc.GetVersionByID(versionID)
+		version, err := mc.GetVersionByID(ctx, versionID)
 		if err != nil {
 			if errors.Is(err, types.ErrNotFound) {
 				continue
@@ -317,14 +368,16 @@ func (mc *mongoDBConnector) GetVersionsByFile(file string) ([]types.Version, err
 	return versions, nil
 }
 
-func (mc *mongoDBConnector) GetVersionByID(ID int32) (*types.Version, error) {
-	if err := mc.init(); err != nil {
+func (mc *mongoDBConnector) GetVersionByID(ctx context.Context, ID int32) (*types.Version, error) {
+	ctx = normalizeCtx(ctx)
+	_, mdb, err := mc.init(ctx)
+	if err != nil {
 		return nil, err
 	}
 
-	versionsCol := mc.db.Collection(migratorVersionsTable)
+	versionsCol := mdb.Collection(migratorVersionsTable)
 	var doc bson.M
-	err := versionsCol.FindOne(mc.ctx, bson.M{"_id": ID}).Decode(&doc)
+	err = versionsCol.FindOne(ctx, bson.M{"_id": ID}).Decode(&doc)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return nil, fmt.Errorf("%w: version ID %v", types.ErrNotFound, ID)
@@ -340,13 +393,13 @@ func (mc *mongoDBConnector) GetVersionByID(ID int32) (*types.Version, error) {
 		DBMigrations: []types.DBMigration{},
 	}
 
-	migrationsCol := mc.db.Collection(migratorMigrationsTable)
-	cursor, err := migrationsCol.Find(mc.ctx, bson.M{"version_id": ID}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
+	migrationsCol := mdb.Collection(migratorMigrationsTable)
+	cursor, err := migrationsCol.Find(ctx, bson.M{"version_id": ID}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get migrations for version %d: %w", ID, err)
 	}
-	defer cursor.Close(mc.ctx)
-	for cursor.Next(mc.ctx) {
+	defer func() { _ = cursor.Close(context.WithoutCancel(ctx)) }()
+	for cursor.Next(ctx) {
 		var migDoc bson.M
 		if err := cursor.Decode(&migDoc); err != nil {
 			return nil, fmt.Errorf("failed to decode migration document for version %d: %w", ID, err)
@@ -360,14 +413,16 @@ func (mc *mongoDBConnector) GetVersionByID(ID int32) (*types.Version, error) {
 	return version, nil
 }
 
-func (mc *mongoDBConnector) GetDBMigrationByID(ID int32) (*types.DBMigration, error) {
-	if err := mc.init(); err != nil {
+func (mc *mongoDBConnector) GetDBMigrationByID(ctx context.Context, ID int32) (*types.DBMigration, error) {
+	ctx = normalizeCtx(ctx)
+	_, mdb, err := mc.init(ctx)
+	if err != nil {
 		return nil, err
 	}
 
-	col := mc.db.Collection(migratorMigrationsTable)
+	col := mdb.Collection(migratorMigrationsTable)
 	var doc bson.M
-	err := col.FindOne(mc.ctx, bson.M{"_id": ID}).Decode(&doc)
+	err = col.FindOne(ctx, bson.M{"_id": ID}).Decode(&doc)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return nil, fmt.Errorf("%w: DB migration ID %v", types.ErrNotFound, ID)
@@ -379,22 +434,24 @@ func (mc *mongoDBConnector) GetDBMigrationByID(ID int32) (*types.DBMigration, er
 	return &migration, nil
 }
 
-func (mc *mongoDBConnector) GetAppliedMigrations() ([]types.DBMigration, error) {
-	if err := mc.init(); err != nil {
+func (mc *mongoDBConnector) GetAppliedMigrations(ctx context.Context) ([]types.DBMigration, error) {
+	ctx = normalizeCtx(ctx)
+	_, mdb, err := mc.init(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("failed to initialize MongoDB: %w", err)
 	}
 
-	col := mc.db.Collection(migratorMigrationsTable)
+	col := mdb.Collection(migratorMigrationsTable)
 	// Exclude failed rows while remaining backward-compatible with legacy documents that have no status field
 	filter := bson.M{"status": bson.M{"$ne": string(types.MigrationStatusFailed)}}
-	cursor, err := col.Find(mc.ctx, filter, options.Find().SetSort(bson.D{{Key: "name", Value: 1}, {Key: "source_dir", Value: 1}, {Key: "_id", Value: 1}}))
+	cursor, err := col.Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "name", Value: 1}, {Key: "source_dir", Value: 1}, {Key: "_id", Value: 1}}))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get applied migrations: %w", err)
 	}
-	defer cursor.Close(mc.ctx)
+	defer func() { _ = cursor.Close(context.WithoutCancel(ctx)) }()
 
 	migrations := []types.DBMigration{}
-	for cursor.Next(mc.ctx) {
+	for cursor.Next(ctx) {
 		var doc bson.M
 		if err := cursor.Decode(&doc); err != nil {
 			return nil, fmt.Errorf("failed to decode migration document: %w", err)
@@ -408,7 +465,8 @@ func (mc *mongoDBConnector) GetAppliedMigrations() ([]types.DBMigration, error) 
 	return migrations, nil
 }
 
-func (mc *mongoDBConnector) CreateVersion(versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error) {
+func (mc *mongoDBConnector) CreateVersion(ctx context.Context, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error) {
+	ctx = normalizeCtx(ctx)
 	if len(migrations) == 0 {
 		return &types.Summary{
 			Status:    types.VersionStatusCompleted,
@@ -417,41 +475,46 @@ func (mc *mongoDBConnector) CreateVersion(versionName string, action types.Actio
 		}, nil, nil
 	}
 
-	if err := mc.init(); err != nil {
+	if _, _, err := mc.init(ctx); err != nil {
 		return nil, nil, fmt.Errorf("failed to initialize MongoDB: %w", err)
 	}
 
-	tenants, err := mc.GetTenants()
+	tenants, err := mc.GetTenants(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 	plan := buildPlanForTenants(migrations, tenants)
-	return mc.CreateVersionWithPlan(versionName, action, plan, int32(len(tenants)), dryRun)
+	return mc.CreateVersionWithPlan(ctx, versionName, action, plan, int32(len(tenants)), dryRun)
 }
 
-func (mc *mongoDBConnector) updateVersionStatus(versionID int32, status types.VersionStatus) {
-	versionsCol := mc.db.Collection(migratorVersionsTable)
-	if _, err := versionsCol.UpdateOne(mc.ctx, bson.M{"_id": versionID}, bson.M{"$set": bson.M{"status": string(status)}}); err != nil {
-		common.LogError(mc.ctx, "Failed to update MongoDB version %d status to %s: %v", versionID, status, err)
+func (mc *mongoDBConnector) updateVersionStatus(ctx context.Context, mdb *mongo.Database, versionID int32, status types.VersionStatus) {
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
+	defer cancel()
+	versionsCol := mdb.Collection(migratorVersionsTable)
+	if _, err := versionsCol.UpdateOne(auditCtx, bson.M{"_id": versionID}, bson.M{"$set": bson.M{"status": string(status)}}); err != nil {
+		common.LogError(ctx, "Failed to update MongoDB version %d status to %s: %v", versionID, status, err)
 	}
 }
 
-func (mc *mongoDBConnector) executeMongoSchemaTask(versionID int32, action types.Action, task schemaTask, isTenant bool) schemaRunOutcome {
+func (mc *mongoDBConnector) executeMongoSchemaTask(ctx context.Context, client *mongo.Client, mdb *mongo.Database, versionID int32, action types.Action, task schemaTask, isTenant bool) schemaRunOutcome {
 	outcome := schemaRunOutcome{schema: task.schema, isTenant: isTenant}
 	for _, item := range task.items {
 		m := item.migration
 		if action == types.ActionApply {
-			if err := mc.executeMigration(m, task.schema); err != nil {
+			if err := mc.executeMigration(ctx, client, m, task.schema); err != nil {
 				mCopy := m
 				outcome.failedMig = &mCopy
 				outcome.failedErr = err
-				if recErr := mc.recordMigration(versionID, mCopy, task.schema, types.MigrationStatusFailed, err.Error()); recErr != nil {
-					common.LogError(mc.ctx, "Failed to record failed MongoDB migration %s on %s: %v", mCopy.File, task.schema, recErr)
+				auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
+				recErr := mc.recordMigration(auditCtx, mdb, versionID, mCopy, task.schema, types.MigrationStatusFailed, err.Error())
+				cancel()
+				if recErr != nil {
+					common.LogError(ctx, "Failed to record failed MongoDB migration %s on %s: %v", mCopy.File, task.schema, recErr)
 				}
 				return outcome
 			}
 		}
-		if err := mc.recordMigration(versionID, m, task.schema, types.MigrationStatusApplied, ""); err != nil {
+		if err := mc.recordMigration(ctx, mdb, versionID, m, task.schema, types.MigrationStatusApplied, ""); err != nil {
 			mCopy := m
 			outcome.failedMig = &mCopy
 			outcome.failedErr = fmt.Errorf("failed to record migration metadata: %w", err)
@@ -462,7 +525,8 @@ func (mc *mongoDBConnector) executeMongoSchemaTask(versionID int32, action types
 	return outcome
 }
 
-func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error) {
+func (mc *mongoDBConnector) CreateVersionWithPlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error) {
+	ctx = normalizeCtx(ctx)
 	if !hasPlannedWork(plan) {
 		return &types.Summary{
 			Status:    types.VersionStatusCompleted,
@@ -472,7 +536,8 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action typ
 		}, nil, nil
 	}
 
-	if err := mc.init(); err != nil {
+	client, mdb, err := mc.init(ctx)
+	if err != nil {
 		return nil, nil, fmt.Errorf("failed to initialize MongoDB: %w", err)
 	}
 
@@ -482,14 +547,14 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action typ
 	}
 
 	if mc.config.GetTransactionMode() != config.TransactionModeMigration {
-		common.LogWarn(mc.ctx, "MongoDB DDL operations are non-transactional; recording each migration individually (requested transactionMode=%s)", mc.config.GetTransactionMode())
+		common.LogWarn(ctx, "MongoDB DDL operations are non-transactional; recording each migration individually (requested transactionMode=%s)", mc.config.GetTransactionMode())
 	}
 
 	startTime := time.Now()
 
 	// Create version in_progress
-	versionsCol := mc.db.Collection(migratorVersionsTable)
-	versionID, err := mc.getNextSequence("version_id")
+	versionsCol := mdb.Collection(migratorVersionsTable)
+	versionID, err := mc.getNextSequence(ctx, mdb, "version_id")
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to allocate version ID: %w", err)
 	}
@@ -499,7 +564,7 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action typ
 		"status":  string(types.VersionStatusInProgress),
 		"created": startTime,
 	}
-	_, err = versionsCol.InsertOne(mc.ctx, versionDoc)
+	_, err = versionsCol.InsertOne(ctx, versionDoc)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create version: %w", err)
 	}
@@ -510,7 +575,13 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action typ
 	// Phase 1: Single-schema migrations run sequentially before tenant fan-out
 	singleFailed := false
 	for _, task := range singleTasks {
-		outcome := mc.executeMongoSchemaTask(versionID, action, task, false)
+		if err := ctx.Err(); err != nil {
+			m := task.items[0].migration
+			allOutcomes = append(allOutcomes, schemaRunOutcome{schema: task.schema, isTenant: false, failedMig: &m, failedErr: err})
+			singleFailed = true
+			break
+		}
+		outcome := mc.executeMongoSchemaTask(ctx, client, mdb, versionID, action, task, false)
 		allOutcomes = append(allOutcomes, outcome)
 		if outcome.failedMig != nil {
 			singleFailed = true
@@ -524,7 +595,12 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action typ
 		concurrency := mc.config.GetTenantConcurrency()
 		if concurrency <= 1 || len(tenantTasks) == 1 {
 			for _, task := range tenantTasks {
-				outcome := mc.executeMongoSchemaTask(versionID, action, task, true)
+				if err := ctx.Err(); err != nil {
+					m := task.items[0].migration
+					allOutcomes = append(allOutcomes, schemaRunOutcome{schema: task.schema, isTenant: true, failedMig: &m, failedErr: err})
+					break
+				}
+				outcome := mc.executeMongoSchemaTask(ctx, client, mdb, versionID, action, task, true)
 				allOutcomes = append(allOutcomes, outcome)
 				if outcome.failedMig != nil && stopOnFailure {
 					break
@@ -552,7 +628,14 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action typ
 						if stopOnFailure && stopFlag.Load() {
 							return
 						}
-						outcome := mc.executeMongoSchemaTask(versionID, action, tenantTasks[idx], true)
+						if err := ctx.Err(); err != nil {
+							m := tenantTasks[idx].items[0].migration
+							tenantOutcomes[idx] = schemaRunOutcome{schema: tenantTasks[idx].schema, isTenant: true, failedMig: &m, failedErr: err}
+							ran[idx] = true
+							stopFlag.Store(true)
+							return
+						}
+						outcome := mc.executeMongoSchemaTask(ctx, client, mdb, versionID, action, tenantTasks[idx], true)
 						tenantOutcomes[idx] = outcome
 						ran[idx] = true
 						if outcome.failedMig != nil && stopOnFailure {
@@ -578,9 +661,11 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action typ
 	firstFailure := aggregateOutcomesIntoSummary(summary, allOutcomes)
 	summary.Duration = time.Since(startTime).Seconds()
 
-	mc.updateVersionStatus(versionID, summary.Status)
+	mc.updateVersionStatus(ctx, mdb, versionID, summary.Status)
 
-	version, err := mc.GetVersionByID(versionID)
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
+	version, err := mc.GetVersionByID(readCtx, versionID)
+	cancel()
 	if err != nil {
 		version = &types.Version{
 			ID:           versionID,
@@ -598,8 +683,10 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(versionName string, action typ
 	return summary, version, nil
 }
 
-func (mc *mongoDBConnector) CreateTenant(tenantName string, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error) {
-	if err := mc.init(); err != nil {
+func (mc *mongoDBConnector) CreateTenant(ctx context.Context, tenantName string, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error) {
+	ctx = normalizeCtx(ctx)
+	client, mdb, err := mc.init(ctx)
+	if err != nil {
 		return nil, nil, fmt.Errorf("failed to initialize MongoDB: %w", err)
 	}
 
@@ -619,18 +706,18 @@ func (mc *mongoDBConnector) CreateTenant(tenantName string, versionName string, 
 	startTime := time.Now()
 
 	// Create tenant
-	collectionName := mc.getTenantCollectionName()
+	collectionName := mc.getTenantCollectionName(ctx)
 	fieldName := mc.getTenantFieldName()
-	tenantsCol := mc.db.Collection(collectionName)
+	tenantsCol := mdb.Collection(collectionName)
 	tenantDoc := bson.M{fieldName: tenantName, "created": startTime}
-	_, err := tenantsCol.InsertOne(mc.ctx, tenantDoc)
+	_, err = tenantsCol.InsertOne(ctx, tenantDoc)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create tenant: %w", err)
 	}
 
 	// Create version in_progress
-	versionsCol := mc.db.Collection(migratorVersionsTable)
-	versionID, err := mc.getNextSequence("version_id")
+	versionsCol := mdb.Collection(migratorVersionsTable)
+	versionID, err := mc.getNextSequence(ctx, mdb, "version_id")
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to allocate version ID: %w", err)
 	}
@@ -640,7 +727,7 @@ func (mc *mongoDBConnector) CreateTenant(tenantName string, versionName string, 
 		"status":  string(types.VersionStatusInProgress),
 		"created": startTime,
 	}
-	_, err = versionsCol.InsertOne(mc.ctx, versionDoc)
+	_, err = versionsCol.InsertOne(ctx, versionDoc)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create version: %w", err)
 	}
@@ -649,7 +736,7 @@ func (mc *mongoDBConnector) CreateTenant(tenantName string, versionName string, 
 	for i, m := range tenantMigrations {
 		items = append(items, plannedItem{planIdx: i, migration: m})
 	}
-	outcome := mc.executeMongoSchemaTask(versionID, action, schemaTask{schema: tenantName, items: items}, true)
+	outcome := mc.executeMongoSchemaTask(ctx, client, mdb, versionID, action, schemaTask{schema: tenantName, items: items}, true)
 	summary := &types.Summary{
 		VersionID: versionID,
 		StartedAt: graphql.Time{Time: startTime},
@@ -658,9 +745,11 @@ func (mc *mongoDBConnector) CreateTenant(tenantName string, versionName string, 
 	firstFailure := aggregateOutcomesIntoSummary(summary, []schemaRunOutcome{outcome})
 	summary.Duration = time.Since(startTime).Seconds()
 
-	mc.updateVersionStatus(versionID, summary.Status)
+	mc.updateVersionStatus(ctx, mdb, versionID, summary.Status)
 
-	version, err := mc.GetVersionByID(versionID)
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
+	version, err := mc.GetVersionByID(readCtx, versionID)
+	cancel()
 	if err != nil {
 		version = &types.Version{
 			ID:           versionID,
@@ -700,8 +789,8 @@ func generateLockOwnerID() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func (mc *mongoDBConnector) tryAcquireLock(ownerID string, ttl time.Duration) (bool, error) {
-	locksCol := mc.db.Collection(migratorLocksTable)
+func (mc *mongoDBConnector) tryAcquireLock(ctx context.Context, mdb *mongo.Database, ownerID string, ttl time.Duration) (bool, error) {
+	locksCol := mdb.Collection(migratorLocksTable)
 	now := time.Now().UTC()
 	doc := bson.M{
 		"_id":        migratorLockName,
@@ -710,12 +799,12 @@ func (mc *mongoDBConnector) tryAcquireLock(ownerID string, ttl time.Duration) (b
 		"expires_at": now.Add(ttl),
 	}
 
-	_, err := locksCol.InsertOne(mc.ctx, doc)
+	_, err := locksCol.InsertOne(ctx, doc)
 	if err == nil {
 		return true, nil
 	}
 	if !mongo.IsDuplicateKeyError(err) {
-		return false, fmt.Errorf("failed to acquire MongoDB lock: %v", err)
+		return false, fmt.Errorf("failed to acquire MongoDB lock: %w", err)
 	}
 
 	// Lock document exists; attempt atomic takeover if its lease has expired
@@ -730,14 +819,14 @@ func (mc *mongoDBConnector) tryAcquireLock(ownerID string, ttl time.Duration) (b
 			"expires_at": now.Add(ttl),
 		},
 	}
-	res, err := locksCol.UpdateOne(mc.ctx, filter, update)
+	res, err := locksCol.UpdateOne(ctx, filter, update)
 	if err != nil {
-		return false, fmt.Errorf("failed to check expired MongoDB lock: %v", err)
+		return false, fmt.Errorf("failed to check expired MongoDB lock: %w", err)
 	}
 	return res.ModifiedCount == 1, nil
 }
 
-func (mc *mongoDBConnector) startLockRenewal(ownerID string, ttl time.Duration) (context.CancelFunc, chan struct{}) {
+func (mc *mongoDBConnector) startLockRenewal(logCtx context.Context, locksCol *mongo.Collection, ownerID string, ttl time.Duration) (context.CancelFunc, chan struct{}) {
 	renewCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	interval := ttl / 3
@@ -749,7 +838,6 @@ func (mc *mongoDBConnector) startLockRenewal(ownerID string, ttl time.Duration) 
 		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		locksCol := mc.db.Collection(migratorLocksTable)
 		for {
 			select {
 			case <-renewCtx.Done():
@@ -763,7 +851,7 @@ func (mc *mongoDBConnector) startLockRenewal(ownerID string, ttl time.Duration) 
 				)
 				opCancel()
 				if err != nil && renewCtx.Err() == nil {
-					common.LogWarn(mc.ctx, "Failed to renew MongoDB lock: %v", err)
+					common.LogWarn(logCtx, "Failed to renew MongoDB lock: %v", err)
 				}
 			}
 		}
@@ -772,7 +860,19 @@ func (mc *mongoDBConnector) startLockRenewal(ownerID string, ttl time.Duration) 
 	return cancel, done
 }
 
-func (mc *mongoDBConnector) AcquireLock() error {
+func (mc *mongoDBConnector) AcquireLock(ctx context.Context) error {
+	ctx = normalizeCtx(ctx)
+	// Serialize behind any in-flight init() and check lock state without holding initMu during lock wait.
+	mc.initMu.Lock()
+	alreadyHeld := mc.hasLock()
+	mc.initMu.Unlock()
+	if alreadyHeld {
+		return fmt.Errorf("%w: lock is already held by this connector", types.ErrLockAlreadyHeld)
+	}
+	return mc.acquireLockCore(ctx)
+}
+
+func (mc *mongoDBConnector) acquireLockCore(ctx context.Context) error {
 	mc.lockMu.Lock()
 	if mc.lockOwner != "" {
 		mc.lockMu.Unlock()
@@ -780,37 +880,39 @@ func (mc *mongoDBConnector) AcquireLock() error {
 	}
 	mc.lockMu.Unlock()
 
-	if err := mc.connect(); err != nil {
+	_, mdb, err := mc.getClientAndDB(ctx)
+	if err != nil {
 		return err
 	}
-	if err := mc.ensureLockIndex(); err != nil {
+	if err := mc.ensureLockIndex(ctx, mdb); err != nil {
 		return err
 	}
 
 	ownerID, err := generateLockOwnerID()
 	if err != nil {
-		return fmt.Errorf("failed to generate lock owner ID: %v", err)
+		return fmt.Errorf("failed to generate lock owner ID: %w", err)
 	}
 
 	timeout := mc.config.GetLockTimeout()
 	deadline := time.Now().Add(timeout)
 	ttl := mc.getLockTTL()
 	retryInterval := mc.getLockRetryInterval()
+	locksCol := mdb.Collection(migratorLocksTable)
 
 	for {
-		acquired, err := mc.tryAcquireLock(ownerID, ttl)
+		acquired, err := mc.tryAcquireLock(ctx, mdb, ownerID, ttl)
 		if err != nil {
 			return err
 		}
 		if acquired {
-			stop, done := mc.startLockRenewal(ownerID, ttl)
+			stop, done := mc.startLockRenewal(context.WithoutCancel(ctx), locksCol, ownerID, ttl)
 			mc.lockMu.Lock()
 			if mc.lockOwner != "" {
 				mc.lockMu.Unlock()
 				stop()
 				<-done
 				releaseCtx, cancel := context.WithTimeout(context.Background(), defaultLockReleaseTimeout)
-				_, _ = mc.db.Collection(migratorLocksTable).DeleteOne(releaseCtx, bson.M{"_id": migratorLockName, "owner": ownerID})
+				_, _ = locksCol.DeleteOne(releaseCtx, bson.M{"_id": migratorLockName, "owner": ownerID})
 				cancel()
 				return fmt.Errorf("%w: lock is already held by this connector", types.ErrLockAlreadyHeld)
 			}
@@ -818,7 +920,7 @@ func (mc *mongoDBConnector) AcquireLock() error {
 			mc.lockStop = stop
 			mc.lockRenewEnd = done
 			mc.lockMu.Unlock()
-			common.LogDebug(mc.ctx, "MongoDB lock acquired")
+			common.LogDebug(ctx, "MongoDB lock acquired")
 			return nil
 		}
 
@@ -833,15 +935,23 @@ func (mc *mongoDBConnector) AcquireLock() error {
 		}
 		timer := time.NewTimer(wait)
 		select {
-		case <-mc.ctx.Done():
+		case <-ctx.Done():
 			timer.Stop()
-			return fmt.Errorf("context canceled while waiting for database lock: %v", mc.ctx.Err())
+			return fmt.Errorf("context canceled while waiting for database lock: %w", ctx.Err())
 		case <-timer.C:
 		}
 	}
 }
 
-func (mc *mongoDBConnector) ReleaseLock() error {
+func (mc *mongoDBConnector) ReleaseLock(ctx context.Context) error {
+	ctx = normalizeCtx(ctx)
+	mc.initDDLMu.Lock()
+	owner, stop, done := mc.takeLockState()
+	mc.initDDLMu.Unlock()
+	return mc.releaseLockState(ctx, owner, stop, done)
+}
+
+func (mc *mongoDBConnector) takeLockState() (string, context.CancelFunc, chan struct{}) {
 	mc.lockMu.Lock()
 	owner := mc.lockOwner
 	stop := mc.lockStop
@@ -850,6 +960,15 @@ func (mc *mongoDBConnector) ReleaseLock() error {
 	mc.lockStop = nil
 	mc.lockRenewEnd = nil
 	mc.lockMu.Unlock()
+	return owner, stop, done
+}
+
+func (mc *mongoDBConnector) releaseLockCore(ctx context.Context) error {
+	owner, stop, done := mc.takeLockState()
+	return mc.releaseLockState(ctx, owner, stop, done)
+}
+
+func (mc *mongoDBConnector) releaseLockState(ctx context.Context, owner string, stop context.CancelFunc, done chan struct{}) error {
 
 	if owner == "" {
 		return nil
@@ -860,48 +979,66 @@ func (mc *mongoDBConnector) ReleaseLock() error {
 		<-done
 	}
 
-	if mc.db == nil {
+	mc.connMu.RLock()
+	mdb := mc.db
+	mc.connMu.RUnlock()
+	if mdb == nil {
 		return nil
 	}
 
 	releaseCtx, cancel := context.WithTimeout(context.Background(), defaultLockReleaseTimeout)
 	defer cancel()
 
-	locksCol := mc.db.Collection(migratorLocksTable)
+	locksCol := mdb.Collection(migratorLocksTable)
 	_, err := locksCol.DeleteOne(releaseCtx, bson.M{"_id": migratorLockName, "owner": owner})
 	if err != nil {
-		return fmt.Errorf("failed to release MongoDB lock: %v", err)
+		return fmt.Errorf("failed to release MongoDB lock: %w", err)
 	}
-	common.LogDebug(mc.ctx, "MongoDB lock released")
+	common.LogDebug(ctx, "MongoDB lock released")
 	return nil
 }
 
-func (mc *mongoDBConnector) HealthCheck() error {
-	if !mc.initialised {
-		return mc.init()
+func (mc *mongoDBConnector) HealthCheck(ctx context.Context) error {
+	ctx = normalizeCtx(ctx)
+	mc.connMu.RLock()
+	initDone := mc.initialised
+	client := mc.client
+	mc.connMu.RUnlock()
+	if !initDone || client == nil {
+		_, _, err := mc.init(ctx)
+		return err
 	}
-	return mc.client.Ping(mc.ctx, nil)
+	return client.Ping(ctx, nil)
 }
 
 func (mc *mongoDBConnector) Dispose() {
-	if err := mc.ReleaseLock(); err != nil {
-		common.LogError(mc.ctx, "Failed to release MongoDB lock during dispose: %v", err)
+	disposeCtx := context.Background()
+	if err := mc.ReleaseLock(disposeCtx); err != nil {
+		common.LogError(disposeCtx, "Failed to release MongoDB lock during dispose: %v", err)
 	}
-	if mc.client != nil {
-		mc.client.Disconnect(mc.ctx)
+	mc.connMu.Lock()
+	client := mc.client
+	mc.client = nil
+	mc.db = nil
+	mc.initialised = false
+	mc.connMu.Unlock()
+	if client != nil {
+		discCtx, cancel := context.WithTimeout(context.Background(), defaultLockReleaseTimeout)
+		defer cancel()
+		_ = client.Disconnect(discCtx)
 	}
 }
 
 // Helper methods
 
-func (mc *mongoDBConnector) getTenantCollectionName() string {
+func (mc *mongoDBConnector) getTenantCollectionName(ctx context.Context) string {
 	// Check if custom tenant select is configured
 	// Format: "collection_name" or "collection_name.field_name"
 	tenantSelect := mc.config.GetTenantSelect()
 	if tenantSelect != "" {
 		// Log warning if using deprecated field
 		if mc.config.IsUsingDeprecatedTenantSelectSQL() {
-			common.LogWarn(mc.ctx, "tenantSelectSQL is deprecated since v2025.1.0 and will be removed in v2027.0.0. Use tenantSelect instead.")
+			common.LogWarn(ctx, "tenantSelectSQL is deprecated since v2025.1.0 and will be removed in v2027.0.0. Use tenantSelect instead.")
 		}
 		// Parse collection name (before dot if present)
 		parts := strings.Split(tenantSelect, ".")
@@ -934,8 +1071,8 @@ func (mc *mongoDBConnector) convertToTime(v interface{}) time.Time {
 	}
 }
 
-func (mc *mongoDBConnector) executeMigration(migration types.Migration, dbName string) error {
-	targetDB := mc.client.Database(dbName)
+func (mc *mongoDBConnector) executeMigration(ctx context.Context, client *mongo.Client, migration types.Migration, dbName string) error {
+	targetDB := client.Database(dbName)
 
 	// Replace schema placeholder
 	schemaPlaceHolder := mc.config.SchemaPlaceHolder
@@ -953,8 +1090,8 @@ func (mc *mongoDBConnector) executeMigration(migration types.Migration, dbName s
 			continue
 		}
 
-		if err := mc.executeMongoDBCommand(targetDB, line); err != nil {
-			common.LogError(mc.ctx, "Failed to execute command in migration %s (database %s): %v", migration.File, dbName, err)
+		if err := mc.executeMongoDBCommand(ctx, client, targetDB, line); err != nil {
+			common.LogError(ctx, "Failed to execute command in migration %s (database %s): %v", migration.File, dbName, err)
 			return err
 		}
 	}
@@ -962,7 +1099,7 @@ func (mc *mongoDBConnector) executeMigration(migration types.Migration, dbName s
 }
 
 // executeMongoDBCommand parses and executes a MongoDB command
-func (mc *mongoDBConnector) executeMongoDBCommand(targetDB *mongo.Database, command string) error {
+func (mc *mongoDBConnector) executeMongoDBCommand(ctx context.Context, client *mongo.Client, targetDB *mongo.Database, command string) error {
 	command = strings.TrimSpace(command)
 
 	// Match pattern: db.collectionName.operation(...) or db.getSiblingDB('dbname').collectionName.operation(...)
@@ -990,7 +1127,7 @@ func (mc *mongoDBConnector) executeMongoDBCommand(targetDB *mongo.Database, comm
 		}
 
 		dbName := command[start+1 : start+1+end]
-		targetDB = mc.client.Database(dbName)
+		targetDB = client.Database(dbName)
 
 		// Find the collection part after getSiblingDB('dbname').
 		dotAfterDB := strings.Index(command[start+1+end:], ".")
@@ -1021,21 +1158,21 @@ func (mc *mongoDBConnector) executeMongoDBCommand(targetDB *mongo.Database, comm
 	// Handle different operations
 	switch operation {
 	case "insertOne":
-		return mc.handleInsertOne(col, rest[opEnd:])
+		return mc.handleInsertOne(ctx, col, rest[opEnd:])
 	case "createIndex":
-		return mc.handleCreateIndex(col, rest[opEnd:])
+		return mc.handleCreateIndex(ctx, col, rest[opEnd:])
 	case "updateMany":
-		return mc.handleUpdateMany(col, rest[opEnd:])
+		return mc.handleUpdateMany(ctx, col, rest[opEnd:])
 	case "updateOne":
-		return mc.handleUpdateOne(col, rest[opEnd:])
+		return mc.handleUpdateOne(ctx, col, rest[opEnd:])
 	default:
-		common.LogWarn(mc.ctx, "Unsupported operation: %s", operation)
+		common.LogWarn(ctx, "Unsupported operation: %s", operation)
 		return nil
 	}
 }
 
 // handleInsertOne executes insertOne operation
-func (mc *mongoDBConnector) handleInsertOne(col *mongo.Collection, args string) error {
+func (mc *mongoDBConnector) handleInsertOne(ctx context.Context, col *mongo.Collection, args string) error {
 	// Extract JSON document from insertOne({...})
 	start := strings.Index(args, "{")
 	end := strings.LastIndex(args, "}")
@@ -1051,15 +1188,15 @@ func (mc *mongoDBConnector) handleInsertOne(col *mongo.Collection, args string) 
 	// Parse JSON to BSON
 	var doc bson.M
 	if err := bson.UnmarshalExtJSON([]byte(jsonDoc), false, &doc); err != nil {
-		return fmt.Errorf("failed to parse document: %v", err)
+		return fmt.Errorf("failed to parse document: %w", err)
 	}
 
-	_, err := col.InsertOne(mc.ctx, doc)
+	_, err := col.InsertOne(ctx, doc)
 	return err
 }
 
 // handleCreateIndex executes createIndex operation
-func (mc *mongoDBConnector) handleCreateIndex(col *mongo.Collection, args string) error {
+func (mc *mongoDBConnector) handleCreateIndex(ctx context.Context, col *mongo.Collection, args string) error {
 	// Extract index spec and options from createIndex({...}, {...})
 	start := strings.Index(args, "{")
 	if start == -1 {
@@ -1093,7 +1230,7 @@ func (mc *mongoDBConnector) handleCreateIndex(col *mongo.Collection, args string
 	// Parse index specification
 	var keys bson.D
 	if err := bson.UnmarshalExtJSON([]byte(indexSpec), false, &keys); err != nil {
-		return fmt.Errorf("failed to parse index spec: %v", err)
+		return fmt.Errorf("failed to parse index spec: %w", err)
 	}
 
 	// Check for options (second argument)
@@ -1115,7 +1252,7 @@ func (mc *mongoDBConnector) handleCreateIndex(col *mongo.Collection, args string
 		}
 	}
 
-	_, err := col.Indexes().CreateOne(mc.ctx, mongo.IndexModel{
+	_, err := col.Indexes().CreateOne(ctx, mongo.IndexModel{
 		Keys:    keys,
 		Options: opts,
 	})
@@ -1123,17 +1260,17 @@ func (mc *mongoDBConnector) handleCreateIndex(col *mongo.Collection, args string
 }
 
 // handleUpdateMany executes updateMany operation
-func (mc *mongoDBConnector) handleUpdateMany(col *mongo.Collection, args string) error {
-	return mc.handleUpdate(col, args, true)
+func (mc *mongoDBConnector) handleUpdateMany(ctx context.Context, col *mongo.Collection, args string) error {
+	return mc.handleUpdate(ctx, col, args, true)
 }
 
 // handleUpdateOne executes updateOne operation
-func (mc *mongoDBConnector) handleUpdateOne(col *mongo.Collection, args string) error {
-	return mc.handleUpdate(col, args, false)
+func (mc *mongoDBConnector) handleUpdateOne(ctx context.Context, col *mongo.Collection, args string) error {
+	return mc.handleUpdate(ctx, col, args, false)
 }
 
 // handleUpdate executes update operations (updateOne or updateMany)
-func (mc *mongoDBConnector) handleUpdate(col *mongo.Collection, args string, many bool) error {
+func (mc *mongoDBConnector) handleUpdate(ctx context.Context, col *mongo.Collection, args string, many bool) error {
 	// Extract filter and update documents from updateMany({filter}, {update}, {options})
 	start := strings.Index(args, "{")
 	if start == -1 {
@@ -1165,7 +1302,7 @@ func (mc *mongoDBConnector) handleUpdate(col *mongo.Collection, args string, man
 	// Parse filter
 	var filter bson.M
 	if err := bson.UnmarshalExtJSON([]byte(filterJSON), false, &filter); err != nil {
-		return fmt.Errorf("failed to parse filter: %v", err)
+		return fmt.Errorf("failed to parse filter: %w", err)
 	}
 
 	// Find second argument (update document)
@@ -1208,15 +1345,15 @@ func (mc *mongoDBConnector) handleUpdate(col *mongo.Collection, args string, man
 	// Parse update document
 	var update bson.M
 	if err := bson.UnmarshalExtJSON([]byte(updateJSON), false, &update); err != nil {
-		return fmt.Errorf("failed to parse update document: %v", err)
+		return fmt.Errorf("failed to parse update document: %w", err)
 	}
 
 	// Execute update
 	if many {
-		_, err := col.UpdateMany(mc.ctx, filter, update)
+		_, err := col.UpdateMany(ctx, filter, update)
 		return err
 	}
-	_, err := col.UpdateOne(mc.ctx, filter, update)
+	_, err := col.UpdateOne(ctx, filter, update)
 	return err
 }
 
@@ -1282,9 +1419,9 @@ func (mc *mongoDBConnector) jsToJSON(js string) string {
 	return builder.String()
 }
 
-func (mc *mongoDBConnector) recordMigration(versionID int32, migration types.Migration, schema string, status types.MigrationStatus, errMsg string) error {
-	col := mc.db.Collection(migratorMigrationsTable)
-	migrationID, err := mc.getNextSequence("migration_id")
+func (mc *mongoDBConnector) recordMigration(ctx context.Context, mdb *mongo.Database, versionID int32, migration types.Migration, schema string, status types.MigrationStatus, errMsg string) error {
+	col := mdb.Collection(migratorMigrationsTable)
+	migrationID, err := mc.getNextSequence(ctx, mdb, "migration_id")
 	if err != nil {
 		return fmt.Errorf("failed to allocate migration ID: %w", err)
 	}
@@ -1304,25 +1441,25 @@ func (mc *mongoDBConnector) recordMigration(versionID int32, migration types.Mig
 		"error":      errMsg,
 	}
 
-	_, err = col.InsertOne(mc.ctx, doc)
+	_, err = col.InsertOne(ctx, doc)
 	if err != nil {
-		common.LogError(mc.ctx, "Failed to record migration: %v", err)
+		common.LogError(ctx, "Failed to record migration: %v", err)
 		return err
 	}
 	return nil
 }
 
-func (mc *mongoDBConnector) getNextSequence(name string) (int32, error) {
+func (mc *mongoDBConnector) getNextSequence(ctx context.Context, mdb *mongo.Database, name string) (int32, error) {
 	mc.seqMu.Lock()
 	defer mc.seqMu.Unlock()
 
-	col := mc.db.Collection("migrator_counters")
+	col := mdb.Collection("migrator_counters")
 	filter := bson.M{"_id": name}
 	update := bson.M{"$inc": bson.M{"seq": 1}}
 	opts := options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)
 
 	var result bson.M
-	err := col.FindOneAndUpdate(mc.ctx, filter, update, opts).Decode(&result)
+	err := col.FindOneAndUpdate(ctx, filter, update, opts).Decode(&result)
 	if err != nil {
 		return 0, fmt.Errorf("failed to increment sequence %q: %w", name, err)
 	}

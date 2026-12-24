@@ -3,6 +3,7 @@ package loader
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"testing"
 
@@ -11,37 +12,64 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/lukaszbudnik/migrator/config"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+type failingReadCloser struct {
+	err error
+}
+
+func (f *failingReadCloser) Read([]byte) (int, error) { return 0, f.err }
+func (f *failingReadCloser) Close() error             { return nil }
 
 type mockS3Client struct {
 	S3APIClient
+	listErr    error
+	getObjErr  error
+	getObjBody io.ReadCloser
 }
 
 func (m *mockS3Client) ListObjectsV2(context.Context, *s3.ListObjectsV2Input, ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
 	return &s3.ListObjectsV2Output{}, nil
 }
 
 func (m *mockS3Client) GetObject(ctx context.Context, input *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	if m.getObjErr != nil {
+		return nil, m.getObjErr
+	}
+	if m.getObjBody != nil {
+		return &s3.GetObjectOutput{Body: m.getObjBody}, nil
+	}
 	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader([]byte(*input.Key)))}, nil
 }
 
 type mockS3ClientFactory struct {
 	client S3APIClient
+	err    error
 }
 
 func (f *mockS3ClientFactory) NewClient(ctx context.Context) (S3APIClient, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
 	return f.client, nil
 }
 
-type mockS3PaginatorFactory struct{}
+type mockS3PaginatorFactory struct {
+	pageErr error
+}
 
 func (f *mockS3PaginatorFactory) NewListObjectsV2Paginator(client S3APIClient, input *s3.ListObjectsV2Input) S3ListObjectsV2Paginator {
-	return &mockS3Paginator{prefix: *input.Prefix, called: false}
+	return &mockS3Paginator{prefix: *input.Prefix, called: false, err: f.pageErr}
 }
 
 type mockS3Paginator struct {
 	prefix string
 	called bool
+	err    error
 }
 
 func (m *mockS3Paginator) HasMorePages() bool {
@@ -50,6 +78,9 @@ func (m *mockS3Paginator) HasMorePages() bool {
 
 func (m *mockS3Paginator) NextPage(ctx context.Context, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
 	m.called = true
+	if m.err != nil {
+		return nil, m.err
+	}
 
 	var contents []types.Object
 	switch m.prefix {
@@ -115,7 +146,7 @@ func (m *mockS3Paginator) NextPage(ctx context.Context, optFns ...func(*s3.Optio
 func TestS3GetSourceMigrations(t *testing.T) {
 	mock := &mockS3Client{}
 
-	config := &config.Config{
+	cfg := &config.Config{
 		BaseLocation:     "s3://your-bucket-migrator",
 		SingleMigrations: []string{"migrations/config", "migrations/ref"},
 		TenantMigrations: []string{"migrations/tenants"},
@@ -123,18 +154,15 @@ func TestS3GetSourceMigrations(t *testing.T) {
 		TenantScripts:    []string{"migrations/tenants-scripts"},
 	}
 
-	loader := &s3Loader{
-		baseLoader:       baseLoader{context.TODO(), config},
+	ldr := &s3Loader{
+		baseLoader:       baseLoader{config: cfg},
 		clientFactory:    &mockS3ClientFactory{client: mock},
 		paginatorFactory: &mockS3PaginatorFactory{},
 	}
 
-	client, err := loader.getClientFactory().NewClient(context.TODO())
-	assert.NoError(t, err)
-	migrations, err := loader.doGetSourceMigrations(client)
-	assert.NoError(t, err)
-
-	assert.Len(t, migrations, 12)
+	migrations, err := ldr.GetSourceMigrations(context.Background())
+	require.NoError(t, err)
+	require.Len(t, migrations, 12)
 
 	assert.Contains(t, migrations[0].File, "migrations/config/201602160001.sql")
 	assert.Contains(t, migrations[1].File, "migrations/config/201602160002.sql")
@@ -148,13 +176,12 @@ func TestS3GetSourceMigrations(t *testing.T) {
 	assert.Contains(t, migrations[9].File, "migrations/tenants-scripts/cleanup.sql")
 	assert.Contains(t, migrations[10].File, "migrations/tenants-scripts/recreate-triggers.sql")
 	assert.Contains(t, migrations[11].File, "migrations/tenants-scripts/run-reports.sql")
-
 }
 
 func TestS3GetSourceMigrationsBucketWithPrefix(t *testing.T) {
 	mock := &mockS3Client{}
 
-	config := &config.Config{
+	cfg := &config.Config{
 		BaseLocation:     "s3://your-bucket-migrator/application-x/prod/",
 		SingleMigrations: []string{"migrations/config", "migrations/ref"},
 		TenantMigrations: []string{"migrations/tenants"},
@@ -162,17 +189,14 @@ func TestS3GetSourceMigrationsBucketWithPrefix(t *testing.T) {
 		TenantScripts:    []string{"migrations/tenants-scripts"},
 	}
 
-	loader := &s3Loader{
-		baseLoader:       baseLoader{context.TODO(), config},
+	ldr := &s3Loader{
+		baseLoader:       baseLoader{config: cfg},
 		clientFactory:    &mockS3ClientFactory{client: mock},
 		paginatorFactory: &mockS3PaginatorFactory{},
 	}
-	client, err := loader.getClientFactory().NewClient(context.TODO())
-	assert.NoError(t, err)
-	migrations, err := loader.doGetSourceMigrations(client)
-	assert.NoError(t, err)
-
-	assert.Len(t, migrations, 12)
+	migrations, err := ldr.GetSourceMigrations(context.Background())
+	require.NoError(t, err)
+	require.Len(t, migrations, 12)
 
 	assert.Contains(t, migrations[0].File, "application-x/prod/migrations/config/201602160001.sql")
 	assert.Contains(t, migrations[1].File, "application-x/prod/migrations/config/201602160002.sql")
@@ -191,7 +215,7 @@ func TestS3GetSourceMigrationsBucketWithPrefix(t *testing.T) {
 func TestS3HealthCheck(t *testing.T) {
 	mock := &mockS3Client{}
 
-	config := &config.Config{
+	cfg := &config.Config{
 		BaseLocation:     "s3://your-bucket-migrator",
 		SingleMigrations: []string{"migrations/config", "migrations/ref"},
 		TenantMigrations: []string{"migrations/tenants"},
@@ -199,14 +223,88 @@ func TestS3HealthCheck(t *testing.T) {
 		TenantScripts:    []string{"migrations/tenants-scripts"},
 	}
 
-	loader := &s3Loader{
-		baseLoader:       baseLoader{context.TODO(), config},
+	ldr := &s3Loader{
+		baseLoader:       baseLoader{config: cfg},
 		clientFactory:    &mockS3ClientFactory{client: mock},
 		paginatorFactory: &mockS3PaginatorFactory{},
 	}
-	client, err := loader.getClientFactory().NewClient(context.TODO())
-	assert.NoError(t, err)
-	err = loader.doHealthCheck(client)
+	assert.NoError(t, ldr.HealthCheck(context.Background()))
+}
 
-	assert.Nil(t, err)
+func TestS3ErrorPaths(t *testing.T) {
+	cfg := &config.Config{
+		BaseLocation:     "s3://your-bucket-migrator",
+		SingleMigrations: []string{"migrations/config"},
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t.Run("canceled context", func(t *testing.T) {
+		ldr := &s3Loader{
+			baseLoader:       baseLoader{config: cfg},
+			clientFactory:    &mockS3ClientFactory{client: &mockS3Client{}},
+			paginatorFactory: &mockS3PaginatorFactory{},
+		}
+		_, err := ldr.GetSourceMigrations(canceledCtx)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.ErrorIs(t, ldr.HealthCheck(canceledCtx), context.Canceled)
+	})
+
+	t.Run("NewClient error", func(t *testing.T) {
+		want := errors.New("aws config boom")
+		ldr := &s3Loader{
+			baseLoader:       baseLoader{config: cfg},
+			clientFactory:    &mockS3ClientFactory{err: want},
+			paginatorFactory: &mockS3PaginatorFactory{},
+		}
+		_, err := ldr.GetSourceMigrations(context.Background())
+		assert.ErrorIs(t, err, want)
+		assert.ErrorIs(t, ldr.HealthCheck(context.Background()), want)
+	})
+
+	t.Run("paginator NextPage error", func(t *testing.T) {
+		want := errors.New("list failed")
+		ldr := &s3Loader{
+			baseLoader:       baseLoader{config: cfg},
+			clientFactory:    &mockS3ClientFactory{client: &mockS3Client{}},
+			paginatorFactory: &mockS3PaginatorFactory{pageErr: want},
+		}
+		_, err := ldr.GetSourceMigrations(context.Background())
+		assert.ErrorIs(t, err, want)
+		assert.Contains(t, err.Error(), "failed to list S3 objects")
+	})
+
+	t.Run("GetObject error", func(t *testing.T) {
+		want := errors.New("get object failed")
+		ldr := &s3Loader{
+			baseLoader:       baseLoader{config: cfg},
+			clientFactory:    &mockS3ClientFactory{client: &mockS3Client{getObjErr: want}},
+			paginatorFactory: &mockS3PaginatorFactory{},
+		}
+		_, err := ldr.GetSourceMigrations(context.Background())
+		assert.ErrorIs(t, err, want)
+		assert.Contains(t, err.Error(), "failed to get S3 object")
+	})
+
+	t.Run("Body Read error", func(t *testing.T) {
+		want := errors.New("stream read failed")
+		ldr := &s3Loader{
+			baseLoader:       baseLoader{config: cfg},
+			clientFactory:    &mockS3ClientFactory{client: &mockS3Client{getObjBody: &failingReadCloser{err: want}}},
+			paginatorFactory: &mockS3PaginatorFactory{},
+		}
+		_, err := ldr.GetSourceMigrations(context.Background())
+		assert.ErrorIs(t, err, want)
+		assert.Contains(t, err.Error(), "failed to read S3 object")
+	})
+
+	t.Run("HealthCheck ListObjectsV2 error", func(t *testing.T) {
+		want := errors.New("access denied")
+		ldr := &s3Loader{
+			baseLoader:       baseLoader{config: cfg},
+			clientFactory:    &mockS3ClientFactory{client: &mockS3Client{listErr: want}},
+			paginatorFactory: &mockS3PaginatorFactory{},
+		}
+		assert.ErrorIs(t, ldr.HealthCheck(context.Background()), want)
+	})
 }

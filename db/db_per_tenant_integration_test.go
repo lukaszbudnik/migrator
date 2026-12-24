@@ -78,12 +78,12 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 			// Ensure at least one initial tenant exists
 			setupConn, err := db.New(newIntegrationTestContext(), cfg)
 			assert.Nil(t, err)
-			initialTenants, err := setupConn.GetTenants()
+			initialTenants, err := setupConn.GetTenants(context.Background())
 			assert.Nil(t, err)
 			if len(initialTenants) == 0 {
-				_, _, err = setupConn.CreateTenant(fmt.Sprintf("pt_init_%d", time.Now().UnixNano()), "pt-init-tenant", types.ActionSync, []types.Migration{}, false)
+				_, _, err = setupConn.CreateTenant(context.Background(), fmt.Sprintf("pt_init_%d", time.Now().UnixNano()), "pt-init-tenant", types.ActionSync, []types.Migration{}, false)
 				assert.Nil(t, err)
-				initialTenants, err = setupConn.GetTenants()
+				initialTenants, err = setupConn.GetTenants(context.Background())
 				assert.Nil(t, err)
 			}
 			setupConn.Dispose()
@@ -176,7 +176,7 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 
 			// 1. Apply initial migrations to existing tenants
 			c := newCoord()
-			v1Res, err := c.CreateVersion(fmt.Sprintf("pt-v1-%d", ts), types.ActionApply, false)
+			v1Res, err := c.CreateVersion(context.Background(), fmt.Sprintf("pt-v1-%d", ts), types.ActionApply, false)
 			assert.Nil(t, err)
 			assert.NotNil(t, v1Res.Version)
 			assert.Equal(t, int32(1), v1Res.Summary.SingleMigrations)
@@ -192,7 +192,7 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 
 			// 3. Next CreateVersion applies t1 & t2 ONLY to extTenant, and t3 to ALL tenants (without re-running mSingle, or t1/t2 on existing tenants!)
 			c = newCoord()
-			v2Res, err := c.CreateVersion(fmt.Sprintf("pt-v2-%d", ts), types.ActionApply, false)
+			v2Res, err := c.CreateVersion(context.Background(), fmt.Sprintf("pt-v2-%d", ts), types.ActionApply, false)
 			assert.Nil(t, err)
 			assert.NotNil(t, v2Res.Version)
 			assert.Equal(t, int32(tenantsAfterExt), v2Res.Summary.Tenants)
@@ -215,7 +215,7 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 			// 4. Insert a second external tenant simulating a pre-built legacy tenant; Sync marks ONLY its 3 missing rows
 			legacyTenant := fmt.Sprintf("pt_legacy_%d", ts)
 			insertExternalTenant(t, database, cfg, legacyTenant)
-			syncRes, err := c.CreateVersion(fmt.Sprintf("pt-sync-%d", ts), types.ActionSync, false)
+			syncRes, err := c.CreateVersion(context.Background(), fmt.Sprintf("pt-sync-%d", ts), types.ActionSync, false)
 			assert.Nil(t, err)
 			assert.NotNil(t, syncRes.Version)
 			assert.Equal(t, int32(0), syncRes.Summary.SingleMigrations)
@@ -226,7 +226,7 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 			}
 
 			// 5. Subsequent Apply is a complete no-op
-			noopRes, err := c.CreateVersion(fmt.Sprintf("pt-noop-%d", ts), types.ActionApply, false)
+			noopRes, err := c.CreateVersion(context.Background(), fmt.Sprintf("pt-noop-%d", ts), types.ActionApply, false)
 			assert.Nil(t, err)
 			assert.Nil(t, noopRes.Version)
 
@@ -239,7 +239,7 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 			laggingTenant := fmt.Sprintf("pt_lag_%d", ts)
 			insertExternalTenant(t, database, cfg, laggingTenant)
 
-			repairRes, err := c.CreateVersion(fmt.Sprintf("pt-repair-%d", ts), types.ActionRepair, false)
+			repairRes, err := c.CreateVersion(context.Background(), fmt.Sprintf("pt-repair-%d", ts), types.ActionRepair, false)
 			assert.Nil(t, err)
 			assert.NotNil(t, repairRes.Version)
 			assert.Equal(t, int32(1), repairRes.Summary.TenantMigrations)
@@ -249,7 +249,7 @@ func TestPerTenantLaggingTenantCatchUpIntegration(t *testing.T) {
 			}
 
 			// 7. Subsequent Apply executes t1 (edited), t2, t3 on laggingTenant only!
-			lagApplyRes, err := c.CreateVersion(fmt.Sprintf("pt-lag-apply-%d", ts), types.ActionApply, false)
+			lagApplyRes, err := c.CreateVersion(context.Background(), fmt.Sprintf("pt-lag-apply-%d", ts), types.ActionApply, false)
 			assert.Nil(t, err)
 			assert.NotNil(t, lagApplyRes.Version)
 			assert.Equal(t, int32(3), lagApplyRes.Summary.TenantMigrationsTotal)

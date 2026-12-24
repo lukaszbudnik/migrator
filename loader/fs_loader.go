@@ -2,8 +2,6 @@ package loader
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"path"
@@ -20,9 +18,9 @@ type fsLoader struct {
 }
 
 // NewFromFS returns a Loader that reads migrations from the provided fs.FS using POSIX paths.
-func NewFromFS(ctx context.Context, cfg *config.Config, fsys fs.FS) Loader {
+func NewFromFS(_ context.Context, cfg *config.Config, fsys fs.FS) Loader {
 	return &fsLoader{
-		baseLoader: baseLoader{ctx: ctx, config: cfg},
+		baseLoader: baseLoader{config: cfg},
 		fsys:       fsys,
 	}
 }
@@ -47,13 +45,7 @@ func (fl *fsLoader) getDirs(baseDir string, dirs []string) []string {
 	for _, d := range dirs {
 		d = strings.ReplaceAll(strings.TrimSpace(d), "\\", "/")
 		d = strings.Trim(d, "/")
-		var joined string
-		if baseDir == "." {
-			joined = path.Clean(d)
-		} else {
-			joined = path.Clean(path.Join(baseDir, d))
-		}
-		joined = strings.TrimPrefix(joined, "/")
+		joined := strings.TrimPrefix(path.Join(baseDir, d), "/")
 		if joined == "" {
 			joined = "."
 		}
@@ -63,11 +55,10 @@ func (fl *fsLoader) getDirs(baseDir string, dirs []string) []string {
 }
 
 // GetSourceMigrations returns all migrations from the configured fs.FS.
-func (fl *fsLoader) GetSourceMigrations() ([]types.Migration, error) {
-	if fl.ctx != nil {
-		if err := fl.ctx.Err(); err != nil {
-			return nil, err
-		}
+func (fl *fsLoader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
+	ctx = normalizeCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if fl.fsys == nil {
 		return nil, fmt.Errorf("%w: migration fs.FS must not be nil", types.ErrInvalidConfig)
@@ -77,43 +68,16 @@ func (fl *fsLoader) GetSourceMigrations() ([]types.Migration, error) {
 	}
 
 	baseDir := fl.normalizeBaseLocation()
-	migrations := []types.Migration{}
-
-	singleMigrationsDirs := fl.getDirs(baseDir, fl.config.SingleMigrations)
-	tenantMigrationsDirs := fl.getDirs(baseDir, fl.config.TenantMigrations)
-	singleScriptsDirs := fl.getDirs(baseDir, fl.config.SingleScripts)
-	tenantScriptsDirs := fl.getDirs(baseDir, fl.config.TenantScripts)
-
-	migrationsMap := make(map[string][]types.Migration)
-	if err := fl.readFromDirs(migrationsMap, singleMigrationsDirs, types.MigrationTypeSingleMigration); err != nil {
-		return nil, err
-	}
-	if err := fl.readFromDirs(migrationsMap, tenantMigrationsDirs, types.MigrationTypeTenantMigration); err != nil {
-		return nil, err
-	}
-	fl.sortMigrations(migrationsMap, &migrations)
-
-	migrationsMap = make(map[string][]types.Migration)
-	if err := fl.readFromDirs(migrationsMap, singleScriptsDirs, types.MigrationTypeSingleScript); err != nil {
-		return nil, err
-	}
-	fl.sortMigrations(migrationsMap, &migrations)
-
-	migrationsMap = make(map[string][]types.Migration)
-	if err := fl.readFromDirs(migrationsMap, tenantScriptsDirs, types.MigrationTypeTenantScript); err != nil {
-		return nil, err
-	}
-	fl.sortMigrations(migrationsMap, &migrations)
-
-	return migrations, nil
+	return fl.loadAllPhases(func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+		return fl.readFromDirs(ctx, target, fl.getDirs(baseDir, dirs), migrationType)
+	})
 }
 
 // HealthCheck verifies that the root baseLocation and all configured migration directories exist in the fs.FS.
-func (fl *fsLoader) HealthCheck() error {
-	if fl.ctx != nil {
-		if err := fl.ctx.Err(); err != nil {
-			return err
-		}
+func (fl *fsLoader) HealthCheck(ctx context.Context) error {
+	ctx = normalizeCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if fl.fsys == nil {
 		return fmt.Errorf("%w: migration fs.FS must not be nil", types.ErrInvalidConfig)
@@ -138,6 +102,9 @@ func (fl *fsLoader) HealthCheck() error {
 	allDirs = append(allDirs, fl.getDirs(baseDir, fl.config.TenantScripts)...)
 
 	for _, dir := range allDirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		dInfo, err := fs.Stat(fl.fsys, dir)
 		if err != nil {
 			return fmt.Errorf("could not stat migration directory %q in fs.FS: %w", dir, err)
@@ -149,13 +116,19 @@ func (fl *fsLoader) HealthCheck() error {
 	return nil
 }
 
-func (fl *fsLoader) readFromDirs(migrations map[string][]types.Migration, sourceDirs []string, migrationType types.MigrationType) error {
+func (fl *fsLoader) readFromDirs(ctx context.Context, migrations map[string][]types.Migration, sourceDirs []string, migrationType types.MigrationType) error {
 	for _, sourceDir := range sourceDirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		entries, err := fs.ReadDir(fl.fsys, sourceDir)
 		if err != nil {
 			return fmt.Errorf("could not read source dir %v: %w", sourceDir, err)
 		}
 		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if entry.IsDir() {
 				continue
 			}
@@ -164,15 +137,13 @@ func (fl *fsLoader) readFromDirs(migrations map[string][]types.Migration, source
 			if err != nil {
 				return fmt.Errorf("could not read file %v: %w", fullPath, err)
 			}
-			hasher := sha256.New()
-			hasher.Write(contents)
 			m := types.Migration{
 				Name:          entry.Name(),
 				SourceDir:     sourceDir,
 				File:          fullPath,
 				MigrationType: migrationType,
 				Contents:      string(contents),
-				CheckSum:      hex.EncodeToString(hasher.Sum(nil)),
+				CheckSum:      checksumSHA256(contents),
 			}
 			migrations[m.Name] = append(migrations[m.Name], m)
 		}

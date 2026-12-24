@@ -28,12 +28,12 @@ func TestS3GetSourceMigrationsIntegration(t *testing.T) {
 	}
 
 	loader := &s3Loader{
-		baseLoader:       baseLoader{context.TODO(), config},
+		baseLoader:       baseLoader{config: config},
 		clientFactory:    &defaultS3ClientFactory{},
 		paginatorFactory: &defaultS3PaginatorFactory{},
 	}
 
-	migrations, err := loader.GetSourceMigrations()
+	migrations, err := loader.GetSourceMigrations(context.Background())
 	assert.NoError(t, err)
 
 	assert.Len(t, migrations, 16)
@@ -74,12 +74,12 @@ func TestS3GetSourceMigrationsBucketWithPrefixIntegration(t *testing.T) {
 	}
 
 	loader := &s3Loader{
-		baseLoader:       baseLoader{context.TODO(), config},
+		baseLoader:       baseLoader{config: config},
 		clientFactory:    &defaultS3ClientFactory{},
 		paginatorFactory: &defaultS3PaginatorFactory{},
 	}
 
-	migrations, err := loader.GetSourceMigrations()
+	migrations, err := loader.GetSourceMigrations(context.Background())
 	assert.NoError(t, err)
 
 	assert.Len(t, migrations, 16)
@@ -120,11 +120,11 @@ func TestS3HealthCheckIntegration(t *testing.T) {
 	}
 
 	loader := &s3Loader{
-		baseLoader:       baseLoader{context.TODO(), config},
+		baseLoader:       baseLoader{config: config},
 		clientFactory:    &defaultS3ClientFactory{},
 		paginatorFactory: &defaultS3PaginatorFactory{},
 	}
 
-	err := loader.HealthCheck()
+	err := loader.HealthCheck(context.Background())
 	assert.Nil(t, err)
 }

@@ -6,10 +6,7 @@ import (
 
 	"github.com/lukaszbudnik/migrator/config"
 	"github.com/lukaszbudnik/migrator/coordinator"
-	"github.com/lukaszbudnik/migrator/db"
-	"github.com/lukaszbudnik/migrator/loader"
 	"github.com/lukaszbudnik/migrator/metrics"
-	"github.com/lukaszbudnik/migrator/notifications"
 	"github.com/lukaszbudnik/migrator/types"
 )
 
@@ -80,9 +77,6 @@ type (
 	SourceMigrationFilters  = coordinator.SourceMigrationFilters
 	PendingMigrationFilters = coordinator.PendingMigrationFilters
 	Metrics                 = metrics.Metrics
-	ConnectorFactory        = db.Factory
-	LoaderFactory           = loader.Factory
-	NotifierFactory         = notifications.Factory
 )
 
 // ApplyOptions configures Apply and CreateTenant calls.

@@ -3,6 +3,7 @@ package migrator_test
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -178,6 +179,71 @@ func TestMigratorAll4DBsIntegration(t *testing.T) {
 			require.NoError(t, m.Close())
 			_, err = m.Status(ctx, nil)
 			assert.ErrorIs(t, err, migrator.ErrClosed)
+		})
+	}
+}
+
+func TestMigratorConcurrentLazyInitIntegration(t *testing.T) {
+	for _, database := range []string{"postgresql", "mongodb"} {
+		t.Run(database, func(t *testing.T) {
+			initCtx, initCancel := context.WithCancel(context.Background())
+			baseCfg, err := migrator.LoadConfigFile(fmt.Sprintf("../../test/migrator-%s.yaml", database))
+			require.NoError(t, err)
+
+			ts := time.Now().UnixNano()
+			cfg := *baseCfg
+			cfg.BaseLocation = "embedded"
+			cfg.SingleMigrations = []string{"public"}
+			cfg.TenantMigrations = nil
+			cfg.SingleScripts = nil
+			cfg.TenantScripts = nil
+
+			var file, contents string
+			if database == "mongodb" {
+				file = fmt.Sprintf("embedded/public/%d_conc.js", ts)
+				contents = fmt.Sprintf("db.pkg_conc_%d.insertOne({k: 1})", ts)
+			} else {
+				file = fmt.Sprintf("embedded/public/%d_conc.sql", ts)
+				contents = fmt.Sprintf("create table pkg_conc_%d (id int)", ts)
+			}
+			fsys := fstest.MapFS{file: {Data: []byte(contents)}}
+
+			m, err := migrator.New(initCtx, &cfg, migrator.WithFS(fsys))
+			require.NoError(t, err)
+			defer func() { _ = m.Close() }()
+
+			// Cancel constructor context immediately; concurrent calls must succeed using per-call ctx
+			initCancel()
+
+			var wg sync.WaitGroup
+			errCh := make(chan error, 40)
+			for i := 0; i < 8; i++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					ctx := context.Background()
+					if _, err := m.Tenants(ctx); err != nil {
+						errCh <- err
+					}
+					if _, err := m.Pending(ctx, nil); err != nil {
+						errCh <- err
+					}
+					if _, err := m.Status(ctx, nil); err != nil {
+						errCh <- err
+					}
+					if hr := m.HealthCheck(ctx); hr.Status != migrator.HealthStatusUp {
+						errCh <- fmt.Errorf("health check down: %+v", hr)
+					}
+					if _, err := m.Apply(ctx, migrator.ApplyOptions{VersionName: fmt.Sprintf("conc-%d-%d", ts, id), DryRun: true}); err != nil {
+						errCh <- err
+					}
+				}(i)
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				assert.NoError(t, err)
+			}
 		})
 	}
 }

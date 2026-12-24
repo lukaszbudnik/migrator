@@ -1121,6 +1121,18 @@ If any check has status DOWN, the overall status is DOWN and the health check re
 
 Embed migrator directly in any Go application using `github.com/lukaszbudnik/migrator/pkg/migrator` — including `//go:embed` migration bundles via `migrator.WithFS(...)`.
 
+### Install
+
+```bash
+# Latest commit on main (or pin a specific commit SHA)
+go get github.com/lukaszbudnik/migrator/pkg/migrator@main
+
+# Once Go-compatible SemVer tags (v1.x.y) are published:
+# go get github.com/lukaszbudnik/migrator/pkg/migrator@v1.0.0
+```
+
+> **Versioning & API stability (Go SemVer vs. Docker CalVer):** `pkg/migrator` follows Semantic Versioning 2.0.0 and Go Semantic Import Versioning (`module github.com/lukaszbudnik/migrator`, v0/v1 module path; future breaking public API changes will bump the module path to `/v2`). Standalone server and Docker image releases use CalVer tags (`v2026.x`, `v2027.0.1`), which are **not** valid Go module versions for a module without `/vN` — always use `@main`, `@<commit-sha>`, or a `v1.x.y` Go SemVer tag with `go get`. Stability guarantees cover only exported symbols in `pkg/migrator` (see `pkg/migrator/doc.go`); internal packages (`db`, `coordinator`, `loader`, `data`, `server`, `notifications`, `common`, `types`) are excluded.
+
 ```go
 //go:embed migrations
 var migrationsFS embed.FS
@@ -1147,12 +1159,14 @@ st, err := m.Status(ctx, nil)
 ```
 
 - **Full `Service` API:** `Apply`, `CreateTenant`, `Status`, `Pending`, `Validate`, `Tenants`, `Versions`, `VersionByID`, `DBMigrationByID`, `SourceMigrations`, `SourceMigrationByFile`, `HealthCheck`, and idempotent `Close`.
+- **Concurrency & context safety:** `*Migrator` is safe for concurrent use across goroutines (read-only calls run concurrently; `Apply`/`CreateTenant` serialize up to `Config.LockTimeout`). `New(ctx, ...)` never stores `ctx`; every method propagates its own per-call `ctx`.
+- **Partial results on failure:** Under `onTenantFailure=stop` in granular SQL modes (`tenant`/`migration`) or MongoDB, a mid-run failure returns both partial `*CreateResults` and a non-nil `error` without incrementing success metrics or emitting success webhooks.
 - **Config helpers:** `LoadConfigFile(path)` and `LoadConfigBytes(data)` reuse migrator's YAML schema and `${ENV}` substitution.
-- **Functional options:** `WithFS(fs.FS)`, `WithMetrics`, `WithConnectorFactory`, `WithLoaderFactory`, `WithNotifierFactory`.
+- **Functional options:** `WithFS(fs.FS)` and `WithMetrics`.
 - **Typed sentinel errors (match with `errors.Is`):** `ErrLockTimeout`, `ErrLockAlreadyHeld`, `ErrChecksumMismatch`, `ErrInvalidConfig`, `ErrUnsupportedDriver`, `ErrInvalidSchemaName`, `ErrNotFound`, `ErrInvalidAction`, and `ErrClosed`.
 - **Runnable example:** see [examples/embed](examples/embed) (`go test -v ./examples/embed`).
 
-> **Breaking internal Go API note (`v2027.0.1`):** Existing YAML configs, metadata tables (`migrator_versions`, `migrator_migrations`, `migrator_tenants`), HTTP/GraphQL v2 APIs, and Prometheus metrics are 100% unchanged for server and Docker operators. As part of eliminating all production `panic` calls, internal Go interfaces (`loader.Loader`, `db.Connector`, `coordinator.Coordinator`, `data.RootResolver`, `server.Factory`) now return `error` instead of panicking and wire through `migrator.Service`. Go callers depending directly on those internal packages should pin `v2026.x` or migrate to `github.com/lukaszbudnik/migrator/pkg/migrator`.
+> **Breaking internal Go API note (`v2027.0.1`):** Existing YAML configs, metadata tables (`migrator_versions`, `migrator_migrations`, `migrator_tenants`), HTTP/GraphQL v2 APIs, and Prometheus metrics are 100% unchanged for server and Docker operators (and `lukasz/migrator:2026.1.0` remains available). As part of eliminating all production `panic` calls and threading per-call `context.Context`, internal Go interfaces (`loader.Loader`, `db.Connector`, `coordinator.Coordinator`, `notifications.Notifier`, `data.RootResolver`, `server.Factory`) now take `ctx` and return `error` instead of panicking. Go callers importing those internal packages directly should pin a pre-`3.1` commit pseudo-version (`go get github.com/lukaszbudnik/migrator@cee7668`) or migrate to `github.com/lukaszbudnik/migrator/pkg/migrator`.
 
 ## 📚 Tutorials
 
