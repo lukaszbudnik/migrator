@@ -7,8 +7,8 @@ import (
 	"path"
 	"strings"
 
-	"github.com/lukaszbudnik/migrator/config"
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v2027/config"
+	"github.com/lukaszbudnik/migrator/v2027/types"
 )
 
 // fsLoader implements Loader backed by any io/fs.FS (e.g. embed.FS or fstest.MapFS).

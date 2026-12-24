@@ -25,26 +25,29 @@
 //		return err
 //	}
 //
-// # Versioning & API Stability (Go SemVer vs. Docker CalVer)
+// # Versioning & API Stability (Go Semantic Import Versioning)
 //
-// This package follows Semantic Versioning 2.0.0 and Go Semantic Import
-// Versioning (SIV). The root go.mod declares module
-// github.com/lukaszbudnik/migrator (v0/v1 module path without a /vN suffix).
+// migrator uses a single release tag for Docker images, GitHub Releases, and
+// Go modules, with the year as the Semantic Versioning major version (starting
+// at v2027.0.1). The root go.mod declares:
 //
-// Standalone server and Docker image releases use CalVer tags (for example
-// v2026.1.0 and v2027.0.1). Because CalVer major numbers are not valid Go
-// Semantic Import Versions for a module path without /vN, Go callers should
-// NOT use CalVer tags with go get. Instead:
-//   - Pin the latest commit on main: go get github.com/lukaszbudnik/migrator/pkg/migrator@main
-//   - Or pin a specific commit SHA: go get github.com/lukaszbudnik/migrator/pkg/migrator@<commit-sha>
-//   - Or use a Go-compatible SemVer tag (v1.x.y, e.g. @v1.0.0) once published.
+//	module github.com/lukaszbudnik/migrator/v2027
 //
-// Any future breaking change to the exported pkg/migrator API will increment
-// the Go module path to /v2. Only exported symbols in pkg/migrator (New,
-// Migrator, Service, Option, WithFS, WithMetrics, Config, LoadConfigFile,
-// LoadConfigBytes, ApplyOptions, constants, Err* sentinels, and domain types)
-// are covered by this stability guarantee; internal packages (db, coordinator,
-// loader, data, server, notifications, common, types) are excluded.
+// Install with:
+//
+//	go get github.com/lukaszbudnik/migrator/v2027/pkg/migrator@v2027.0.1
+//
+// (Or @main / @<commit-sha> before a tag is cut.)
+//
+// Because the module path matches the tag major version (/v2027), Go modules,
+// Docker Hub, GHCR, and GitHub Releases share a 1:1 tag with no separate
+// version mapping table. Stability guarantees within a major version cover
+// only exported symbols in pkg/migrator (New, Migrator, Service, Option,
+// WithFS, WithMetrics, Config, LoadConfigFile, LoadConfigBytes, ApplyOptions,
+// constants, Err* sentinels, and domain types). Internal packages (db,
+// coordinator, loader, data, server, notifications, common, types) are
+// excluded from stability guarantees. When a new year's major tag is cut
+// (e.g. v2028.0.1), the Go module path bumps to /v2028.
 //
 // # Concurrency & Lifecycle
 //

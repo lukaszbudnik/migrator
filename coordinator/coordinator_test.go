@@ -10,11 +10,11 @@ import (
 	"github.com/graph-gophers/graphql-go"
 	"github.com/stretchr/testify/assert"
 
-	"github.com/lukaszbudnik/migrator/config"
-	"github.com/lukaszbudnik/migrator/db"
-	"github.com/lukaszbudnik/migrator/loader"
-	"github.com/lukaszbudnik/migrator/notifications"
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v2027/config"
+	"github.com/lukaszbudnik/migrator/v2027/db"
+	"github.com/lukaszbudnik/migrator/v2027/loader"
+	"github.com/lukaszbudnik/migrator/v2027/notifications"
+	"github.com/lukaszbudnik/migrator/v2027/types"
 )
 
 func TestComputePlanBasic(t *testing.T) {

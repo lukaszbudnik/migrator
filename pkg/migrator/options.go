@@ -3,9 +3,9 @@ package migrator
 import (
 	"io/fs"
 
-	"github.com/lukaszbudnik/migrator/db"
-	"github.com/lukaszbudnik/migrator/loader"
-	"github.com/lukaszbudnik/migrator/notifications"
+	"github.com/lukaszbudnik/migrator/v2027/db"
+	"github.com/lukaszbudnik/migrator/v2027/loader"
+	"github.com/lukaszbudnik/migrator/v2027/notifications"
 )
 
 type options struct {

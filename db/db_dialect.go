@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"regexp"
 
-	"github.com/lukaszbudnik/migrator/config"
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v2027/config"
+	"github.com/lukaszbudnik/migrator/v2027/types"
 )
 
 var isValidIdentifier = regexp.MustCompile(`^[A-Za-z0-9_-]+$`).MatchString

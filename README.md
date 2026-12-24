@@ -1119,19 +1119,18 @@ If any check has status DOWN, the overall status is DOWN and the health check re
 
 ## 📚 Go Library (pkg/migrator)
 
-Embed migrator directly in any Go application using `github.com/lukaszbudnik/migrator/pkg/migrator` — including `//go:embed` migration bundles via `migrator.WithFS(...)`.
+Embed migrator directly in any Go application using `github.com/lukaszbudnik/migrator/v2027/pkg/migrator` — including `//go:embed` migration bundles via `migrator.WithFS(...)`.
 
 ### Install
 
 ```bash
-# Latest commit on main (or pin a specific commit SHA)
-go get github.com/lukaszbudnik/migrator/pkg/migrator@main
+go get github.com/lukaszbudnik/migrator/v2027/pkg/migrator@v2027.0.1
 
-# Once Go-compatible SemVer tags (v1.x.y) are published:
-# go get github.com/lukaszbudnik/migrator/pkg/migrator@v1.0.0
+# Or track the latest commit on main before a tag is cut:
+# go get github.com/lukaszbudnik/migrator/v2027/pkg/migrator@main
 ```
 
-> **Versioning & API stability (Go SemVer vs. Docker CalVer):** `pkg/migrator` follows Semantic Versioning 2.0.0 and Go Semantic Import Versioning (`module github.com/lukaszbudnik/migrator`, v0/v1 module path; future breaking public API changes will bump the module path to `/v2`). Standalone server and Docker image releases use CalVer tags (`v2026.x`, `v2027.0.1`), which are **not** valid Go module versions for a module without `/vN` — always use `@main`, `@<commit-sha>`, or a `v1.x.y` Go SemVer tag with `go get`. Stability guarantees cover only exported symbols in `pkg/migrator` (see `pkg/migrator/doc.go`); internal packages (`db`, `coordinator`, `loader`, `data`, `server`, `notifications`, `common`, `types`) are excluded.
+> **Versioning & API stability:** migrator uses a single `vYYYY.x.y` tag across Docker images, GitHub Releases, and Go modules (with the year as the Semantic Versioning major version, starting at `v2027.0.1`). The root `go.mod` declares `module github.com/lukaszbudnik/migrator/v2027`, satisfying Go Semantic Import Versioning 1:1 with zero mapping table needed. When a new year's major release is cut (e.g. `v2028.0.1`), the Go module path bumps to `/v2028`. Stability guarantees cover only exported symbols in `pkg/migrator` (see `pkg/migrator/doc.go`); internal packages (`db`, `coordinator`, `loader`, `data`, `server`, `notifications`, `common`, `types`) are excluded.
 
 ```go
 //go:embed migrations
@@ -1166,7 +1165,7 @@ st, err := m.Status(ctx, nil)
 - **Typed sentinel errors (match with `errors.Is`):** `ErrLockTimeout`, `ErrLockAlreadyHeld`, `ErrChecksumMismatch`, `ErrInvalidConfig`, `ErrUnsupportedDriver`, `ErrInvalidSchemaName`, `ErrNotFound`, `ErrInvalidAction`, and `ErrClosed`.
 - **Runnable example:** see [examples/embed](examples/embed) (`go test -v ./examples/embed`).
 
-> **Breaking internal Go API note (`v2027.0.1`):** Existing YAML configs, metadata tables (`migrator_versions`, `migrator_migrations`, `migrator_tenants`), HTTP/GraphQL v2 APIs, and Prometheus metrics are 100% unchanged for server and Docker operators (and `lukasz/migrator:2026.1.0` remains available). As part of eliminating all production `panic` calls and threading per-call `context.Context`, internal Go interfaces (`loader.Loader`, `db.Connector`, `coordinator.Coordinator`, `notifications.Notifier`, `data.RootResolver`, `server.Factory`) now take `ctx` and return `error` instead of panicking. Go callers importing those internal packages directly should pin a pre-`3.1` commit pseudo-version (`go get github.com/lukaszbudnik/migrator@cee7668`) or migrate to `github.com/lukaszbudnik/migrator/pkg/migrator`.
+> **Breaking internal Go API note (`v2027.0.1`):** Existing YAML configs, metadata tables (`migrator_versions`, `migrator_migrations`, `migrator_tenants`), HTTP/GraphQL v2 APIs, and Prometheus metrics are 100% unchanged for server and Docker operators (and `lukasz/migrator:2026.1.0` remains available). As part of eliminating all production `panic` calls and threading per-call `context.Context`, internal Go interfaces (`loader.Loader`, `db.Connector`, `coordinator.Coordinator`, `notifications.Notifier`, `data.RootResolver`, `server.Factory`) now take `ctx` and return `error` instead of panicking. Go callers importing those internal packages directly should pin a pre-`3.1` commit pseudo-version (`go get github.com/lukaszbudnik/migrator@cee7668`) or migrate to `github.com/lukaszbudnik/migrator/v2027/pkg/migrator`.
 
 ## 📚 Tutorials
 

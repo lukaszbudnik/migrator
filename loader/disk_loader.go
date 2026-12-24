@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v2027/types"
 )
 
 // diskLoader is struct used for implementing Loader interface for loading migrations from disk

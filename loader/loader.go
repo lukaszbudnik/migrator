@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lukaszbudnik/migrator/config"
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v2027/config"
+	"github.com/lukaszbudnik/migrator/v2027/types"
 )
 
 // Loader interface abstracts all loading operations performed by migrator

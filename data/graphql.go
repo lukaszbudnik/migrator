@@ -3,8 +3,8 @@ package data
 import (
 	"context"
 
-	"github.com/lukaszbudnik/migrator/pkg/migrator"
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v2027/pkg/migrator"
+	"github.com/lukaszbudnik/migrator/v2027/types"
 )
 
 // SchemaDefinition contains GraphQL migrator schema

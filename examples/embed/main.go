@@ -7,7 +7,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/lukaszbudnik/migrator/pkg/migrator"
+	"github.com/lukaszbudnik/migrator/v2027/pkg/migrator"
 )
 
 //go:embed migrations

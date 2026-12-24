@@ -8,7 +8,7 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/lukaszbudnik/migrator/pkg/migrator"
+	"github.com/lukaszbudnik/migrator/v2027/pkg/migrator"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

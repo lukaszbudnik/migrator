@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/graph-gophers/graphql-go"
-	"github.com/lukaszbudnik/migrator/pkg/migrator"
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v2027/pkg/migrator"
+	"github.com/lukaszbudnik/migrator/v2027/types"
 )
 
 type mockedService struct {
