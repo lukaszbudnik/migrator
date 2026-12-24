@@ -1,9 +1,6 @@
 name: Automerge
 
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
   workflow_run:
     workflows: ["Build"]
     types: [completed]
@@ -13,38 +10,6 @@ permissions:
   pull-requests: write
 
 jobs:
-  automerge-owner:
-    name: Automerge (Owner PR)
-    runs-on: ubuntu-latest
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.actor == 'lukaszbudnik' &&
-      github.event.pull_request.user.login == 'lukaszbudnik' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !github.event.pull_request.draft
-    steps:
-      - name: Enable auto-merge for non-workflow owner PRs
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if gh pr view "$PR_URL" --json files --jq '[.files[].path | startswith(".github/workflows/")] | any' | grep -qx 'true'; then
-            echo "Skipping auto-merge: PR modifies .github/workflows/* (GITHUB_TOKEN lacks workflows permission)."
-            exit 0
-          fi
-
-          if [ "$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')" = "true" ]; then
-            echo "Auto-merge is already enabled."
-            exit 0
-          fi
-
-          if [ "$(gh pr view "$PR_URL" --json mergeStateStatus --jq '.mergeStateStatus')" = "CLEAN" ]; then
-            gh pr merge --merge "$PR_URL"
-          else
-            gh pr merge --auto --merge "$PR_URL"
-          fi
-
   automerge-dependabot:
     name: Automerge (Dependabot PR)
     runs-on: ubuntu-latest
