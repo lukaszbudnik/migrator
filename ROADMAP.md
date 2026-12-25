@@ -150,7 +150,7 @@ These two are tightly connected and should be designed together.
 
 ## Phase 3 — Go library + one-shot (Kubernetes Job) mode
 
-### 3.1 Public Go library API ⬜
+### 3.1 Public Go library API ✅ (2026-12-24)
 
 **Problem:** migrator can only run as a server; Go apps cannot embed it (as they can goose / golang-migrate).
 
@@ -183,9 +183,9 @@ These two are tightly connected and should be designed together.
 - Tutorials: Kubernetes Job, Helm pre-upgrade hook, init container, GitHub Actions step.
 
 **Acceptance criteria (3.1 + 3.2):**
-- [ ] Example Go app embedding migrations via `go:embed`.
+- [x] Example Go app embedding migrations via `go:embed`.
 - [ ] Kubernetes Job example in `tutorials/`.
-- [ ] Existing server users unaffected.
+- [x] Existing server users unaffected.
 
 ---
 
@@ -239,7 +239,7 @@ These two are tightly connected and should be designed together.
 | B4 | Non-transactional migrations & statement splitting | Per-file "no tx" flag (e.g. Postgres `CREATE INDEX CONCURRENTLY`), MSSQL `GO` batches, MySQL `DELIMITER` for procedures. |
 | B5 | Built-in API authentication | API keys / OIDC JWT validation; currently relies on oauth2-proxy. |
 | B6 | Richer placeholders / templating | Env vars and tenant metadata in migration files, not just `{schema}`. |
-| B7 | Panic → error refactor | Pervasive `panic` in `db/` and `coordinator/`; partially required by 3.1. |
+| B7 | Panic → error refactor | Done ✅ (2026-12-24) as part of 3.1. |
 | B8 | Metadata storage bloat | Full `contents` stored per tenant per migration and loaded on every run; store contents once (by checksum) and query only `(file, schema, checksum)` for diffs. |
 | B9 | Drift detection / schema diff | Compare actual schema vs expected; flag tenants diverging from each other. |
 | B10 | GitOps integrations | Kubernetes operator/CRD, official GitHub Action, Helm chart. |

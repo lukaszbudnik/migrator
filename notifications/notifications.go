@@ -12,8 +12,8 @@ import (
 
 	gojsonq "github.com/thedevsaddam/gojsonq/v2"
 
-	"github.com/lukaszbudnik/migrator/config"
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 const (
@@ -22,7 +22,7 @@ const (
 
 // Notifier interface abstracts all notifications performed by migrator
 type Notifier interface {
-	Notify(*types.Summary) (string, error)
+	Notify(ctx context.Context, summary *types.Summary) (string, error)
 }
 
 // baseNotifier type is a base struct embedded by all implementations of Notifier interface
@@ -30,7 +30,10 @@ type baseNotifier struct {
 	config *config.Config
 }
 
-func (bn *baseNotifier) Notify(summary *types.Summary) (string, error) {
+func (bn *baseNotifier) Notify(ctx context.Context, summary *types.Summary) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	summaryJSON, err := json.MarshalIndent(summary, "", "    ")
 	if err != nil {
 		return "", err
@@ -58,7 +61,7 @@ func (bn *baseNotifier) Notify(summary *types.Summary) (string, error) {
 	reader := bytes.NewReader([]byte(payload))
 	url := bn.config.WebHookURL
 
-	req, err := http.NewRequest(http.MethodPost, url, reader)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, reader)
 	if err != nil {
 		return "", err
 	}
@@ -91,7 +94,7 @@ type noopNotifier struct {
 	baseNotifier
 }
 
-func (sn *noopNotifier) Notify(summary *types.Summary) (string, error) {
+func (sn *noopNotifier) Notify(ctx context.Context, summary *types.Summary) (string, error) {
 	return "noop", nil
 }
 

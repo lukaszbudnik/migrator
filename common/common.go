@@ -22,6 +22,17 @@ type RequestIDKey struct{}
 // LogLevel
 type LogLevelKey struct{}
 
+// LockDeadlineKey stores an optional shared lock acquisition deadline across layers.
+type LockDeadlineKey struct{}
+
+// NormalizeContext returns ctx if non-nil, or context.Background() otherwise.
+func NormalizeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // LogError logs error message
 func LogError(ctx context.Context, format string, a ...interface{}) string {
 	return logLevel(ctx, errorLevel, format, a...)

@@ -10,11 +10,11 @@ import (
 	"github.com/graph-gophers/graphql-go"
 	"github.com/stretchr/testify/assert"
 
-	"github.com/lukaszbudnik/migrator/config"
-	"github.com/lukaszbudnik/migrator/db"
-	"github.com/lukaszbudnik/migrator/loader"
-	"github.com/lukaszbudnik/migrator/notifications"
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/db"
+	"github.com/lukaszbudnik/migrator/v5/loader"
+	"github.com/lukaszbudnik/migrator/v5/notifications"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 func TestComputePlanBasic(t *testing.T) {
@@ -38,7 +38,7 @@ func TestComputePlanBasic(t *testing.T) {
 	}
 	tenants := []types.Tenant{{Name: "abc"}, {Name: "def"}}
 
-	c := &coordinator{ctx: context.TODO()}
+	c := &coordinator{}
 	plan := c.computePlan(diskMigrations, dbMigrations, tenants)
 
 	// 2 pending migrations (c for abc/def, d for d) + 3 scripts (e, f, g for abc/def)
@@ -88,7 +88,7 @@ func TestComputePlanDifferentTimestamps(t *testing.T) {
 	}
 	tenants := []types.Tenant{{Name: "abc"}, {Name: "def"}}
 
-	c := &coordinator{ctx: context.TODO()}
+	c := &coordinator{}
 	plan := c.computePlan(diskMigrations, dbMigrations, tenants)
 
 	assert.Len(t, plan, 3)
@@ -113,7 +113,7 @@ func TestComputePlanLaggingAndPartiallyMigratedTenants(t *testing.T) {
 	}
 	tenants := []types.Tenant{{Name: "abc"}, {Name: "def"}, {Name: "xyz"}}
 
-	c := &coordinator{ctx: context.TODO()}
+	c := &coordinator{}
 	plan := c.computePlan([]types.Migration{t1, t2, t3}, applied, tenants)
 
 	assert.Len(t, plan, 3)
@@ -130,7 +130,7 @@ func TestComputePlanZeroTenants(t *testing.T) {
 	t1 := types.Migration{Name: "002.sql", SourceDir: "tenants", File: "tenants/002.sql", MigrationType: types.MigrationTypeTenantMigration}
 	ts1 := types.Migration{Name: "003.sql", SourceDir: "tenants-scripts", File: "tenants-scripts/003.sql", MigrationType: types.MigrationTypeTenantScript}
 
-	c := &coordinator{ctx: context.TODO()}
+	c := &coordinator{}
 	plan := c.computePlan([]types.Migration{s1, t1, ts1}, nil, []types.Tenant{})
 
 	assert.Len(t, plan, 1)
@@ -155,9 +155,10 @@ func TestFilterTenantMigrations(t *testing.T) {
 
 	diskMigrations := []types.Migration{mdef1, mdef2, mdef3, dev1, dev1p1, dev1p2, dev2, dev2p, script, scriptp}
 
+	conn, err := newMockedConnector(context.TODO(), nil)
+	assert.Nil(t, err)
 	coordinator := &coordinator{
-		ctx:       context.TODO(),
-		connector: newMockedConnector(context.TODO(), nil),
+		connector: conn,
 		loader:    newMockedDiskLoader(context.TODO(), nil),
 		notifier:  newMockedNotifier(context.TODO(), nil),
 	}
@@ -176,33 +177,43 @@ func TestFilterTenantMigrations(t *testing.T) {
 }
 
 func TestVerifySourceMigrationsCheckSumsOK(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	verified, offendingMigrations := coordinator.VerifySourceMigrationsCheckSums()
+	verified, offendingMigrations, err := coordinator.VerifySourceMigrationsCheckSums(context.Background())
+	assert.Nil(t, err)
 	assert.True(t, verified)
 	assert.Empty(t, offendingMigrations)
 }
 
 func TestVerifySourceMigrationsCheckSumsKO(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newBrokenCheckSumMockedDiskLoader, newMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newBrokenCheckSumMockedDiskLoader, newMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	verified, offendingMigrations := coordinator.VerifySourceMigrationsCheckSums()
+	verified, offendingMigrations, err := coordinator.VerifySourceMigrationsCheckSums(context.Background())
+	assert.Nil(t, err)
 	assert.False(t, verified)
-	assert.Equal(t, coordinator.GetSourceMigrations(nil)[0], offendingMigrations[0])
+	source, err := coordinator.GetSourceMigrations(context.Background(), nil)
+	assert.Nil(t, err)
+	assert.Equal(t, source[0], offendingMigrations[0])
 }
 
 func TestVerifySourceMigrationsAndScriptsCheckSumsOK(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newDifferentScriptCheckSumMockedConnector, newDifferentScriptCheckSumMockedDiskLoader, newMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newDifferentScriptCheckSumMockedConnector, newDifferentScriptCheckSumMockedDiskLoader, newMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	verified, offendingMigrations := coordinator.VerifySourceMigrationsCheckSums()
+	verified, offendingMigrations, err := coordinator.VerifySourceMigrationsCheckSums(context.Background())
+	assert.Nil(t, err)
 	assert.True(t, verified)
 	assert.Empty(t, offendingMigrations)
 }
 
 func TestGetTenants(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	tenants := coordinator.GetTenants()
+	tenants, err := coordinator.GetTenants(context.Background())
+	assert.Nil(t, err)
 	a := types.Tenant{Name: "a"}
 	b := types.Tenant{Name: "b"}
 	c := types.Tenant{Name: "c"}
@@ -210,9 +221,11 @@ func TestGetTenants(t *testing.T) {
 }
 
 func TestGetVersions(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	versions := coordinator.GetVersions()
+	versions, err := coordinator.GetVersions(context.Background())
+	assert.Nil(t, err)
 
 	assert.Equal(t, int32(12), versions[0].ID)
 	assert.Equal(t, int32(121), versions[1].ID)
@@ -220,60 +233,69 @@ func TestGetVersions(t *testing.T) {
 }
 
 func TestGetVersionByID(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	version, _ := coordinator.GetVersionByID(123)
+	version, _ := coordinator.GetVersionByID(context.Background(), 123)
 
 	assert.Equal(t, int32(123), version.ID)
 }
 
 func TestGetVersionsByFile(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	versions := coordinator.GetVersionsByFile("tenants/abc.sql")
+	versions, err := coordinator.GetVersionsByFile(context.Background(), "tenants/abc.sql")
+	assert.Nil(t, err)
 
 	assert.Equal(t, int32(12), versions[0].ID)
 }
 
 func TestGetMigrationByID(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	migration, _ := coordinator.GetDBMigrationByID(456)
+	migration, _ := coordinator.GetDBMigrationByID(context.Background(), 456)
 
 	assert.Equal(t, int32(456), migration.ID)
 }
 
 func TestGetSourceMigrationByFile(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
 	file := "source/201602220001.sql"
-	migration, err := coordinator.GetSourceMigrationByFile(file)
+	migration, err := coordinator.GetSourceMigrationByFile(context.Background(), file)
 	assert.Nil(t, err)
 	assert.Equal(t, file, migration.File)
 }
 
 func TestGetSourceMigrationByFileNotFound(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
 	file := "xyz/201602220001.sql"
-	_, err := coordinator.GetSourceMigrationByFile(file)
-	assert.NotNil(t, err)
-	assert.Equal(t, "source migration not found: xyz/201602220001.sql", err.Error())
+	_, err = coordinator.GetSourceMigrationByFile(context.Background(), file)
+	assert.ErrorIs(t, err, types.ErrNotFound)
+	assert.Contains(t, err.Error(), "xyz/201602220001.sql")
 }
 
 func TestGetSourceMigrationsFilterMigrationType(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
 	migrationType := types.MigrationTypeSingleMigration
 	filters := SourceMigrationFilters{
 		MigrationType: &migrationType,
 	}
-	migrations := coordinator.GetSourceMigrations(&filters)
+	migrations, err := coordinator.GetSourceMigrations(context.Background(), &filters)
+	assert.Nil(t, err)
 	assert.True(t, len(migrations) == 4)
 }
 
 func TestGetSourceMigrationsFilterMigrationTypeSourceDir(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
 	migrationType := types.MigrationTypeSingleMigration
 	sourceDir := "source"
@@ -281,12 +303,14 @@ func TestGetSourceMigrationsFilterMigrationTypeSourceDir(t *testing.T) {
 		MigrationType: &migrationType,
 		SourceDir:     &sourceDir,
 	}
-	migrations := coordinator.GetSourceMigrations(&filters)
+	migrations, err := coordinator.GetSourceMigrations(context.Background(), &filters)
+	assert.Nil(t, err)
 	assert.True(t, len(migrations) == 3)
 }
 
 func TestGetSourceMigrationsFilterMigrationTypeName(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
 	migrationType := types.MigrationTypeSingleMigration
 	name := "201602220001.sql"
@@ -294,43 +318,51 @@ func TestGetSourceMigrationsFilterMigrationTypeName(t *testing.T) {
 		MigrationType: &migrationType,
 		Name:          &name,
 	}
-	migrations := coordinator.GetSourceMigrations(&filters)
+	migrations, err := coordinator.GetSourceMigrations(context.Background(), &filters)
+	assert.Nil(t, err)
 	assert.True(t, len(migrations) == 2)
 }
 
 func TestGetSourceMigrationsFilterFile(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
 	file := "source/201602220001.sql"
 	filters := SourceMigrationFilters{
 		File: &file,
 	}
-	migrations := coordinator.GetSourceMigrations(&filters)
+	migrations, err := coordinator.GetSourceMigrations(context.Background(), &filters)
+	assert.Nil(t, err)
 	assert.True(t, len(migrations) == 1)
 }
 
 func TestCreateVersion(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	results := coordinator.CreateVersion("commit-sha", types.ActionApply, false)
+	results, err := coordinator.CreateVersion(context.Background(), "commit-sha", types.ActionApply, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, results)
 	assert.NotNil(t, results.Summary)
 	assert.NotNil(t, results.Version)
 }
 
 func TestCreateTenant(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	results := coordinator.CreateTenant("commit-sha", types.ActionSync, true, "NewTenant")
+	results, err := coordinator.CreateTenant(context.Background(), "commit-sha", types.ActionSync, true, "NewTenant")
+	assert.Nil(t, err)
 	assert.NotNil(t, results)
 	assert.NotNil(t, results.Summary)
 	assert.NotNil(t, results.Version)
 }
 
 func TestHealthCheckDBAndLoaderOK(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoader, newErrorMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	healthResponse := coordinator.HealthCheck()
+	healthResponse := coordinator.HealthCheck(context.Background())
 	assert.Equal(t, types.HealthStatusUp, healthResponse.Status)
 	assert.Equal(t, "DB", healthResponse.Checks[0].Name)
 	assert.Equal(t, types.HealthStatusUp, healthResponse.Checks[0].Status)
@@ -339,9 +371,10 @@ func TestHealthCheckDBAndLoaderOK(t *testing.T) {
 }
 
 func TestHealthCheckDBKO(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnectorHealthCheckError, newMockedDiskLoader, newErrorMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnectorHealthCheckError, newMockedDiskLoader, newErrorMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	healthResponse := coordinator.HealthCheck()
+	healthResponse := coordinator.HealthCheck(context.Background())
 	assert.Equal(t, types.HealthStatusDown, healthResponse.Status)
 	assert.Equal(t, "DB", healthResponse.Checks[0].Name)
 	assert.Equal(t, types.HealthStatusDown, healthResponse.Checks[0].Status)
@@ -350,9 +383,10 @@ func TestHealthCheckDBKO(t *testing.T) {
 }
 
 func TestHealthCheckLoaderKO(t *testing.T) {
-	coordinator := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoaderHealthCheckError, newErrorMockedNotifier)
+	coordinator, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, newMockedDiskLoaderHealthCheckError, newErrorMockedNotifier)
+	assert.Nil(t, err)
 	defer coordinator.Dispose()
-	healthResponse := coordinator.HealthCheck()
+	healthResponse := coordinator.HealthCheck(context.Background())
 	assert.Equal(t, types.HealthStatusDown, healthResponse.Status)
 	assert.Equal(t, "DB", healthResponse.Checks[0].Name)
 	assert.Equal(t, types.HealthStatusUp, healthResponse.Checks[0].Status)
@@ -376,50 +410,50 @@ func (m *lockTrackingConnector) record(event string) {
 	*m.events = append(*m.events, event)
 }
 
-func (m *lockTrackingConnector) AcquireLock() error {
+func (m *lockTrackingConnector) AcquireLock(context.Context) error {
 	m.record("AcquireLock")
 	return m.acquireErr
 }
 
-func (m *lockTrackingConnector) ReleaseLock() error {
+func (m *lockTrackingConnector) ReleaseLock(context.Context) error {
 	m.record("ReleaseLock")
 	return m.releaseErr
 }
 
-func (m *lockTrackingConnector) GetAppliedMigrations() []types.DBMigration {
+func (m *lockTrackingConnector) GetAppliedMigrations(context.Context) ([]types.DBMigration, error) {
 	m.record("GetAppliedMigrations")
-	return m.mockedConnector.GetAppliedMigrations()
+	return m.mockedConnector.GetAppliedMigrations(context.Background())
 }
 
-func (m *lockTrackingConnector) CreateVersion(versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
+func (m *lockTrackingConnector) CreateVersion(_ context.Context, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error) {
 	m.record("CreateVersion")
 	if m.panicOnCreateVer {
 		panic("boom in CreateVersion")
 	}
-	return m.mockedConnector.CreateVersion(versionName, action, migrations, dryRun)
+	return m.mockedConnector.CreateVersion(context.Background(), versionName, action, migrations, dryRun)
 }
 
-func (m *lockTrackingConnector) CreateVersionWithPlan(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version) {
+func (m *lockTrackingConnector) CreateVersionWithPlan(_ context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error) {
 	m.record("CreateVersion")
 	if m.panicOnCreateVer {
 		panic("boom in CreateVersion")
 	}
-	return m.mockedConnector.CreateVersionWithPlan(versionName, action, plan, totalTenants, dryRun)
+	return m.mockedConnector.CreateVersionWithPlan(context.Background(), versionName, action, plan, totalTenants, dryRun)
 }
 
-func (m *lockTrackingConnector) CreateTenant(tenant string, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
+func (m *lockTrackingConnector) CreateTenant(_ context.Context, tenant string, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error) {
 	m.record("CreateTenant")
 	if m.panicOnCreateTenant {
 		panic("boom in CreateTenant")
 	}
-	return m.mockedConnector.CreateTenant(tenant, versionName, action, migrations, dryRun)
+	return m.mockedConnector.CreateTenant(context.Background(), tenant, versionName, action, migrations, dryRun)
 }
 
 type eventTrackingNotifier struct {
 	events *[]string
 }
 
-func (n *eventTrackingNotifier) Notify(summary *types.Summary) (string, error) {
+func (n *eventTrackingNotifier) Notify(_ context.Context, summary *types.Summary) (string, error) {
 	*n.events = append(*n.events, "Notify")
 	return "ok", nil
 }
@@ -429,17 +463,19 @@ func TestCreateVersionAcquiresLockBeforeDiffAndReleasesBeforeNotify(t *testing.T
 	conn := &lockTrackingConnector{events: &events}
 	notifier := &eventTrackingNotifier{events: &events}
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		nil,
 		newNoopMetrics(),
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		newMockedDiskLoader,
 		func(context.Context, *config.Config) notifications.Notifier { return notifier },
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
-	results := c.CreateVersion("v1", types.ActionApply, false)
+	results, err := c.CreateVersion(context.Background(), "v1", types.ActionApply, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, results)
 	assert.Equal(t, []string{"AcquireLock", "GetAppliedMigrations", "CreateVersion", "ReleaseLock", "Notify"}, events)
 }
@@ -449,19 +485,19 @@ func TestCreateVersionAcquireLockErrorAbortsOperation(t *testing.T) {
 	conn := &lockTrackingConnector{events: &events, acquireErr: errors.New("timed out waiting for lock")}
 	notifier := &eventTrackingNotifier{events: &events}
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		nil,
 		newNoopMetrics(),
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		newMockedDiskLoader,
 		func(context.Context, *config.Config) notifications.Notifier { return notifier },
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
-	assert.PanicsWithValue(t, "Could not acquire lock: timed out waiting for lock", func() {
-		c.CreateVersion("v1", types.ActionApply, false)
-	})
+	_, err = c.CreateVersion(context.Background(), "v1", types.ActionApply, false)
+	assert.EqualError(t, err, "could not acquire lock: timed out waiting for lock")
 	assert.Equal(t, []string{"AcquireLock"}, events)
 }
 
@@ -470,18 +506,19 @@ func TestCreateVersionReleasesLockOnPanic(t *testing.T) {
 	conn := &lockTrackingConnector{events: &events, panicOnCreateVer: true}
 	notifier := &eventTrackingNotifier{events: &events}
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		nil,
 		newNoopMetrics(),
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		newMockedDiskLoader,
 		func(context.Context, *config.Config) notifications.Notifier { return notifier },
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
 	assert.PanicsWithValue(t, "boom in CreateVersion", func() {
-		c.CreateVersion("v1", types.ActionApply, false)
+		_, _ = c.CreateVersion(context.Background(), "v1", types.ActionApply, false)
 	})
 	assert.Equal(t, []string{"AcquireLock", "GetAppliedMigrations", "CreateVersion", "ReleaseLock"}, events)
 }
@@ -491,17 +528,19 @@ func TestCreateTenantAcquiresAndReleasesLockInOrder(t *testing.T) {
 	conn := &lockTrackingConnector{events: &events}
 	notifier := &eventTrackingNotifier{events: &events}
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		nil,
 		newNoopMetrics(),
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		newMockedDiskLoader,
 		func(context.Context, *config.Config) notifications.Notifier { return notifier },
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
-	results := c.CreateTenant("v1", types.ActionApply, false, "acme")
+	results, err := c.CreateTenant(context.Background(), "v1", types.ActionApply, false, "acme")
+	assert.Nil(t, err)
 	assert.NotNil(t, results)
 	assert.Equal(t, []string{"AcquireLock", "GetAppliedMigrations", "CreateTenant", "ReleaseLock", "Notify"}, events)
 }
@@ -510,19 +549,19 @@ func TestCreateTenantAcquireLockErrorAbortsOperation(t *testing.T) {
 	var events []string
 	conn := &lockTrackingConnector{events: &events, acquireErr: errors.New("lock busy")}
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		nil,
 		newNoopMetrics(),
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		newMockedDiskLoader,
 		newMockedNotifier,
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
-	assert.PanicsWithValue(t, "Could not acquire lock: lock busy", func() {
-		c.CreateTenant("v1", types.ActionApply, false, "acme")
-	})
+	_, err = c.CreateTenant(context.Background(), "v1", types.ActionApply, false, "acme")
+	assert.EqualError(t, err, "could not acquire lock: lock busy")
 	assert.Equal(t, []string{"AcquireLock"}, events)
 }
 
@@ -530,18 +569,19 @@ func TestCreateTenantReleasesLockOnPanic(t *testing.T) {
 	var events []string
 	conn := &lockTrackingConnector{events: &events, panicOnCreateTenant: true}
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		nil,
 		newNoopMetrics(),
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		newMockedDiskLoader,
 		newMockedNotifier,
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
 	assert.PanicsWithValue(t, "boom in CreateTenant", func() {
-		c.CreateTenant("v1", types.ActionApply, false, "acme")
+		_, _ = c.CreateTenant(context.Background(), "v1", types.ActionApply, false, "acme")
 	})
 	assert.Equal(t, []string{"AcquireLock", "GetAppliedMigrations", "CreateTenant", "ReleaseLock"}, events)
 }
@@ -558,27 +598,27 @@ type sharedInMemoryConnector struct {
 	store *sharedInMemoryDB
 }
 
-func (c *sharedInMemoryConnector) AcquireLock() error {
+func (c *sharedInMemoryConnector) AcquireLock(context.Context) error {
 	c.store.lock.Lock()
 	return nil
 }
 
-func (c *sharedInMemoryConnector) ReleaseLock() error {
+func (c *sharedInMemoryConnector) ReleaseLock(context.Context) error {
 	c.store.lock.Unlock()
 	return nil
 }
 
-func (c *sharedInMemoryConnector) GetAppliedMigrations() []types.DBMigration {
+func (c *sharedInMemoryConnector) GetAppliedMigrations(context.Context) ([]types.DBMigration, error) {
 	c.store.stateMu.Lock()
 	defer c.store.stateMu.Unlock()
 	out := make([]types.DBMigration, len(c.store.applied))
 	copy(out, c.store.applied)
-	return out
+	return out, nil
 }
 
-func (c *sharedInMemoryConnector) CreateVersionWithPlan(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version) {
+func (c *sharedInMemoryConnector) CreateVersionWithPlan(_ context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error) {
 	if len(plan) == 0 {
-		return &types.Summary{Tenants: totalTenants}, nil
+		return &types.Summary{Tenants: totalTenants}, nil, nil
 	}
 	// Simulate work while holding the DB lock so concurrent callers contend on the lock
 	time.Sleep(15 * time.Millisecond)
@@ -593,7 +633,7 @@ func (c *sharedInMemoryConnector) CreateVersionWithPlan(versionName string, acti
 			total++
 		}
 	}
-	return &types.Summary{Tenants: totalTenants, MigrationsGrandTotal: total}, &types.Version{ID: c.store.nextID, Name: versionName}
+	return &types.Summary{Tenants: totalTenants, MigrationsGrandTotal: total}, &types.Version{ID: c.store.nextID, Name: versionName}, nil
 }
 
 func TestConcurrentCreateVersionAppliesEachMigrationOnce(t *testing.T) {
@@ -608,19 +648,21 @@ func TestConcurrentCreateVersionAppliesEachMigrationOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c := New(
+			c, err := New(
 				context.TODO(),
 				nil,
 				newNoopMetrics(),
-				func(context.Context, *config.Config) db.Connector {
-					return &sharedInMemoryConnector{store: store}
+				func(context.Context, *config.Config) (db.Connector, error) {
+					return &sharedInMemoryConnector{store: store}, nil
 				},
 				newMockedDiskLoader,
 				newMockedNotifier,
 			)
+			assert.Nil(t, err)
 			defer c.Dispose()
 
-			res := c.CreateVersion("concurrent-sha", types.ActionApply, false)
+			res, err := c.CreateVersion(context.Background(), "concurrent-sha", types.ActionApply, false)
+			assert.Nil(t, err)
 			if res.Version != nil {
 				countMu.Lock()
 				versionsCreated++
@@ -640,11 +682,11 @@ type dynamicLoader struct {
 	migrations []types.Migration
 }
 
-func (l *dynamicLoader) GetSourceMigrations() []types.Migration {
-	return l.migrations
+func (l *dynamicLoader) GetSourceMigrations(context.Context) ([]types.Migration, error) {
+	return l.migrations, nil
 }
 
-func (l *dynamicLoader) HealthCheck() error {
+func (l *dynamicLoader) HealthCheck(context.Context) error {
 	return nil
 }
 
@@ -663,30 +705,30 @@ type recordingInMemoryConnector struct {
 	nextID            int32
 }
 
-func (c *recordingInMemoryConnector) GetTenants() []types.Tenant {
+func (c *recordingInMemoryConnector) GetTenants(context.Context) ([]types.Tenant, error) {
 	if c.tenants != nil {
-		return c.tenants
+		return c.tenants, nil
 	}
-	return c.mockedConnector.GetTenants()
+	return c.mockedConnector.GetTenants(context.Background())
 }
 
-func (c *recordingInMemoryConnector) AcquireLock() error {
+func (c *recordingInMemoryConnector) AcquireLock(context.Context) error {
 	c.lockAcquired++
 	return nil
 }
 
-func (c *recordingInMemoryConnector) ReleaseLock() error {
+func (c *recordingInMemoryConnector) ReleaseLock(context.Context) error {
 	c.lockReleased++
 	return nil
 }
 
-func (c *recordingInMemoryConnector) GetAppliedMigrations() []types.DBMigration {
+func (c *recordingInMemoryConnector) GetAppliedMigrations(context.Context) ([]types.DBMigration, error) {
 	out := make([]types.DBMigration, len(c.applied))
 	copy(out, c.applied)
-	return out
+	return out, nil
 }
 
-func (c *recordingInMemoryConnector) CreateVersionWithPlan(versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version) {
+func (c *recordingInMemoryConnector) CreateVersionWithPlan(_ context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error) {
 	c.createVerCalls++
 	c.lastAction = action
 	c.lastDryRun = dryRun
@@ -696,7 +738,7 @@ func (c *recordingInMemoryConnector) CreateVersionWithPlan(versionName string, a
 		c.lastMigrations = append(c.lastMigrations, pm.Migration)
 	}
 	if len(plan) == 0 {
-		return &types.Summary{Tenants: totalTenants}, nil
+		return &types.Summary{Tenants: totalTenants}, nil, nil
 	}
 	c.nextID++
 	ver := &types.Version{ID: c.nextID, Name: versionName}
@@ -711,12 +753,12 @@ func (c *recordingInMemoryConnector) CreateVersionWithPlan(versionName string, a
 			total++
 		}
 	}
-	return &types.Summary{VersionID: ver.ID, Tenants: totalTenants, MigrationsGrandTotal: total}, ver
+	return &types.Summary{VersionID: ver.ID, Tenants: totalTenants, MigrationsGrandTotal: total}, ver, nil
 }
 
-func (c *recordingInMemoryConnector) CreateTenant(tenant string, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version) {
+func (c *recordingInMemoryConnector) CreateTenant(_ context.Context, tenant string, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error) {
 	c.createTenantCalls++
-	return &types.Summary{Tenants: 1}, &types.Version{ID: 1, Name: versionName}
+	return &types.Summary{Tenants: 1}, &types.Version{ID: 1, Name: versionName}, nil
 }
 
 func TestCreateVersionBlockedOnCheckSumMismatch(t *testing.T) {
@@ -748,25 +790,20 @@ func TestCreateVersionBlockedOnCheckSumMismatch(t *testing.T) {
 		},
 	}
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		&config.Config{},
 		newNoopMetrics(),
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		func(context.Context, *config.Config) loader.Loader { return ldr },
 		newMockedNotifier,
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
-	var recovered interface{}
-	func() {
-		defer func() { recovered = recover() }()
-		c.CreateVersion("v2", types.ActionApply, false)
-	}()
-
-	assert.NotNil(t, recovered)
-	msg, ok := recovered.(string)
-	assert.True(t, ok)
+	_, err = c.CreateVersion(context.Background(), "v2", types.ActionApply, false)
+	assert.ErrorIs(t, err, types.ErrChecksumMismatch)
+	msg := err.Error()
 	assert.Contains(t, msg, "Checksum validation failed for 1 migration(s)")
 	assert.Contains(t, msg, "ref/001.sql (applied: applied-sha, source: source-sha)")
 	assert.Contains(t, msg, "action Repair")
@@ -812,17 +849,19 @@ func TestCreateVersionBypassCheckSumValidationWhenDisabled(t *testing.T) {
 		},
 	}
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		cfg,
 		newNoopMetrics(),
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		func(context.Context, *config.Config) loader.Loader { return ldr },
 		newMockedNotifier,
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
-	res := c.CreateVersion("v2", types.ActionApply, false)
+	res, err := c.CreateVersion(context.Background(), "v2", types.ActionApply, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, res.Version)
 	assert.Equal(t, 1, conn.createVerCalls)
 	assert.Len(t, conn.lastMigrations, 1)
@@ -830,7 +869,7 @@ func TestCreateVersionBypassCheckSumValidationWhenDisabled(t *testing.T) {
 }
 
 func TestCreateVersionAllowsModifiedScripts(t *testing.T) {
-	c := New(
+	c, err := New(
 		context.TODO(),
 		&config.Config{},
 		newNoopMetrics(),
@@ -838,9 +877,11 @@ func TestCreateVersionAllowsModifiedScripts(t *testing.T) {
 		newDifferentScriptCheckSumMockedDiskLoader,
 		newMockedNotifier,
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
-	res := c.CreateVersion("v-scripts", types.ActionApply, false)
+	res, err := c.CreateVersion(context.Background(), "v-scripts", types.ActionApply, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, res)
 }
 
@@ -871,19 +912,19 @@ func TestCreateTenantBlockedOnCheckSumMismatch(t *testing.T) {
 		},
 	}
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		&config.Config{},
 		newNoopMetrics(),
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		func(context.Context, *config.Config) loader.Loader { return ldr },
 		newMockedNotifier,
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
-	assert.Panics(t, func() {
-		c.CreateTenant("new-tenant-ver", types.ActionApply, false, "acme")
-	})
+	_, err = c.CreateTenant(context.Background(), "new-tenant-ver", types.ActionApply, false, "acme")
+	assert.ErrorIs(t, err, types.ErrChecksumMismatch)
 	assert.Equal(t, 0, conn.createTenantCalls)
 	assert.Equal(t, 1, conn.lockAcquired)
 	assert.Equal(t, 1, conn.lockReleased)
@@ -891,19 +932,20 @@ func TestCreateTenantBlockedOnCheckSumMismatch(t *testing.T) {
 
 func TestCreateTenantRejectsActionRepair(t *testing.T) {
 	conn := &recordingInMemoryConnector{}
-	c := New(
+	c, err := New(
 		context.TODO(),
 		&config.Config{},
 		newNoopMetrics(),
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		newMockedDiskLoader,
 		newMockedNotifier,
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
-	assert.PanicsWithValue(t, "Action Repair is not supported for createTenant; use createVersion with action Repair instead", func() {
-		c.CreateTenant("repair-tenant", types.ActionRepair, false, "acme")
-	})
+	_, err = c.CreateTenant(context.Background(), "repair-tenant", types.ActionRepair, false, "acme")
+	assert.ErrorIs(t, err, types.ErrInvalidAction)
+	assert.Contains(t, err.Error(), "action Repair is not supported for createTenant")
 	assert.Equal(t, 0, conn.lockAcquired)
 	assert.Equal(t, 0, conn.createTenantCalls)
 }
@@ -927,30 +969,34 @@ func TestCreateVersionRepairLifecycle(t *testing.T) {
 		migrations: []types.Migration{m1Edited, m2Applied, m3Pending, s1Script},
 	}
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		&config.Config{},
 		newNoopMetrics(),
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		func(context.Context, *config.Config) loader.Loader { return ldr },
 		newMockedNotifier,
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
 	// 1. Dry-run Repair previews offending migration without modifying DB state
-	dryRes := c.CreateVersion("repair-dry", types.ActionRepair, true)
+	dryRes, err := c.CreateVersion(context.Background(), "repair-dry", types.ActionRepair, true)
+	assert.Nil(t, err)
 	assert.NotNil(t, dryRes.Version)
 	assert.Equal(t, types.ActionRepair, conn.lastAction)
 	assert.True(t, conn.lastDryRun)
 	assert.Equal(t, []types.Migration{m1Edited}, conn.lastMigrations)
 
 	// Still invalid after dry-run
-	valid, offending := c.VerifySourceMigrationsCheckSums()
+	valid, offending, err := c.VerifySourceMigrationsCheckSums(context.Background())
+	assert.Nil(t, err)
 	assert.False(t, valid)
 	assert.Equal(t, []types.Migration{m1Edited}, offending)
 
 	// 2. Real Repair records updated checksum ONLY for offending migration (not m2, m3, or script)
-	repairRes := c.CreateVersion("repair-1", types.ActionRepair, false)
+	repairRes, err := c.CreateVersion(context.Background(), "repair-1", types.ActionRepair, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, repairRes.Version)
 	assert.Equal(t, "repair-1", repairRes.Version.Name)
 	assert.Equal(t, types.ActionRepair, conn.lastAction)
@@ -958,17 +1004,20 @@ func TestCreateVersionRepairLifecycle(t *testing.T) {
 	assert.Equal(t, []types.Migration{m1Edited}, conn.lastMigrations)
 
 	// 3. Validation now passes!
-	valid, offending = c.VerifySourceMigrationsCheckSums()
+	valid, offending, err = c.VerifySourceMigrationsCheckSums(context.Background())
+	assert.Nil(t, err)
 	assert.True(t, valid)
 	assert.Empty(t, offending)
 
 	// 4. Subsequent Repair is a no-op (no version created)
-	noopRes := c.CreateVersion("repair-noop", types.ActionRepair, false)
+	noopRes, err := c.CreateVersion(context.Background(), "repair-noop", types.ActionRepair, false)
+	assert.Nil(t, err)
 	assert.Nil(t, noopRes.Version)
 	assert.Empty(t, conn.lastMigrations)
 
 	// 5. Subsequent Apply now succeeds and applies ONLY pending m3 and script s1
-	applyRes := c.CreateVersion("apply-v2", types.ActionApply, false)
+	applyRes, err := c.CreateVersion(context.Background(), "apply-v2", types.ActionApply, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, applyRes.Version)
 	assert.Equal(t, types.ActionApply, conn.lastAction)
 	assert.Equal(t, []types.Migration{m3Pending, s1Script}, conn.lastMigrations)
@@ -977,7 +1026,8 @@ func TestCreateVersionRepairLifecycle(t *testing.T) {
 	m1EditedAgain := m1Edited
 	m1EditedAgain.CheckSum = "sha-1-edited-twice"
 	ldr.migrations[0] = m1EditedAgain
-	valid, offending = c.VerifySourceMigrationsCheckSums()
+	valid, offending, err = c.VerifySourceMigrationsCheckSums(context.Background())
+	assert.Nil(t, err)
 	assert.False(t, valid)
 	assert.Equal(t, []types.Migration{m1EditedAgain}, offending)
 }
@@ -1002,25 +1052,28 @@ func TestCreateVersionLaggingTenantCatchUpAndRepairIsolation(t *testing.T) {
 
 	ldr := &dynamicLoader{migrations: []types.Migration{t1Edited, t2}}
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		&config.Config{},
 		newNoopMetrics(),
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		func(context.Context, *config.Config) loader.Loader { return ldr },
 		newMockedNotifier,
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
 	// 1. Repair must only repair abc & def (where t1 was actually applied), NOT xyz!
-	repairRes := c.CreateVersion("repair-t1", types.ActionRepair, false)
+	repairRes, err := c.CreateVersion(context.Background(), "repair-t1", types.ActionRepair, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, repairRes.Version)
 	assert.Len(t, conn.lastPlan, 1)
 	assert.Equal(t, t1Edited.File, conn.lastPlan[0].Migration.File)
 	assert.Equal(t, []string{"abc", "def"}, conn.lastPlan[0].Schemas)
 
 	// 2. Next Apply applies t1 (edited) ONLY to xyz, and t2 to abc, def, xyz!
-	applyRes := c.CreateVersion("catchup-apply", types.ActionApply, false)
+	applyRes, err := c.CreateVersion(context.Background(), "catchup-apply", types.ActionApply, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, applyRes.Version)
 	assert.Len(t, conn.lastPlan, 2)
 	assert.Equal(t, t1Edited.File, conn.lastPlan[0].Migration.File)
@@ -1030,7 +1083,8 @@ func TestCreateVersionLaggingTenantCatchUpAndRepairIsolation(t *testing.T) {
 
 	// 3. Another external pre-populated tenant "legacy" added -> Sync records ONLY missing rows for "legacy"
 	conn.tenants = append(conn.tenants, types.Tenant{Name: "legacy"})
-	syncRes := c.CreateVersion("sync-legacy", types.ActionSync, false)
+	syncRes, err := c.CreateVersion(context.Background(), "sync-legacy", types.ActionSync, false)
+	assert.Nil(t, err)
 	assert.NotNil(t, syncRes.Version)
 	assert.Equal(t, types.ActionSync, conn.lastAction)
 	assert.Len(t, conn.lastPlan, 2)
@@ -1038,7 +1092,8 @@ func TestCreateVersionLaggingTenantCatchUpAndRepairIsolation(t *testing.T) {
 	assert.Equal(t, []string{"legacy"}, conn.lastPlan[1].Schemas)
 
 	// 4. Subsequent Apply is now a no-op
-	noopRes := c.CreateVersion("noop", types.ActionApply, false)
+	noopRes, err := c.CreateVersion(context.Background(), "noop", types.ActionApply, false)
+	assert.Nil(t, err)
 	assert.Nil(t, noopRes.Version)
 }
 
@@ -1077,8 +1132,8 @@ type statusInMemoryConnector struct {
 	versions []types.Version
 }
 
-func (c *statusInMemoryConnector) GetVersions() []types.Version {
-	return c.versions
+func (c *statusInMemoryConnector) GetVersions(context.Context) ([]types.Version, error) {
+	return c.versions, nil
 }
 
 func TestGetPendingMigrationsAndFilters(t *testing.T) {
@@ -1102,25 +1157,28 @@ func TestGetPendingMigrationsAndFilters(t *testing.T) {
 	ldr := &dynamicLoader{migrations: []types.Migration{s1, s2, t1, t2, ts}}
 	met := newRecordingMetrics()
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		&config.Config{},
 		met,
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		func(context.Context, *config.Config) loader.Loader { return ldr },
 		newMockedNotifier,
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
 	// Unfiltered: s2 (ref), t2 (beta), ts (acme, beta) = 4 pending items; non-script pending gauge = 2
-	all := c.GetPendingMigrations(nil)
+	all, err := c.GetPendingMigrations(context.Background(), nil)
+	assert.Nil(t, err)
 	assert.Len(t, all, 4)
 	assert.Equal(t, 0, conn.lockAcquired, "pending query must be read-only and never acquire DB lock")
 	assert.Equal(t, float64(2), met.gauges["pending_migrations"])
 
 	// Filter by tenant
 	beta := "beta"
-	betaPending := c.GetPendingMigrations(&PendingMigrationFilters{Tenant: &beta})
+	betaPending, err := c.GetPendingMigrations(context.Background(), &PendingMigrationFilters{Tenant: &beta})
+	assert.Nil(t, err)
 	assert.Len(t, betaPending, 2)
 	assert.Equal(t, "tenants/002.sql", betaPending[0].File)
 	assert.Equal(t, "beta", betaPending[0].Schema)
@@ -1128,13 +1186,15 @@ func TestGetPendingMigrationsAndFilters(t *testing.T) {
 
 	// Filter by tenant + migrationType
 	tm := types.MigrationTypeTenantMigration
-	betaMigs := c.GetPendingMigrations(&PendingMigrationFilters{Tenant: &beta, MigrationType: &tm})
+	betaMigs, err := c.GetPendingMigrations(context.Background(), &PendingMigrationFilters{Tenant: &beta, MigrationType: &tm})
+	assert.Nil(t, err)
 	assert.Len(t, betaMigs, 1)
 	assert.Equal(t, "tenants/002.sql", betaMigs[0].File)
 
 	// Filter by sourceDir
 	refDir := "ref"
-	refPending := c.GetPendingMigrations(&PendingMigrationFilters{SourceDir: &refDir})
+	refPending, err := c.GetPendingMigrations(context.Background(), &PendingMigrationFilters{SourceDir: &refDir})
+	assert.Nil(t, err)
 	assert.Len(t, refPending, 1)
 	assert.Equal(t, "ref/002.sql", refPending[0].File)
 	assert.Equal(t, "ref", refPending[0].Schema)
@@ -1211,17 +1271,19 @@ func TestGetStatusOverviewFailuresResolutionAndMetrics(t *testing.T) {
 	ldr := &dynamicLoader{migrations: []types.Migration{s1, t1, t2, ts}}
 	met := newRecordingMetrics()
 
-	c := New(
+	c, err := New(
 		context.TODO(),
 		&config.Config{},
 		met,
-		func(context.Context, *config.Config) db.Connector { return conn },
+		func(context.Context, *config.Config) (db.Connector, error) { return conn, nil },
 		func(context.Context, *config.Config) loader.Loader { return ldr },
 		newMockedNotifier,
 	)
+	assert.Nil(t, err)
 	defer c.Dispose()
 
-	status := c.GetStatus(nil)
+	status, err := c.GetStatus(context.Background(), nil)
+	assert.Nil(t, err)
 	assert.Equal(t, int32(5), status.TotalTenants)
 	assert.Equal(t, int32(2), status.UpToDateTenants)  // acme + epsilon
 	assert.Equal(t, int32(3), status.OutOfDateTenants) // beta + gamma + delta
@@ -1275,7 +1337,8 @@ func TestGetStatusOverviewFailuresResolutionAndMetrics(t *testing.T) {
 
 	// Tenant filter narrows Tenants list while preserving fleet overview & gauges
 	delta := "delta"
-	filtered := c.GetStatus(&delta)
+	filtered, err := c.GetStatus(context.Background(), &delta)
+	assert.Nil(t, err)
 	assert.Equal(t, int32(5), filtered.TotalTenants)
 	assert.Equal(t, int32(1), filtered.FailedTenants)
 	assert.Len(t, filtered.Tenants, 1)
@@ -1283,4 +1346,153 @@ func TestGetStatusOverviewFailuresResolutionAndMetrics(t *testing.T) {
 	assert.Equal(t, float64(2), met.gauges["pending_migrations"])
 	assert.Equal(t, float64(3), met.gauges["tenants_out_of_date"])
 	assert.Equal(t, float64(1), met.gauges["tenants_failed"])
+}
+
+type partialErrorConnector struct {
+	mockedConnector
+	summary *types.Summary
+	version *types.Version
+	err     error
+}
+
+func (c *partialErrorConnector) CreateVersionWithPlan(context.Context, string, types.Action, []types.PlannedMigration, int32, bool) (*types.Summary, *types.Version, error) {
+	return c.summary, c.version, c.err
+}
+
+func (c *partialErrorConnector) CreateTenant(context.Context, string, string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version, error) {
+	return c.summary, c.version, c.err
+}
+
+type readErrorLoader struct {
+	mockedDiskLoader
+	err error
+}
+
+func (l *readErrorLoader) GetSourceMigrations(context.Context) ([]types.Migration, error) {
+	return nil, l.err
+}
+
+type readErrorConnector struct {
+	mockedConnector
+	err error
+}
+
+func (c *readErrorConnector) GetTenants(context.Context) ([]types.Tenant, error) {
+	return nil, c.err
+}
+
+func (c *readErrorConnector) GetAppliedMigrations(context.Context) ([]types.DBMigration, error) {
+	return nil, c.err
+}
+
+func (c *readErrorConnector) GetVersions(context.Context) ([]types.Version, error) {
+	return nil, c.err
+}
+
+func TestCreateVersionPartialResultsOnErrorSuppressesMetricsAndWebhook(t *testing.T) {
+	wantErr := errors.New("tenant migration failed")
+	partialSummary := &types.Summary{VersionID: 7, Status: types.VersionStatusPartial, FailedTenants: 1, FailedMigrations: 1, MigrationsGrandTotal: 2}
+	partialVersion := &types.Version{ID: 7, Name: "v-partial", Status: types.VersionStatusPartial}
+	met := newRecordingMetrics()
+	notifier := &mockedNotifier{}
+
+	c, err := New(
+		context.Background(),
+		&config.Config{},
+		met,
+		func(context.Context, *config.Config) (db.Connector, error) {
+			return &partialErrorConnector{summary: partialSummary, version: partialVersion, err: wantErr}, nil
+		},
+		newMockedDiskLoader,
+		func(context.Context, *config.Config) notifications.Notifier { return notifier },
+	)
+	assert.Nil(t, err)
+
+	res, err := c.CreateVersion(context.Background(), "v-partial", types.ActionApply, false)
+	assert.ErrorIs(t, err, wantErr)
+	assert.NotNil(t, res)
+	assert.Equal(t, partialSummary, res.Summary)
+	assert.Equal(t, partialVersion, res.Version)
+	assert.Equal(t, float64(0), met.gauges["versions_created"])
+	_, hasPending := met.gauges["pending_migrations"]
+	_, hasOOD := met.gauges["tenants_out_of_date"]
+	_, hasFailed := met.gauges["tenants_failed"]
+	assert.False(t, hasPending)
+	assert.False(t, hasOOD)
+	assert.False(t, hasFailed)
+	assert.Equal(t, 0, notifier.calls)
+}
+
+func TestCreateTenantPartialResultsOnErrorSuppressesMetricsAndWebhook(t *testing.T) {
+	wantErr := errors.New("tenant setup failed")
+	partialSummary := &types.Summary{VersionID: 9, Status: types.VersionStatusFailed, FailedTenants: 1, FailedMigrations: 1}
+	partialVersion := &types.Version{ID: 9, Name: "t-fail", Status: types.VersionStatusFailed}
+	met := newRecordingMetrics()
+	notifier := &mockedNotifier{}
+
+	c, err := New(
+		context.Background(),
+		&config.Config{},
+		met,
+		func(context.Context, *config.Config) (db.Connector, error) {
+			return &partialErrorConnector{summary: partialSummary, version: partialVersion, err: wantErr}, nil
+		},
+		newMockedDiskLoader,
+		func(context.Context, *config.Config) notifications.Notifier { return notifier },
+	)
+	assert.Nil(t, err)
+
+	res, err := c.CreateTenant(context.Background(), "t-fail", types.ActionApply, false, "newtenant")
+	assert.ErrorIs(t, err, wantErr)
+	assert.NotNil(t, res)
+	assert.Equal(t, partialSummary, res.Summary)
+	assert.Equal(t, partialVersion, res.Version)
+	assert.Equal(t, float64(0), met.gauges["tenants_created"])
+	assert.Equal(t, float64(0), met.gauges["versions_created"])
+	assert.Equal(t, 0, notifier.calls)
+}
+
+func TestCoordinatorReadErrorPropagationAndUnknownAction(t *testing.T) {
+	ldrErr := errors.New("loader boom")
+	connErr := errors.New("connector boom")
+
+	cLdrErr, err := New(
+		context.Background(),
+		&config.Config{},
+		newNoopMetrics(),
+		newMockedConnector,
+		func(context.Context, *config.Config) loader.Loader { return &readErrorLoader{err: ldrErr} },
+		newMockedNotifier,
+	)
+	assert.Nil(t, err)
+
+	_, err = cLdrErr.GetSourceMigrations(context.Background(), nil)
+	assert.ErrorIs(t, err, ldrErr)
+	_, err = cLdrErr.GetPendingMigrations(context.Background(), nil)
+	assert.ErrorIs(t, err, ldrErr)
+	_, err = cLdrErr.GetStatus(context.Background(), nil)
+	assert.ErrorIs(t, err, ldrErr)
+	_, _, err = cLdrErr.VerifySourceMigrationsCheckSums(context.Background())
+	assert.ErrorIs(t, err, ldrErr)
+	_, err = cLdrErr.CreateVersion(context.Background(), "v-unknown", types.Action(99), false)
+	assert.ErrorIs(t, err, types.ErrInvalidAction)
+
+	cConnErr, err := New(
+		context.Background(),
+		&config.Config{},
+		newNoopMetrics(),
+		func(context.Context, *config.Config) (db.Connector, error) {
+			return &readErrorConnector{err: connErr}, nil
+		},
+		newMockedDiskLoader,
+		newMockedNotifier,
+	)
+	assert.Nil(t, err)
+
+	_, err = cConnErr.GetPendingMigrations(context.Background(), nil)
+	assert.ErrorIs(t, err, connErr)
+	_, err = cConnErr.GetStatus(context.Background(), nil)
+	assert.ErrorIs(t, err, connErr)
+	_, _, err = cConnErr.VerifySourceMigrationsCheckSums(context.Background())
+	assert.ErrorIs(t, err, connErr)
 }

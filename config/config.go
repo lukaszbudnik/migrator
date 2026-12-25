@@ -163,6 +163,41 @@ func FromFile(configFileName string) (*Config, error) {
 	return FromBytes(contents)
 }
 
+// Validate validates config fields after YAML loading and environment variable substitution.
+func (c *Config) Validate() error {
+	if c == nil {
+		return fmt.Errorf("config must not be nil")
+	}
+	if strings.TrimSpace(c.BaseLocation) == "" {
+		return fmt.Errorf("baseLocation is required")
+	}
+	if strings.TrimSpace(c.Driver) == "" {
+		return fmt.Errorf("driver is required")
+	}
+	if strings.TrimSpace(c.DataSource) == "" {
+		return fmt.Errorf("dataSource is required")
+	}
+	if len(c.SingleMigrations) == 0 {
+		return fmt.Errorf("singleMigrations must contain at least one directory")
+	}
+	if !isValidLogLevel(c.LogLevel) {
+		return fmt.Errorf("invalid logLevel %q", c.LogLevel)
+	}
+	if !isValidLockTimeout(c.LockTimeout) {
+		return fmt.Errorf("invalid lockTimeout %q: must be a positive duration (e.g. 30s, 1m)", c.LockTimeout)
+	}
+	if !isValidTransactionMode(c.TransactionMode) {
+		return fmt.Errorf("invalid transactionMode %q: must be one of version, tenant, migration", c.TransactionMode)
+	}
+	if !isValidOnTenantFailure(c.OnTenantFailure) {
+		return fmt.Errorf("invalid onTenantFailure %q: must be one of stop, continue", c.OnTenantFailure)
+	}
+	if c.TenantConcurrency < 0 {
+		return fmt.Errorf("tenantConcurrency must be >= 0")
+	}
+	return nil
+}
+
 // FromBytes reads config from raw bytes passed as an argument
 func FromBytes(contents []byte) (*Config, error) {
 	var config Config
@@ -182,18 +217,8 @@ func FromBytes(contents []byte) (*Config, error) {
 
 	substituteEnvVariables(&config)
 
-	if strings.TrimSpace(config.LockTimeout) != "" {
-		if d, err := time.ParseDuration(strings.TrimSpace(config.LockTimeout)); err != nil || d <= 0 {
-			return nil, fmt.Errorf("invalid lockTimeout %q: must be a positive duration (e.g. 30s, 1m)", config.LockTimeout)
-		}
-	}
-	if m := strings.ToLower(strings.TrimSpace(config.TransactionMode)); m != "" &&
-		m != TransactionModeVersion && m != TransactionModeTenant && m != TransactionModeMigration {
-		return nil, fmt.Errorf("invalid transactionMode %q: must be one of version, tenant, migration", config.TransactionMode)
-	}
-	if p := strings.ToLower(strings.TrimSpace(config.OnTenantFailure)); p != "" &&
-		p != OnTenantFailureStop && p != OnTenantFailureContinue {
-		return nil, fmt.Errorf("invalid onTenantFailure %q: must be one of stop, continue", config.OnTenantFailure)
+	if err := config.Validate(); err != nil {
+		return nil, err
 	}
 
 	return &config, nil
@@ -231,35 +256,48 @@ func substituteEnvVariable(s string) string {
 	return s
 }
 
-func validateLogLevel(fl validator.FieldLevel) bool {
-	value := fl.Field().String()
+func hasEnvPlaceholder(value string) bool {
+	return strings.Contains(value, "${") && strings.Contains(value, "}")
+}
+
+func isValidLogLevel(value string) bool {
 	return value == "" || value == "DEBUG" || value == "INFO" || value == "ERROR" || value == "PANIC"
+}
+
+func isValidLockTimeout(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return true
+	}
+	d, err := time.ParseDuration(trimmed)
+	return err == nil && d > 0
+}
+
+func isValidTransactionMode(value string) bool {
+	v := strings.ToLower(strings.TrimSpace(value))
+	return v == "" || v == TransactionModeVersion || v == TransactionModeTenant || v == TransactionModeMigration
+}
+
+func isValidOnTenantFailure(value string) bool {
+	v := strings.ToLower(strings.TrimSpace(value))
+	return v == "" || v == OnTenantFailureStop || v == OnTenantFailureContinue
+}
+
+func validateLogLevel(fl validator.FieldLevel) bool {
+	return isValidLogLevel(fl.Field().String())
 }
 
 func validateLockTimeout(fl validator.FieldLevel) bool {
 	value := strings.TrimSpace(fl.Field().String())
-	if value == "" {
-		return true
-	}
-	if strings.Contains(value, "${") && strings.Contains(value, "}") {
-		return true
-	}
-	d, err := time.ParseDuration(value)
-	return err == nil && d > 0
+	return hasEnvPlaceholder(value) || isValidLockTimeout(value)
 }
 
 func validateTransactionMode(fl validator.FieldLevel) bool {
-	value := strings.ToLower(strings.TrimSpace(fl.Field().String()))
-	if value == "" || (strings.Contains(value, "${") && strings.Contains(value, "}")) {
-		return true
-	}
-	return value == TransactionModeVersion || value == TransactionModeTenant || value == TransactionModeMigration
+	value := strings.TrimSpace(fl.Field().String())
+	return hasEnvPlaceholder(value) || isValidTransactionMode(value)
 }
 
 func validateOnTenantFailure(fl validator.FieldLevel) bool {
-	value := strings.ToLower(strings.TrimSpace(fl.Field().String()))
-	if value == "" || (strings.Contains(value, "${") && strings.Contains(value, "}")) {
-		return true
-	}
-	return value == OnTenantFailureStop || value == OnTenantFailureContinue
+	value := strings.TrimSpace(fl.Field().String())
+	return hasEnvPlaceholder(value) || isValidOnTenantFailure(value)
 }

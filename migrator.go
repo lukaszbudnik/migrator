@@ -3,19 +3,21 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/lukaszbudnik/migrator/common"
-	"github.com/lukaszbudnik/migrator/config"
-	"github.com/lukaszbudnik/migrator/coordinator"
-	"github.com/lukaszbudnik/migrator/db"
-	"github.com/lukaszbudnik/migrator/loader"
-	"github.com/lukaszbudnik/migrator/metrics"
-	"github.com/lukaszbudnik/migrator/notifications"
-	"github.com/lukaszbudnik/migrator/server"
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v5/common"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/metrics"
+	"github.com/lukaszbudnik/migrator/v5/pkg/migrator"
+	"github.com/lukaszbudnik/migrator/v5/server"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 const (
@@ -52,15 +54,45 @@ func main() {
 		os.Exit(1)
 	}
 
-	var createCoordinator = func(ctx context.Context, config *config.Config, metrics metrics.Metrics) coordinator.Coordinator {
-		coordinator := coordinator.New(ctx, config, metrics, db.New, loader.New, notifications.New)
-		return coordinator
+	newService := func(ctx context.Context, cfg *config.Config, m metrics.Metrics) (migrator.Service, error) {
+		return migrator.New(ctx, cfg, migrator.WithMetrics(m))
 	}
 
 	gin.SetMode(gin.ReleaseMode)
-	g := server.CreateRouterAndPrometheus(versionInfo, cfg, createCoordinator)
-	if err := g.Run(":" + server.GetPort(cfg)); err != nil {
-		common.Log("ERROR", "Error starting migrator: %v", err)
+	g, closeService := server.CreateRouterAndPrometheusWithClose(versionInfo, cfg, newService)
+	defer func() {
+		if err := closeService(); err != nil {
+			common.Log("ERROR", "Error closing migrator service: %v", err)
+		}
+	}()
+
+	srv := &http.Server{
+		Addr:    ":" + server.GetPort(cfg),
+		Handler: g,
 	}
 
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			common.Log("ERROR", "Error starting migrator: %v", err)
+		}
+	case <-sigCtx.Done():
+		common.Log("INFO", "Shutting down migrator server...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			common.Log("ERROR", "Error shutting down migrator server: %v", err)
+		}
+	}
 }

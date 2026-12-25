@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/graph-gophers/graphql-go"
-	"github.com/lukaszbudnik/migrator/config"
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/types"
 	"github.com/stretchr/testify/assert"
 	"go.mongodb.org/mongo-driver/bson"
 )
@@ -33,7 +33,8 @@ func TestMongoDBConnectorFactory(t *testing.T) {
 		DataSource: "mongodb://localhost:27017",
 	}
 
-	connector := New(context.Background(), config)
+	connector, err := New(context.Background(), config)
+	assert.Nil(t, err)
 	assert.NotNil(t, connector)
 
 	_, ok := connector.(*mongoDBConnector)
@@ -46,7 +47,8 @@ func TestMongoDBConnectorFactoryFallback(t *testing.T) {
 		DataSource: "user=test",
 	}
 
-	connector := New(context.Background(), config)
+	connector, err := New(context.Background(), config)
+	assert.Nil(t, err)
 	assert.NotNil(t, connector)
 
 	_, ok := connector.(*baseConnector)
@@ -272,7 +274,7 @@ func TestMongoDBInitIdempotent(t *testing.T) {
 	// We just test the idempotent flag logic
 	mongoConnector.initialised = true
 
-	err := mongoConnector.init()
+	_, _, err := mongoConnector.init(context.Background())
 	assert.Nil(t, err) // Should return nil immediately when already initialized
 	assert.True(t, mongoConnector.initialised)
 }
@@ -286,7 +288,7 @@ func TestMongoDBGetTenantCollectionNameDefault(t *testing.T) {
 	connector := newMongoDBConnector(context.Background(), config)
 	mongoConnector := connector.(*mongoDBConnector)
 
-	collectionName := mongoConnector.getTenantCollectionName()
+	collectionName := mongoConnector.getTenantCollectionName(context.Background())
 	assert.Equal(t, "migrator_tenants", collectionName)
 }
 
@@ -300,7 +302,7 @@ func TestMongoDBGetTenantCollectionNameCustom(t *testing.T) {
 	connector := newMongoDBConnector(context.Background(), config)
 	mongoConnector := connector.(*mongoDBConnector)
 
-	collectionName := mongoConnector.getTenantCollectionName()
+	collectionName := mongoConnector.getTenantCollectionName(context.Background())
 	assert.Equal(t, "customers", collectionName)
 }
 
@@ -314,7 +316,7 @@ func TestMongoDBGetTenantCollectionNameWithField(t *testing.T) {
 	connector := newMongoDBConnector(context.Background(), config)
 	mongoConnector := connector.(*mongoDBConnector)
 
-	collectionName := mongoConnector.getTenantCollectionName()
+	collectionName := mongoConnector.getTenantCollectionName(context.Background())
 	assert.Equal(t, "customers", collectionName)
 }
 
@@ -395,4 +397,25 @@ func TestConfigGetTenantInsertBackwardCompatibility(t *testing.T) {
 	// Test empty returns empty
 	cfg = &config.Config{}
 	assert.Equal(t, "", cfg.GetTenantInsert())
+}
+
+func TestMongoDBInitConnectionError(t *testing.T) {
+	cfg := &config.Config{
+		Driver:     "mongodb",
+		DataSource: "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=150&connectTimeoutMS=150",
+	}
+	connector, err := New(context.Background(), cfg)
+	assert.Nil(t, err)
+	defer connector.Dispose()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	tenants, err := connector.GetTenants(ctx)
+	assert.Nil(t, tenants)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to initialize MongoDB")
+
+	err = connector.HealthCheck(ctx)
+	assert.Error(t, err)
 }

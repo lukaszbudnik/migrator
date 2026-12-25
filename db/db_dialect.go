@@ -6,7 +6,8 @@ import (
 	"fmt"
 	"regexp"
 
-	"github.com/lukaszbudnik/migrator/config"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 var isValidIdentifier = regexp.MustCompile(`^[A-Za-z0-9_-]+$`).MatchString
@@ -21,7 +22,7 @@ type dialect interface {
 	GetMigrationByIDSQL() string
 	GetCreateTenantsTableSQL() string
 	GetCreateMigrationsTableSQL() string
-	GetCreateSchemaSQL(string) string
+	GetCreateSchemaSQL(string) (string, error)
 	GetCreateVersionsTableSQL() []string
 	GetUpgradeMetadataSQL() []string
 	GetCheckInitTablesSQL(includeTenants bool) string
@@ -95,11 +96,11 @@ func (bd *baseDialect) GetMigrationSelectSQL() string {
 
 // GetCreateSchemaSQL returns create schema SQL statement.
 // This SQL is used by both MySQL and PostgreSQL.
-func (bd *baseDialect) GetCreateSchemaSQL(schema string) string {
+func (bd *baseDialect) GetCreateSchemaSQL(schema string) (string, error) {
 	if !isValidIdentifier(schema) {
-		panic(fmt.Sprintf("Schema name contains invalid characters: %v", schema))
+		return "", fmt.Errorf("%w: %q", types.ErrInvalidSchemaName, schema)
 	}
-	return fmt.Sprintf(createSchemaSQL, schema)
+	return fmt.Sprintf(createSchemaSQL, schema), nil
 }
 
 // GetVersionsSelectSQL returns select SQL statement that returns all versions
@@ -123,22 +124,22 @@ func (bd *baseDialect) GetCheckInitTablesSQL(includeTenants bool) string {
 }
 
 // newDialect constructs dialect instance based on the passed Config
-func newDialect(config *config.Config) dialect {
+func newDialect(config *config.Config) (dialect, error) {
 
-	var dialect dialect
+	var d dialect
 
 	switch config.Driver {
 	case "mysql":
-		dialect = &mySQLDialect{}
+		d = &mySQLDialect{}
 	case "sqlserver":
-		dialect = &msSQLDialect{}
+		d = &msSQLDialect{}
 	case "postgres", "pgx":
 		// migrator switched to jackc/pgx PostgreSQL driver;
 		// for backward compatibility the external Driver name is still "postgres" while dialect.GetDriverName() returns "pgx"
-		dialect = &postgreSQLDialect{}
+		d = &postgreSQLDialect{}
 	default:
-		panic(fmt.Sprintf("Failed to create Connector unknown driver: %v", config.Driver))
+		return nil, fmt.Errorf("%w: %s", types.ErrUnsupportedDriver, config.Driver)
 	}
 
-	return dialect
+	return d, nil
 }

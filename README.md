@@ -48,7 +48,7 @@ migrator makes tenants a first-class concept:
 | Migration format                  | SQL, MongoDB JS            | SQL, Java                  | SQL, XML / YAML / JSON            | SQL, HCL (declarative)  | SQL (goose: also Go)   |
 | Undo / down migrations            | ❌ (forward only)          | 💲 paid editions            | ✅                                | ✅                      | ✅                     |
 | CLI / one-shot mode               | 🗺️ [roadmap](ROADMAP.md)    | ✅                         | ✅                                | ✅                      | ✅                     |
-| Embeddable Go library             | 🗺️ [roadmap](ROADMAP.md)    | n/a                        | n/a                               | ✅                      | ✅                     |
+| Embeddable Go library             | ✅ [`pkg/migrator`](#-go-library-pkgmigrator) | n/a                        | n/a                               | ✅                      | ✅                     |
 | Licence                           | Apache 2.0                 | Apache 2.0 (Community)     | FSL (since 5.0), Apache 2.0 ≤ 4.x | Apache 2.0 core + paid  | MIT                    |
 
 Choose migrator if you run a multi-tenant product and want tenant fan-out, onboarding, and auditing handled for you. If you have a single schema and need features like declarative schema diffing or rollbacks, the other tools may suit you better today. See the [roadmap](ROADMAP.md) for what's coming.
@@ -74,6 +74,7 @@ See [Supported databases](#-supported-databases) for driver details.
 - [📡 API](#-api)
 - [📊 Metrics](#-metrics)
 - [🏥 Health Checks](#-health-checks)
+- [📚 Go Library (pkg/migrator)](#-go-library-pkgmigrator)
 - [📚 Tutorials](#-tutorials)
 - [⚡ Performance](#-performance)
 - [🗺️ Roadmap](#-roadmap)
@@ -242,7 +243,8 @@ The image is ultra-lightweight (~30MB), which makes it a good fit for microservi
 Tags and releases:
 
 - `edge` is built and pushed from every commit to `main` with multi-arch manifests, SPDX SBOM, and SLSA provenance (`mode=max`).
-- Pushing a `v*` semver tag (for example `v2027.0.1`) publishes `latest` and semver tags (`2027`, `2027.0`, `2027.0.1`), signs image digests keylessly with Cosign, and automatically creates a GitHub Release with generated release notes. Pre-release tags containing `-` (such as `v2027.0.1-rc.1`) are published as GitHub pre-releases without updating `latest`.
+- Pushing a `v*` semver tag (for example `v5.0.0`) publishes `latest` and semver tags (`5`, `5.0`, `5.0.0`), signs image digests keylessly with Cosign, and automatically creates a GitHub Release with generated release notes. Pre-release tags containing `-` (such as `v5.0.0-rc.1`) are published as GitHub pre-releases without updating `latest`.
+- **Upgrading from CalVer (`v2026.x`):** Starting with `v5.0.0`, migrator returns to standard SemVer (continuing its pre-2020 `v1.0`–`v4.2` lineage) so Docker images, GitHub Releases, and the Go module (`github.com/lukaszbudnik/migrator/v5`) share one tag. Because automated image updaters (Renovate/Dependabot) sort `2026.1.0 > 5.0.0`, operators pinning `v2026.x` must bump to `5.0.0` manually once; subsequent `v5.x`/`v6.x` updates are detected normally.
 
 ### Verifying manifests, SBOM, provenance, and signatures
 
@@ -258,7 +260,7 @@ docker buildx imagetools inspect --format '{{json .Provenance}}' ghcr.io/lukaszb
 Verify keyless Cosign signatures (Cosign v3+, GitHub Actions OIDC) on a released version tag:
 
 ```bash
-DIGEST=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' ghcr.io/lukaszbudnik/migrator:2027.0.1)
+DIGEST=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' ghcr.io/lukaszbudnik/migrator:5.0.0)
 
 cosign verify \
   --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
@@ -1115,6 +1117,56 @@ If any check has status DOWN, the overall status is DOWN and the health check re
   ]
 }
 ```
+
+## 📚 Go Library (pkg/migrator)
+
+Embed migrator directly in any Go application using `github.com/lukaszbudnik/migrator/v5/pkg/migrator` — including `//go:embed` migration bundles via `migrator.WithFS(...)`.
+
+### Install
+
+```bash
+go get github.com/lukaszbudnik/migrator/v5@v5.0.0
+
+# Or track the latest commit on main before a tag is cut:
+# go get github.com/lukaszbudnik/migrator/v5@main
+```
+
+> **Versioning & API stability:** migrator uses a single Semantic Versioning tag (starting at `v5.0.0`, continuing the pre-2020 `v1.0`–`v4.2` lineage) across Docker images, GitHub Releases, and Go modules. The root `go.mod` declares `module github.com/lukaszbudnik/migrator/v5`, satisfying Go Semantic Import Versioning 1:1 with zero mapping table and no annual import-path churn. Minor and patch releases keep `/v5` unchanged until a breaking `v6.0.0` release. Stability guarantees cover only exported symbols in `pkg/migrator` (see `pkg/migrator/doc.go`); internal packages (`db`, `coordinator`, `loader`, `data`, `server`, `notifications`, `common`, `types`) are excluded.
+
+```go
+//go:embed migrations
+var migrationsFS embed.FS
+
+cfg := &migrator.Config{
+    BaseLocation:     "migrations",
+    Driver:           "postgres",
+    DataSource:       os.Getenv("DATABASE_URL"),
+    SingleMigrations: []string{"ref"},
+    TenantMigrations: []string{"tenants"},
+}
+
+m, err := migrator.New(ctx, cfg, migrator.WithFS(migrationsFS))
+if err != nil {
+    return err
+}
+defer m.Close()
+
+res, err := m.Apply(ctx, migrator.ApplyOptions{VersionName: sha})
+if err != nil {
+    return err
+}
+st, err := m.Status(ctx, nil)
+```
+
+- **Full `Service` API:** `Apply`, `CreateTenant`, `Status`, `Pending`, `Validate`, `Tenants`, `Versions`, `VersionByID`, `DBMigrationByID`, `SourceMigrations`, `SourceMigrationByFile`, `HealthCheck`, and idempotent `Close`.
+- **Concurrency & context safety:** `*Migrator` is safe for concurrent use across goroutines (read-only calls run concurrently; `Apply`/`CreateTenant` serialize up to `Config.LockTimeout`). `New(ctx, ...)` never stores `ctx`; every method propagates its own per-call `ctx`.
+- **Partial results on failure:** Under `onTenantFailure=stop` in granular SQL modes (`tenant`/`migration`) or MongoDB, a mid-run failure returns both partial `*CreateResults` and a non-nil `error` without incrementing success metrics or emitting success webhooks.
+- **Config helpers:** `LoadConfigFile(path)` and `LoadConfigBytes(data)` reuse migrator's YAML schema and `${ENV}` substitution.
+- **Functional options:** `WithFS(fs.FS)` and `WithMetrics`.
+- **Typed sentinel errors (match with `errors.Is`):** `ErrLockTimeout`, `ErrLockAlreadyHeld`, `ErrChecksumMismatch`, `ErrInvalidConfig`, `ErrUnsupportedDriver`, `ErrInvalidSchemaName`, `ErrNotFound`, `ErrInvalidAction`, and `ErrClosed`.
+- **Runnable example:** see [examples/embed](examples/embed) (`go test -v ./examples/embed`).
+
+> **Breaking internal Go API note (`v5.0.0`):** Existing YAML configs, metadata tables (`migrator_versions`, `migrator_migrations`, `migrator_tenants`), HTTP/GraphQL v2 APIs, and Prometheus metrics are 100% unchanged for server and Docker operators (and `lukasz/migrator:2026.1.0` remains available). As part of eliminating all production `panic` calls and threading per-call `context.Context`, internal Go interfaces (`loader.Loader`, `db.Connector`, `coordinator.Coordinator`, `notifications.Notifier`, `data.RootResolver`, `server.Factory`) now take `ctx` and return `error` instead of panicking. Go callers importing those internal packages directly should pin a pre-`3.1` commit pseudo-version (`go get github.com/lukaszbudnik/migrator@cee7668`) or migrate to `github.com/lukaszbudnik/migrator/v5/pkg/migrator`.
 
 ## 📚 Tutorials
 

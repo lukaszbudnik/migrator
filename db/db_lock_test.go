@@ -8,7 +8,8 @@ import (
 	"time"
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
-	"github.com/lukaszbudnik/migrator/config"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/types"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -18,8 +19,9 @@ func TestPostgreSQLAcquireAndReleaseLock(t *testing.T) {
 	defer sqlDB.Close()
 
 	cfg := &config.Config{Driver: "postgres", LockTimeout: "1s"}
-	d := newDialect(cfg)
-	connector := &baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: true}
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
+	connector := &baseConnector{config: cfg, dialect: d, db: sqlDB, initialised: true}
 
 	mock.ExpectQuery(`select pg_try_advisory_lock\(\$1\)`).
 		WithArgs(migratorAdvisoryLockID).
@@ -28,14 +30,14 @@ func TestPostgreSQLAcquireAndReleaseLock(t *testing.T) {
 		WithArgs(migratorAdvisoryLockID).
 		WillReturnRows(sqlmock.NewRows([]string{"pg_advisory_unlock"}).AddRow(true))
 
-	assert.Nil(t, connector.AcquireLock())
+	assert.Nil(t, connector.AcquireLock(context.Background()))
 	assert.NotNil(t, connector.lockConn)
 
-	assert.Nil(t, connector.ReleaseLock())
+	assert.Nil(t, connector.ReleaseLock(context.Background()))
 	assert.Nil(t, connector.lockConn)
 
 	// Releasing again is a safe idempotent no-op
-	assert.Nil(t, connector.ReleaseLock())
+	assert.Nil(t, connector.ReleaseLock(context.Background()))
 
 	assert.Nil(t, mock.ExpectationsWereMet())
 }
@@ -46,9 +48,9 @@ func TestPostgreSQLAcquireLockRetriesUntilAvailable(t *testing.T) {
 	defer sqlDB.Close()
 
 	cfg := &config.Config{Driver: "postgres", LockTimeout: "1s"}
-	d := newDialect(cfg)
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
 	connector := &baseConnector{
-		ctx:               newTestContext(),
 		config:            cfg,
 		dialect:           d,
 		db:                sqlDB,
@@ -66,8 +68,8 @@ func TestPostgreSQLAcquireLockRetriesUntilAvailable(t *testing.T) {
 		WithArgs(migratorAdvisoryLockID).
 		WillReturnRows(sqlmock.NewRows([]string{"pg_advisory_unlock"}).AddRow(true))
 
-	assert.Nil(t, connector.AcquireLock())
-	assert.Nil(t, connector.ReleaseLock())
+	assert.Nil(t, connector.AcquireLock(context.Background()))
+	assert.Nil(t, connector.ReleaseLock(context.Background()))
 	assert.Nil(t, mock.ExpectationsWereMet())
 }
 
@@ -77,9 +79,9 @@ func TestPostgreSQLAcquireLockTimeout(t *testing.T) {
 	defer sqlDB.Close()
 
 	cfg := &config.Config{Driver: "postgres", LockTimeout: "25ms"}
-	d := newDialect(cfg)
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
 	connector := &baseConnector{
-		ctx:               newTestContext(),
 		config:            cfg,
 		dialect:           d,
 		db:                sqlDB,
@@ -94,8 +96,9 @@ func TestPostgreSQLAcquireLockTimeout(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"pg_try_advisory_lock"}).AddRow(false))
 	}
 
-	err = connector.AcquireLock()
+	err = connector.AcquireLock(context.Background())
 	assert.NotNil(t, err)
+	assert.ErrorIs(t, err, types.ErrLockTimeout)
 	assert.Contains(t, err.Error(), "timed out after 25ms waiting for database lock")
 	assert.Nil(t, connector.lockConn)
 }
@@ -107,9 +110,9 @@ func TestPostgreSQLAcquireLockContextCanceled(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(newTestContext())
 	cfg := &config.Config{Driver: "postgres", LockTimeout: "5s"}
-	d := newDialect(cfg)
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
 	connector := &baseConnector{
-		ctx:               ctx,
 		config:            cfg,
 		dialect:           d,
 		db:                sqlDB,
@@ -126,8 +129,9 @@ func TestPostgreSQLAcquireLockContextCanceled(t *testing.T) {
 		cancel()
 	}()
 
-	err = connector.AcquireLock()
+	err = connector.AcquireLock(ctx)
 	assert.NotNil(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
 	assert.Contains(t, err.Error(), "context canceled while waiting for database lock")
 	assert.Nil(t, connector.lockConn)
 	assert.Nil(t, mock.ExpectationsWereMet())
@@ -139,14 +143,15 @@ func TestPostgreSQLAcquireLockDBError(t *testing.T) {
 	defer sqlDB.Close()
 
 	cfg := &config.Config{Driver: "postgres", LockTimeout: "1s"}
-	d := newDialect(cfg)
-	connector := &baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: true}
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
+	connector := &baseConnector{config: cfg, dialect: d, db: sqlDB, initialised: true}
 
 	mock.ExpectQuery(`select pg_try_advisory_lock\(\$1\)`).
 		WithArgs(migratorAdvisoryLockID).
 		WillReturnError(errors.New("connection lost"))
 
-	err = connector.AcquireLock()
+	err = connector.AcquireLock(context.Background())
 	assert.NotNil(t, err)
 	assert.Contains(t, err.Error(), "failed to acquire database lock: connection lost")
 	assert.Nil(t, connector.lockConn)
@@ -159,8 +164,9 @@ func TestPostgreSQLAcquireLockAlreadyHeld(t *testing.T) {
 	defer sqlDB.Close()
 
 	cfg := &config.Config{Driver: "postgres", LockTimeout: "1s"}
-	d := newDialect(cfg)
-	connector := &baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: true}
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
+	connector := &baseConnector{config: cfg, dialect: d, db: sqlDB, initialised: true}
 
 	mock.ExpectQuery(`select pg_try_advisory_lock\(\$1\)`).
 		WithArgs(migratorAdvisoryLockID).
@@ -169,13 +175,14 @@ func TestPostgreSQLAcquireLockAlreadyHeld(t *testing.T) {
 		WithArgs(migratorAdvisoryLockID).
 		WillReturnRows(sqlmock.NewRows([]string{"pg_advisory_unlock"}).AddRow(true))
 
-	assert.Nil(t, connector.AcquireLock())
+	assert.Nil(t, connector.AcquireLock(context.Background()))
 
-	err = connector.AcquireLock()
+	err = connector.AcquireLock(context.Background())
 	assert.NotNil(t, err)
+	assert.ErrorIs(t, err, types.ErrLockAlreadyHeld)
 	assert.Contains(t, err.Error(), "lock is already held by this connector")
 
-	assert.Nil(t, connector.ReleaseLock())
+	assert.Nil(t, connector.ReleaseLock(context.Background()))
 	assert.Nil(t, mock.ExpectationsWereMet())
 }
 
@@ -185,8 +192,9 @@ func TestPostgreSQLReleaseLockNotHeldError(t *testing.T) {
 	defer sqlDB.Close()
 
 	cfg := &config.Config{Driver: "postgres", LockTimeout: "1s"}
-	d := newDialect(cfg)
-	connector := &baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: true}
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
+	connector := &baseConnector{config: cfg, dialect: d, db: sqlDB, initialised: true}
 
 	mock.ExpectQuery(`select pg_try_advisory_lock\(\$1\)`).
 		WithArgs(migratorAdvisoryLockID).
@@ -195,8 +203,8 @@ func TestPostgreSQLReleaseLockNotHeldError(t *testing.T) {
 		WithArgs(migratorAdvisoryLockID).
 		WillReturnRows(sqlmock.NewRows([]string{"pg_advisory_unlock"}).AddRow(false))
 
-	assert.Nil(t, connector.AcquireLock())
-	err = connector.ReleaseLock()
+	assert.Nil(t, connector.AcquireLock(context.Background()))
+	err = connector.ReleaseLock(context.Background())
 	assert.NotNil(t, err)
 	assert.Contains(t, err.Error(), "was not held by this session")
 	assert.Nil(t, connector.lockConn)
@@ -208,8 +216,9 @@ func TestPostgreSQLDisposeReleasesHeldLock(t *testing.T) {
 	assert.Nil(t, err)
 
 	cfg := &config.Config{Driver: "postgres", LockTimeout: "1s"}
-	d := newDialect(cfg)
-	connector := &baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: true}
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
+	connector := &baseConnector{config: cfg, dialect: d, db: sqlDB, initialised: true}
 
 	mock.ExpectQuery(`select pg_try_advisory_lock\(\$1\)`).
 		WithArgs(migratorAdvisoryLockID).
@@ -219,7 +228,7 @@ func TestPostgreSQLDisposeReleasesHeldLock(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"pg_advisory_unlock"}).AddRow(true))
 	mock.ExpectClose()
 
-	assert.Nil(t, connector.AcquireLock())
+	assert.Nil(t, connector.AcquireLock(context.Background()))
 	connector.Dispose()
 	assert.Nil(t, connector.lockConn)
 	assert.Nil(t, mock.ExpectationsWereMet())
@@ -231,8 +240,9 @@ func TestMySQLAcquireAndReleaseLock(t *testing.T) {
 	defer sqlDB.Close()
 
 	cfg := &config.Config{Driver: "mysql", LockTimeout: "1s"}
-	d := newDialect(cfg)
-	connector := &baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: true}
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
+	connector := &baseConnector{config: cfg, dialect: d, db: sqlDB, initialised: true}
 
 	mock.ExpectQuery(`select get_lock\(\?, 0\)`).
 		WithArgs(migratorLockName).
@@ -241,8 +251,8 @@ func TestMySQLAcquireAndReleaseLock(t *testing.T) {
 		WithArgs(migratorLockName).
 		WillReturnRows(sqlmock.NewRows([]string{"release_lock"}).AddRow(1))
 
-	assert.Nil(t, connector.AcquireLock())
-	assert.Nil(t, connector.ReleaseLock())
+	assert.Nil(t, connector.AcquireLock(context.Background()))
+	assert.Nil(t, connector.ReleaseLock(context.Background()))
 	assert.Nil(t, mock.ExpectationsWereMet())
 }
 
@@ -294,8 +304,9 @@ func TestMSSQLAcquireAndReleaseLock(t *testing.T) {
 	defer sqlDB.Close()
 
 	cfg := &config.Config{Driver: "sqlserver", LockTimeout: "1s"}
-	d := newDialect(cfg)
-	connector := &baseConnector{ctx: newTestContext(), config: cfg, dialect: d, db: sqlDB, initialised: true}
+	d, err := newDialect(cfg)
+	assert.Nil(t, err)
+	connector := &baseConnector{config: cfg, dialect: d, db: sqlDB, initialised: true}
 
 	mock.ExpectQuery(`sp_getapplock`).
 		WithArgs(migratorLockName).
@@ -304,8 +315,8 @@ func TestMSSQLAcquireAndReleaseLock(t *testing.T) {
 		WithArgs(migratorLockName).
 		WillReturnRows(sqlmock.NewRows([]string{"result"}).AddRow(0))
 
-	assert.Nil(t, connector.AcquireLock())
-	assert.Nil(t, connector.ReleaseLock())
+	assert.Nil(t, connector.AcquireLock(context.Background()))
+	assert.Nil(t, connector.ReleaseLock(context.Background()))
 	assert.Nil(t, mock.ExpectationsWereMet())
 }
 
@@ -362,7 +373,8 @@ func TestNewDialectPostgreSQLDoesNotMutateSharedConfig(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d := newDialect(cfg)
+			d, err := newDialect(cfg)
+			assert.Nil(t, err)
 			assert.IsType(t, &postgreSQLDialect{}, d)
 			assert.Equal(t, "pgx", d.GetDriverName())
 		}()
@@ -385,12 +397,13 @@ func TestMongoDBLockUnitHelpers(t *testing.T) {
 	assert.Equal(t, 15*time.Millisecond, mc.getLockRetryInterval())
 
 	// ReleaseLock when not holding lock is an idempotent no-op
-	assert.Nil(t, mc.ReleaseLock())
+	assert.Nil(t, mc.ReleaseLock(context.Background()))
 
 	// AcquireLock when already holding lock fails immediately without contacting MongoDB
 	mc.lockOwner = "existing-owner"
-	err := mc.AcquireLock()
+	err := mc.AcquireLock(context.Background())
 	assert.NotNil(t, err)
+	assert.ErrorIs(t, err, types.ErrLockAlreadyHeld)
 	assert.Contains(t, err.Error(), "lock is already held by this connector")
 	mc.lockOwner = ""
 
@@ -400,4 +413,28 @@ func TestMongoDBLockUnitHelpers(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Len(t, id1, 32)
 	assert.NotEqual(t, id1, id2)
+}
+
+func TestMongoDBLockErrorWrapping(t *testing.T) {
+	cfg := &config.Config{Driver: "mongodb", DataSource: "mongodb://127.0.0.1:1"}
+	mc := newMongoDBConnector(context.Background(), cfg).(*mongoDBConnector)
+
+	// Already held wraps ErrLockAlreadyHeld
+	mc.lockOwner = "existing-owner"
+	err := mc.AcquireLock(context.Background())
+	assert.ErrorIs(t, err, types.ErrLockAlreadyHeld)
+	mc.lockOwner = ""
+
+	// Canceled context wraps context.Canceled in init and AcquireLock
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, _, err = mc.init(canceledCtx)
+	assert.ErrorIs(t, err, context.Canceled)
+
+	err = mc.AcquireLock(canceledCtx)
+	assert.ErrorIs(t, err, context.Canceled)
+
+	err = mc.HealthCheck(canceledCtx)
+	assert.ErrorIs(t, err, context.Canceled)
 }

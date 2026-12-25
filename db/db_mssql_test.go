@@ -1,17 +1,19 @@
 package db
 
 import (
-	"fmt"
+	"context"
 	"testing"
 
-	"github.com/lukaszbudnik/migrator/config"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/types"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestDBCreateDialectMSSQLDriver(t *testing.T) {
 	config := &config.Config{}
 	config.Driver = "sqlserver"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 	assert.IsType(t, &msSQLDialect{}, dialect)
 }
 
@@ -20,7 +22,8 @@ func TestMSSQLLastInsertIdSupported(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "sqlserver"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	lastInsertIDSupported := dialect.LastInsertIDSupported()
 
@@ -33,7 +36,8 @@ func TestMSSQLGetMigrationInsertSQL(t *testing.T) {
 
 	config.Driver = "sqlserver"
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	insertMigrationSQL := dialect.GetMigrationInsertSQL()
 
@@ -45,11 +49,12 @@ func TestMSSQLGetTenantInsertSQLDefault(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "sqlserver"
-	dialect := newDialect(config)
-	connector := baseConnector{ctx: newTestContext(), config: config, dialect: dialect, db: nil, initialised: false}
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
+	connector := baseConnector{config: config, dialect: dialect, db: nil, initialised: false}
 	defer connector.Dispose()
 
-	tenantInsertSQL := connector.getTenantInsertSQL()
+	tenantInsertSQL := connector.getTenantInsertSQL(context.Background())
 
 	assert.Equal(t, "insert into migrator.migrator_tenants (name) values (@p1)", tenantInsertSQL)
 }
@@ -60,7 +65,8 @@ func TestMSSQLDialectGetCreateTenantsTableSQL(t *testing.T) {
 
 	config.Driver = "sqlserver"
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	createTenantsTableSQL := dialect.GetCreateTenantsTableSQL()
 
@@ -84,7 +90,8 @@ func TestMSSQLDialectGetCreateMigrationsTableSQL(t *testing.T) {
 
 	config.Driver = "sqlserver"
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	createMigrationsTableSQL := dialect.GetCreateMigrationsTableSQL()
 
@@ -116,9 +123,11 @@ func TestMSSQLDialectGetCreateSchemaSQL(t *testing.T) {
 
 	config.Driver = "sqlserver"
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
-	createSchemaSQL := dialect.GetCreateSchemaSQL("def")
+	createSchemaSQL, err := dialect.GetCreateSchemaSQL("def")
+	assert.Nil(t, err)
 
 	expected := `
 IF NOT EXISTS (select * from information_schema.schemata where schema_name = 'def')
@@ -134,11 +143,13 @@ func TestMSSQLDialectGetCreateSchemaSQLError(t *testing.T) {
 	config, err := config.FromFile("../test/migrator-mssql.yaml")
 	assert.Nil(t, err)
 
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	sqlInjection := "abc; drop schema [migrator];"
-	expectedValue := fmt.Sprintf("Schema name contains invalid characters: %v", sqlInjection)
-	assert.PanicsWithValue(t, expectedValue, func() { dialect.GetCreateSchemaSQL(sqlInjection) })
+	_, err = dialect.GetCreateSchemaSQL(sqlInjection)
+	assert.ErrorIs(t, err, types.ErrInvalidSchemaName)
+	assert.Contains(t, err.Error(), sqlInjection)
 }
 
 func TestMSSQLGetVersionInsertSQL(t *testing.T) {
@@ -146,7 +157,8 @@ func TestMSSQLGetVersionInsertSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "sqlserver"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	versionInsertSQL := dialect.GetVersionInsertSQL()
 
@@ -158,7 +170,8 @@ func TestMSSQLGetCreateVersionsTableSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "sqlserver"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	actual := dialect.GetCreateVersionsTableSQL()
 
@@ -200,7 +213,8 @@ func TestMSSQLGetVersionsByFileSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "sqlserver"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	versionsByFile := dialect.GetVersionsByFileSQL()
 
@@ -212,7 +226,8 @@ func TestMSSQLGetVersionByIDSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "sqlserver"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	versionByID := dialect.GetVersionByIDSQL()
 
@@ -224,7 +239,8 @@ func TestMSSQLGetMigrationByIDSQL(t *testing.T) {
 	assert.Nil(t, err)
 
 	config.Driver = "sqlserver"
-	dialect := newDialect(config)
+	dialect, err := newDialect(config)
+	assert.Nil(t, err)
 
 	migrationByID := dialect.GetMigrationByIDSQL()
 

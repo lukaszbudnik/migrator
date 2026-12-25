@@ -1,8 +1,10 @@
 package data
 
 import (
-	"github.com/lukaszbudnik/migrator/coordinator"
-	"github.com/lukaszbudnik/migrator/types"
+	"context"
+
+	"github.com/lukaszbudnik/migrator/v5/pkg/migrator"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 // SchemaDefinition contains GraphQL migrator schema
@@ -222,100 +224,94 @@ type Mutation {
 
 // RootResolver is resolver for all the migrator data
 type RootResolver struct {
-	Coordinator coordinator.Coordinator
+	Service migrator.Service
 }
 
 // Tenants resolves all tenants
-func (r *RootResolver) Tenants() ([]types.Tenant, error) {
-	tenants := r.Coordinator.GetTenants()
-	return tenants, nil
+func (r *RootResolver) Tenants(ctx context.Context) ([]types.Tenant, error) {
+	return r.Service.Tenants(ctx)
 }
 
-// Versions resoves all versions, optionally can return versions with specific source migration (file is the identifier for source migrations)
-func (r *RootResolver) Versions(args struct {
+// Versions resolves all versions, optionally filtered by source migration file
+func (r *RootResolver) Versions(ctx context.Context, args struct {
 	File *string
 }) ([]types.Version, error) {
-	if args.File != nil {
-		return r.Coordinator.GetVersionsByFile(*args.File), nil
-	}
-	return r.Coordinator.GetVersions(), nil
+	return r.Service.Versions(ctx, args.File)
 }
 
 // Version resolves version by ID
-func (r *RootResolver) Version(args struct {
+func (r *RootResolver) Version(ctx context.Context, args struct {
 	ID int32
 }) (*types.Version, error) {
-	return r.Coordinator.GetVersionByID(args.ID)
+	return r.Service.VersionByID(ctx, args.ID)
 }
 
 // SourceMigrations resolves source migrations using optional filters
-func (r *RootResolver) SourceMigrations(args struct {
-	Filters *coordinator.SourceMigrationFilters
+func (r *RootResolver) SourceMigrations(ctx context.Context, args struct {
+	Filters *migrator.SourceMigrationFilters
 }) ([]types.Migration, error) {
-	sourceMigrations := r.Coordinator.GetSourceMigrations(args.Filters)
-	return sourceMigrations, nil
+	return r.Service.SourceMigrations(ctx, args.Filters)
 }
 
 // SourceMigration resolves source migration by its file name
-func (r *RootResolver) SourceMigration(args struct {
+func (r *RootResolver) SourceMigration(ctx context.Context, args struct {
 	File string
 }) (*types.Migration, error) {
-	return r.Coordinator.GetSourceMigrationByFile(args.File)
+	return r.Service.SourceMigrationByFile(ctx, args.File)
 }
 
 // DBMigration resolves DB migration by ID
-func (r *RootResolver) DBMigration(args struct {
+func (r *RootResolver) DBMigration(ctx context.Context, args struct {
 	ID int32
 }) (*types.DBMigration, error) {
-	return r.Coordinator.GetDBMigrationByID(args.ID)
+	return r.Service.DBMigrationByID(ctx, args.ID)
 }
 
 // Validate validates source migration checksums against applied DB migrations
-func (r *RootResolver) Validate() (types.ValidationResult, error) {
-	valid, offending := r.Coordinator.VerifySourceMigrationsCheckSums()
-	if offending == nil {
-		offending = []types.Migration{}
-	}
-	return types.ValidationResult{
-		Valid:               valid,
-		OffendingMigrations: offending,
-	}, nil
+func (r *RootResolver) Validate(ctx context.Context) (types.ValidationResult, error) {
+	return r.Service.Validate(ctx)
 }
 
 // Pending resolves pending migrations per schema/tenant without SQL contents
-func (r *RootResolver) Pending(args struct {
-	Filters *coordinator.PendingMigrationFilters
+func (r *RootResolver) Pending(ctx context.Context, args struct {
+	Filters *migrator.PendingMigrationFilters
 }) ([]types.PendingMigration, error) {
-	pending := r.Coordinator.GetPendingMigrations(args.Filters)
-	if pending == nil {
-		pending = []types.PendingMigration{}
-	}
-	return pending, nil
+	return r.Service.Pending(ctx, args.Filters)
 }
 
 // Status resolves fleet-wide and per-tenant migration status overview
-func (r *RootResolver) Status(args struct {
+func (r *RootResolver) Status(ctx context.Context, args struct {
 	Tenant *string
 }) (types.StatusOverview, error) {
-	overview := r.Coordinator.GetStatus(args.Tenant)
-	if overview.Tenants == nil {
-		overview.Tenants = []types.TenantStatus{}
-	}
-	return overview, nil
+	return r.Service.Status(ctx, args.Tenant)
 }
 
 // CreateVersion creates new DB version
-func (r *RootResolver) CreateVersion(args struct {
+func (r *RootResolver) CreateVersion(ctx context.Context, args struct {
 	Input types.VersionInput
 }) (*types.CreateResults, error) {
-	results := r.Coordinator.CreateVersion(args.Input.VersionName, args.Input.Action, args.Input.DryRun)
-	return results, nil
+	res, err := r.Service.Apply(ctx, migrator.ApplyOptions{
+		VersionName: args.Input.VersionName,
+		Action:      args.Input.Action,
+		DryRun:      args.Input.DryRun,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // CreateTenant creates new tenant
-func (r *RootResolver) CreateTenant(args struct {
+func (r *RootResolver) CreateTenant(ctx context.Context, args struct {
 	Input types.TenantInput
 }) (*types.CreateResults, error) {
-	results := r.Coordinator.CreateTenant(args.Input.VersionName, args.Input.Action, args.Input.DryRun, args.Input.TenantName)
-	return results, nil
+	res, err := r.Service.CreateTenant(ctx, args.Input.TenantName, migrator.ApplyOptions{
+		VersionName: args.Input.VersionName,
+		Action:      args.Input.Action,
+		DryRun:      args.Input.DryRun,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
 }

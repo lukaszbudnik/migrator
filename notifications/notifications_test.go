@@ -11,15 +11,15 @@ import (
 
 	"github.com/graph-gophers/graphql-go"
 
-	"github.com/lukaszbudnik/migrator/config"
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/types"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestNoopNotifier(t *testing.T) {
 	config := config.Config{}
 	notifier := New(context.TODO(), &config)
-	result, err := notifier.Notify(&types.Summary{})
+	result, err := notifier.Notify(context.Background(), &types.Summary{})
 
 	assert.Equal(t, "noop", result)
 	assert.Nil(t, err)
@@ -54,7 +54,7 @@ func TestWebHookNotifier(t *testing.T) {
 		MigrationsGrandTotal: 1024,
 		ScriptsGrandTotal:    74,
 	}
-	result, err := notifier.Notify(summary)
+	result, err := notifier.Notify(context.Background(), summary)
 
 	assert.Nil(t, err)
 	assert.Equal(t, "ok", result)
@@ -95,7 +95,7 @@ func TestWebHookNotifierCustomHeaders(t *testing.T) {
 
 	notifier := New(context.TODO(), &config)
 
-	result, err := notifier.Notify(&types.Summary{})
+	result, err := notifier.Notify(context.Background(), &types.Summary{})
 
 	assert.Nil(t, err)
 	assert.Equal(t, `{"result": "ok"}`, result)
@@ -108,7 +108,7 @@ func TestWebHookURLError(t *testing.T) {
 	config := config.Config{}
 	config.WebHookURL = "://xczxcvv/path"
 	notifier := New(context.TODO(), &config)
-	_, err := notifier.Notify(&types.Summary{})
+	_, err := notifier.Notify(context.Background(), &types.Summary{})
 
 	assert.NotNil(t, err)
 	assert.Contains(t, err.Error(), "missing protocol scheme")
@@ -119,8 +119,23 @@ func TestWebHookClientError(t *testing.T) {
 	// passes URL parsing but HTTP client returns error
 	config.WebHookURL = "non-existing-server"
 	notifier := New(context.TODO(), &config)
-	_, err := notifier.Notify(&types.Summary{})
+	_, err := notifier.Notify(context.Background(), &types.Summary{})
 
 	assert.NotNil(t, err)
 	assert.Contains(t, err.Error(), "unsupported protocol scheme")
+}
+
+func TestWebHookCanceledContext(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	cfg := config.Config{WebHookURL: server.URL}
+	notifier := New(context.Background(), &cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := notifier.Notify(ctx, &types.Summary{})
+	assert.ErrorIs(t, err, context.Canceled)
 }

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -8,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lukaszbudnik/migrator/config"
+	"github.com/lukaszbudnik/migrator/v5/config"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -24,14 +25,16 @@ func TestHealthCheckDoesNotBlockWhileMigrationLockHeldIntegration(t *testing.T) 
 			assert.Nil(t, err)
 
 			// Ensure metadata is initialised first
-			warmup := New(newTestContext(), cfg)
-			assert.Nil(t, warmup.HealthCheck())
+			warmup, err := New(newTestContext(), cfg)
+			assert.Nil(t, err)
+			assert.Nil(t, warmup.HealthCheck(context.Background()))
 			warmup.Dispose()
 
 			// Holder acquires exclusive migration lock
-			holder := New(newTestContext(), cfg)
+			holder, err := New(newTestContext(), cfg)
+			assert.Nil(t, err)
 			defer holder.Dispose()
-			assert.Nil(t, holder.AcquireLock())
+			assert.Nil(t, holder.AcquireLock(context.Background()))
 
 			// Fresh connectors with a very short lockTimeout must still pass HealthCheck immediately via fast path
 			fastCfg := *cfg
@@ -45,9 +48,13 @@ func TestHealthCheckDoesNotBlockWhileMigrationLockHeldIntegration(t *testing.T) 
 				idx := i
 				go func() {
 					defer wg.Done()
-					c := New(newTestContext(), &fastCfg)
+					c, err := New(newTestContext(), &fastCfg)
+					if err != nil {
+						errs[idx] = err
+						return
+					}
 					defer c.Dispose()
-					errs[idx] = c.HealthCheck()
+					errs[idx] = c.HealthCheck(context.Background())
 				}()
 			}
 			wg.Wait()
@@ -55,7 +62,7 @@ func TestHealthCheckDoesNotBlockWhileMigrationLockHeldIntegration(t *testing.T) 
 			for i, e := range errs {
 				assert.Nil(t, e, "worker %d HealthCheck should not block behind migration lock", i)
 			}
-			assert.Nil(t, holder.ReleaseLock())
+			assert.Nil(t, holder.ReleaseLock(context.Background()))
 		})
 	}
 }
@@ -94,10 +101,14 @@ func TestParallelFirstStartInitIntegration(t *testing.T) {
 			idx := i
 			go func() {
 				defer wg.Done()
-				c := New(newTestContext(), &freshCfg)
+				c, err := New(newTestContext(), &freshCfg)
+				if err != nil {
+					errs[idx] = err
+					return
+				}
 				defer c.Dispose()
 				<-gate
-				errs[idx] = c.HealthCheck()
+				errs[idx] = c.HealthCheck(context.Background())
 			}()
 		}
 		close(gate)
@@ -134,10 +145,14 @@ func TestParallelFirstStartInitIntegration(t *testing.T) {
 			idx := i
 			go func() {
 				defer wg.Done()
-				c := New(newTestContext(), &freshCfg)
+				c, err := New(newTestContext(), &freshCfg)
+				if err != nil {
+					errs[idx] = err
+					return
+				}
 				defer c.Dispose()
 				<-gate
-				errs[idx] = c.HealthCheck()
+				errs[idx] = c.HealthCheck(context.Background())
 			}()
 		}
 		close(gate)
@@ -162,15 +177,20 @@ func TestParallelFirstStartInitIntegration(t *testing.T) {
 			idx := i
 			go func() {
 				defer wg.Done()
-				c := New(newTestContext(), cfg).(*baseConnector)
-				defer c.Dispose()
-				<-gate
-				if err := c.AcquireLock(); err != nil {
+				rawConn, err := New(newTestContext(), cfg)
+				if err != nil {
 					errs[idx] = err
 					return
 				}
-				defer func() { _ = c.ReleaseLock() }()
-				errs[idx] = c.initMetadataInTx()
+				c := rawConn.(*baseConnector)
+				defer c.Dispose()
+				<-gate
+				if err := c.AcquireLock(context.Background()); err != nil {
+					errs[idx] = err
+					return
+				}
+				defer func() { _ = c.ReleaseLock(context.Background()) }()
+				errs[idx] = c.initMetadataInTx(context.Background(), c.db)
 			}()
 		}
 		close(gate)
@@ -193,10 +213,14 @@ func TestParallelFirstStartInitIntegration(t *testing.T) {
 			idx := i
 			go func() {
 				defer wg.Done()
-				c := New(newTestContext(), cfg)
+				c, err := New(newTestContext(), cfg)
+				if err != nil {
+					errs[idx] = err
+					return
+				}
 				defer c.Dispose()
 				<-gate
-				errs[idx] = c.HealthCheck()
+				errs[idx] = c.HealthCheck(context.Background())
 			}()
 		}
 		close(gate)

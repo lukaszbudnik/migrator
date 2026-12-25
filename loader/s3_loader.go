@@ -2,8 +2,6 @@ package loader
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"strings"
@@ -11,7 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/lukaszbudnik/migrator/types"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 // S3APIClient interface for S3 operations
@@ -28,7 +26,7 @@ type S3ListObjectsV2Paginator interface {
 
 // S3ClientFactory creates S3 clients
 type S3ClientFactory interface {
-	NewClient(ctx context.Context) S3APIClient
+	NewClient(ctx context.Context) (S3APIClient, error)
 }
 
 // S3PaginatorFactory creates paginators
@@ -46,12 +44,12 @@ type s3Loader struct {
 // defaultS3ClientFactory implements S3ClientFactory
 type defaultS3ClientFactory struct{}
 
-func (f *defaultS3ClientFactory) NewClient(ctx context.Context) S3APIClient {
+func (f *defaultS3ClientFactory) NewClient(ctx context.Context) (S3APIClient, error) {
 	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
-		panic(err.Error())
+		return nil, fmt.Errorf("failed to load AWS config: %w", err)
 	}
-	return s3.NewFromConfig(cfg)
+	return s3.NewFromConfig(cfg), nil
 }
 
 // defaultS3PaginatorFactory implements S3PaginatorFactory
@@ -76,17 +74,31 @@ func (s3l *s3Loader) getClientFactory() S3ClientFactory {
 }
 
 // GetSourceMigrations returns all migrations from AWS S3 location
-func (s3l *s3Loader) GetSourceMigrations() []types.Migration {
-	client := s3l.getClientFactory().NewClient(s3l.ctx)
-	return s3l.doGetSourceMigrations(client)
+func (s3l *s3Loader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
+	ctx = normalizeCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	client, err := s3l.getClientFactory().NewClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s3l.doGetSourceMigrations(ctx, client)
 }
 
-func (s3l *s3Loader) HealthCheck() error {
-	client := s3l.getClientFactory().NewClient(s3l.ctx)
-	return s3l.doHealthCheck(client)
+func (s3l *s3Loader) HealthCheck(ctx context.Context) error {
+	ctx = normalizeCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	client, err := s3l.getClientFactory().NewClient(ctx)
+	if err != nil {
+		return err
+	}
+	return s3l.doHealthCheck(ctx, client)
 }
 
-func (s3l *s3Loader) doHealthCheck(client S3APIClient) error {
+func (s3l *s3Loader) doHealthCheck(ctx context.Context, client S3APIClient) error {
 	bucketWithPrefixes := strings.Split(strings.Replace(strings.TrimRight(s3l.config.BaseLocation, "/"), "s3://", "", 1), "/")
 
 	bucket := bucketWithPrefixes[0]
@@ -101,14 +113,11 @@ func (s3l *s3Loader) doHealthCheck(client S3APIClient) error {
 		MaxKeys: aws.Int32(1),
 	}
 
-	_, err := client.ListObjectsV2(s3l.ctx, input)
-
+	_, err := client.ListObjectsV2(ctx, input)
 	return err
 }
 
-func (s3l *s3Loader) doGetSourceMigrations(client S3APIClient) []types.Migration {
-	migrations := []types.Migration{}
-
+func (s3l *s3Loader) doGetSourceMigrations(ctx context.Context, client S3APIClient) ([]types.Migration, error) {
 	bucketWithPrefixes := strings.Split(strings.Replace(strings.TrimRight(s3l.config.BaseLocation, "/"), "s3://", "", 1), "/")
 
 	bucket := bucketWithPrefixes[0]
@@ -117,32 +126,19 @@ func (s3l *s3Loader) doGetSourceMigrations(client S3APIClient) []types.Migration
 		optionalPrefixes = strings.Join(bucketWithPrefixes[1:], "/")
 	}
 
-	singleMigrationsObjects := s3l.getObjectList(client, bucket, optionalPrefixes, s3l.config.SingleMigrations)
-	tenantMigrationsObjects := s3l.getObjectList(client, bucket, optionalPrefixes, s3l.config.TenantMigrations)
-	singleScriptsObjects := s3l.getObjectList(client, bucket, optionalPrefixes, s3l.config.SingleScripts)
-	tenantScriptsObjects := s3l.getObjectList(client, bucket, optionalPrefixes, s3l.config.TenantScripts)
-
-	migrationsMap := make(map[string][]types.Migration)
-	s3l.getObjects(client, bucket, migrationsMap, singleMigrationsObjects, types.MigrationTypeSingleMigration)
-	s3l.getObjects(client, bucket, migrationsMap, tenantMigrationsObjects, types.MigrationTypeTenantMigration)
-	s3l.sortMigrations(migrationsMap, &migrations)
-
-	migrationsMap = make(map[string][]types.Migration)
-	s3l.getObjects(client, bucket, migrationsMap, singleScriptsObjects, types.MigrationTypeSingleScript)
-	s3l.sortMigrations(migrationsMap, &migrations)
-
-	migrationsMap = make(map[string][]types.Migration)
-	s3l.getObjects(client, bucket, migrationsMap, tenantScriptsObjects, types.MigrationTypeTenantScript)
-	s3l.sortMigrations(migrationsMap, &migrations)
-
-	return migrations
+	return s3l.loadAllPhases(func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+		objects, err := s3l.getObjectList(ctx, client, bucket, optionalPrefixes, dirs)
+		if err != nil {
+			return err
+		}
+		return s3l.getObjects(ctx, client, bucket, target, objects, migrationType)
+	})
 }
 
-func (s3l *s3Loader) getObjectList(client S3APIClient, bucket, optionalPrefixes string, prefixes []string) []*string {
+func (s3l *s3Loader) getObjectList(ctx context.Context, client S3APIClient, bucket, optionalPrefixes string, prefixes []string) ([]*string, error) {
 	objects := []*string{}
 
 	for _, prefix := range prefixes {
-
 		var fullPrefix string
 		if optionalPrefixes != "" {
 			fullPrefix = optionalPrefixes + "/" + prefix
@@ -158,9 +154,12 @@ func (s3l *s3Loader) getObjectList(client S3APIClient, bucket, optionalPrefixes 
 
 		paginator := s3l.getPaginatorFactory().NewListObjectsV2Paginator(client, input)
 		for paginator.HasMorePages() {
-			page, err := paginator.NextPage(s3l.ctx)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			page, err := paginator.NextPage(ctx)
 			if err != nil {
-				panic(err.Error())
+				return nil, fmt.Errorf("failed to list S3 objects for prefix %q: %w", fullPrefix, err)
 			}
 			for _, obj := range page.Contents {
 				objects = append(objects, obj.Key)
@@ -168,40 +167,54 @@ func (s3l *s3Loader) getObjectList(client S3APIClient, bucket, optionalPrefixes 
 		}
 	}
 
-	return objects
+	return objects, nil
 }
 
-func (s3l *s3Loader) getObjects(client S3APIClient, bucket string, migrationsMap map[string][]types.Migration, objects []*string, migrationType types.MigrationType) {
+func (s3l *s3Loader) readObject(ctx context.Context, client S3APIClient, bucket, key string) ([]byte, error) {
+	input := &s3.GetObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	}
+	object, err := client.GetObject(ctx, input)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get S3 object %q: %w", key, err)
+	}
+	defer object.Body.Close()
 
+	contents, err := io.ReadAll(object.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read S3 object %q: %w", key, err)
+	}
+	return contents, nil
+}
+
+func (s3l *s3Loader) getObjects(ctx context.Context, client S3APIClient, bucket string, migrationsMap map[string][]types.Migration, objects []*string, migrationType types.MigrationType) error {
 	for _, o := range objects {
-		input := &s3.GetObjectInput{
-			Bucket: aws.String(bucket),
-			Key:    aws.String(*o),
+		if o == nil {
+			continue
 		}
-		object, err := client.GetObject(s3l.ctx, input)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		contents, err := s3l.readObject(ctx, client, bucket, *o)
 		if err != nil {
-			panic(err.Error())
+			return err
 		}
 
-		contents, err := io.ReadAll(object.Body)
-		if err != nil {
-			panic(err.Error())
-		}
-
-		hasher := sha256.New()
-		hasher.Write(contents)
 		file := fmt.Sprintf("%s/%s", s3l.config.BaseLocation, *o)
 		from := strings.LastIndex(file, "/")
 		sourceDir := file[0:from]
 		name := file[from+1:]
-		m := types.Migration{Name: name, SourceDir: sourceDir, File: file, MigrationType: migrationType, Contents: string(contents), CheckSum: hex.EncodeToString(hasher.Sum(nil))}
-
-		e, ok := migrationsMap[m.Name]
-		if ok {
-			e = append(e, m)
-		} else {
-			e = []types.Migration{m}
+		m := types.Migration{
+			Name:          name,
+			SourceDir:     sourceDir,
+			File:          file,
+			MigrationType: migrationType,
+			Contents:      string(contents),
+			CheckSum:      checksumSHA256(contents),
 		}
-		migrationsMap[m.Name] = e
+
+		migrationsMap[m.Name] = append(migrationsMap[m.Name], m)
 	}
+	return nil
 }
