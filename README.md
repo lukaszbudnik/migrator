@@ -1,25 +1,58 @@
 # migrator ![Docker](https://github.com/lukaszbudnik/migrator/actions/workflows/docker-publish.yml/badge.svg) ![Build](https://github.com/lukaszbudnik/migrator/actions/workflows/build.yml/badge.svg) [![codecov](https://codecov.io/gh/lukaszbudnik/migrator/branch/main/graph/badge.svg)](https://codecov.io/gh/lukaszbudnik/migrator) ![License](https://img.shields.io/badge/license-Apache%202.0-blue)
 
-**The fast, low-memory DB migration tool for multi-tenant SaaS.**
+**A fast, low-memory database migration tool with single-schema and multi-tenant support as first-class citizens.**
 
-Write a tenant migration once. `migrator` applies it to every tenant schema, creates new tenants in one step, and tracks every run in a version history. It ships as a single Go binary (~30 MB Docker image) for **PostgreSQL**, **MySQL** (MariaDB, TiDB, Percona), **MS SQL Server**, and **MongoDB**.
+`migrator` is an open-source database migration tool written in Go for **PostgreSQL**, **MySQL (and its flavours)**, **MS SQL Server**, and **MongoDB**. It tracks and applies both single-schema and multi-tenant migrations natively: write a migration once, and `migrator` applies shared migrations once, rolls out tenant migrations to every tenant schema, provisions new tenants in one step, and records every change in an auditable version history. It ships as a single Go binary (~30 MB Docker image).
 
 ```mermaid
+%%{init: {'flowchart': {'curve': 'linear'}}}%%
 flowchart LR
     subgraph src["Migrations (disk / S3 / Azure Blob)"]
         ref["ref/"]
         config["config/"]
         tenants["tenants/"]
     end
-    M(("migrator"))
+    M["migrator"]
+    subgraph db["Database (PostgreSQL / MySQL / SQL Server / MongoDB)"]
+        sref[("ref schema")]
+        sconfig[("config schema")]
+        t1[("tenant: acme")]
+        t2[("tenant: globex")]
+        tn[("tenant: ...")]
+        audit[("migrator schema: version audit & locks")]
+    end
     ref --> M
     config --> M
     tenants --> M
-    M -->|"once"| sref[("ref schema")]
-    M -->|"once"| sconfig[("config schema")]
-    M -->|"for every tenant"| t1[("tenant: acme")]
-    M -->|"for every tenant"| t2[("tenant: globex")]
-    M -->|"for every tenant"| tn[("tenant: ...")]
+    M -->|"once"| sref
+    M -->|"once"| sconfig
+    M -->|"for every tenant"| t1
+    M -->|"for every tenant"| t2
+    M -->|"for every tenant"| tn
+    M -.->|"audit & locks"| audit
+
+    style src fill:#fef9c3,stroke:#eab308,color:#1f2937
+    style M fill:#e2e8f0,stroke:#475569,stroke-width:2px,color:#0f172a
+    style db fill:#f1f5f9,stroke:#94a3b8,color:#1f2937
+    style ref fill:#dbeafe,stroke:#60a5fa,color:#1e3a8a
+    style sref fill:#dbeafe,stroke:#60a5fa,color:#1e3a8a
+    style config fill:#fef3c7,stroke:#facc15,color:#78350f
+    style sconfig fill:#fef3c7,stroke:#facc15,color:#78350f
+    style tenants fill:#dcfce7,stroke:#4ade80,color:#14532d
+    style t1 fill:#dcfce7,stroke:#4ade80,color:#14532d
+    style t2 fill:#dcfce7,stroke:#4ade80,color:#14532d
+    style tn fill:#dcfce7,stroke:#4ade80,color:#14532d
+    style audit fill:#e2e8f0,stroke:#64748b,color:#1e293b
+
+    linkStyle 0 stroke:#60a5fa,stroke-width:2px
+    linkStyle 1 stroke:#facc15,stroke-width:2px
+    linkStyle 2 stroke:#4ade80,stroke-width:2px
+    linkStyle 3 stroke:#60a5fa,stroke-width:2px
+    linkStyle 4 stroke:#facc15,stroke-width:2px
+    linkStyle 5 stroke:#4ade80,stroke-width:2px
+    linkStyle 6 stroke:#4ade80,stroke-width:2px
+    linkStyle 7 stroke:#4ade80,stroke-width:2px
+    linkStyle 8 stroke:#64748b,stroke-width:2px,stroke-dasharray:5 5
 ```
 
 ## ✨ Why migrator?
@@ -107,7 +140,7 @@ globex  2        0        true        0                    -
 
 ### 1. One-Shot CLI (Kubernetes Jobs & GitHub Actions)
 
-Run short-lived jobs with clear exit codes (`0` ok, `1` error, `2` config, `3` checksum, `4` lock, `130` signal) and JSON output.
+Run short-lived jobs with clear exit codes (`0` ok, `1` general error, `2` config error, `3` checksum error, `4` lock error, `130` signal error) and JSON output.
 
 **Kubernetes Job** — see [tutorials/kubernetes-job](tutorials/kubernetes-job) for Helm hook and init-container manifests:
 
