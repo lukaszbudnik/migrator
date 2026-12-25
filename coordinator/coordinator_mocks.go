@@ -7,12 +7,12 @@ import (
 
 	"github.com/graph-gophers/graphql-go"
 
-	"github.com/lukaszbudnik/migrator/v2027/config"
-	"github.com/lukaszbudnik/migrator/v2027/db"
-	"github.com/lukaszbudnik/migrator/v2027/loader"
-	"github.com/lukaszbudnik/migrator/v2027/metrics"
-	"github.com/lukaszbudnik/migrator/v2027/notifications"
-	"github.com/lukaszbudnik/migrator/v2027/types"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/db"
+	"github.com/lukaszbudnik/migrator/v5/loader"
+	"github.com/lukaszbudnik/migrator/v5/metrics"
+	"github.com/lukaszbudnik/migrator/v5/notifications"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 type mockedDiskLoader struct {

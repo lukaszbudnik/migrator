@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
-	"github.com/lukaszbudnik/migrator/v2027/pkg/migrator"
+	"github.com/lukaszbudnik/migrator/v5/pkg/migrator"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

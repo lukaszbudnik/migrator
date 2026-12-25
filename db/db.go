@@ -13,9 +13,9 @@ import (
 
 	"github.com/graph-gophers/graphql-go"
 
-	"github.com/lukaszbudnik/migrator/v2027/common"
-	"github.com/lukaszbudnik/migrator/v2027/config"
-	"github.com/lukaszbudnik/migrator/v2027/types"
+	"github.com/lukaszbudnik/migrator/v5/common"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 // Connector interface abstracts all DB operations performed by migrator

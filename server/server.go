@@ -13,12 +13,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/graph-gophers/graphql-go"
 
-	"github.com/lukaszbudnik/migrator/v2027/common"
-	"github.com/lukaszbudnik/migrator/v2027/config"
-	"github.com/lukaszbudnik/migrator/v2027/data"
-	"github.com/lukaszbudnik/migrator/v2027/metrics"
-	"github.com/lukaszbudnik/migrator/v2027/pkg/migrator"
-	"github.com/lukaszbudnik/migrator/v2027/types"
+	"github.com/lukaszbudnik/migrator/v5/common"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/data"
+	"github.com/lukaszbudnik/migrator/v5/metrics"
+	"github.com/lukaszbudnik/migrator/v5/pkg/migrator"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 const (

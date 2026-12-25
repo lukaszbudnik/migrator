@@ -9,7 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/lukaszbudnik/migrator/v2027/types"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 // S3APIClient interface for S3 operations

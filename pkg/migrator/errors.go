@@ -1,6 +1,6 @@
 package migrator
 
-import "github.com/lukaszbudnik/migrator/v2027/types"
+import "github.com/lukaszbudnik/migrator/v5/types"
 
 // Sentinel errors returned by migrator operations. Match them with errors.Is.
 var (

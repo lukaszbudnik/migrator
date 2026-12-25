@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/lukaszbudnik/migrator/v2027/config"
+	"github.com/lukaszbudnik/migrator/v5/config"
 	"github.com/stretchr/testify/assert"
 )
 

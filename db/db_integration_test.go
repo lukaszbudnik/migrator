@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lukaszbudnik/migrator/v2027/config"
-	"github.com/lukaszbudnik/migrator/v2027/types"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/types"
 	"github.com/stretchr/testify/assert"
 )
 

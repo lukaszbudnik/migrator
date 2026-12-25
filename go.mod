@@ -1,4 +1,4 @@
-module github.com/lukaszbudnik/migrator/v2027
+module github.com/lukaszbudnik/migrator/v5
 
 go 1.26.0
 

@@ -1,9 +1,9 @@
 package migrator
 
 import (
-	"github.com/lukaszbudnik/migrator/v2027/db"
-	"github.com/lukaszbudnik/migrator/v2027/loader"
-	"github.com/lukaszbudnik/migrator/v2027/notifications"
+	"github.com/lukaszbudnik/migrator/v5/db"
+	"github.com/lukaszbudnik/migrator/v5/loader"
+	"github.com/lukaszbudnik/migrator/v5/notifications"
 )
 
 // Test-only factory injection hooks for package migrator_test; excluded from

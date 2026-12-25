@@ -7,7 +7,7 @@ import (
 	// blank import for MSSQL driver
 	_ "github.com/microsoft/go-mssqldb"
 
-	"github.com/lukaszbudnik/migrator/v2027/types"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 type msSQLDialect struct {

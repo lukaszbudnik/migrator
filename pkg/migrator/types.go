@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/lukaszbudnik/migrator/v2027/config"
-	"github.com/lukaszbudnik/migrator/v2027/coordinator"
-	"github.com/lukaszbudnik/migrator/v2027/metrics"
-	"github.com/lukaszbudnik/migrator/v2027/types"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/coordinator"
+	"github.com/lukaszbudnik/migrator/v5/metrics"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 // Config configures a Migrator instance.

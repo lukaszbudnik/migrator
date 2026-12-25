@@ -27,27 +27,28 @@
 //
 // # Versioning & API Stability (Go Semantic Import Versioning)
 //
-// migrator uses a single release tag for Docker images, GitHub Releases, and
-// Go modules, with the year as the Semantic Versioning major version (starting
-// at v2027.0.1). The root go.mod declares:
+// migrator uses a single Semantic Versioning tag (starting at v5.0.0,
+// continuing the pre-CalVer v1.0–v4.2 lineage) for Docker images, GitHub
+// Releases, and Go modules. The root go.mod declares:
 //
-//	module github.com/lukaszbudnik/migrator/v2027
+//	module github.com/lukaszbudnik/migrator/v5
 //
 // Install with:
 //
-//	go get github.com/lukaszbudnik/migrator/v2027/pkg/migrator@v2027.0.1
+//	go get github.com/lukaszbudnik/migrator/v5@v5.0.0
 //
-// (Or @main / @<commit-sha> before a tag is cut.)
+// (Or @latest / @main before a tag is cut.)
 //
-// Because the module path matches the tag major version (/v2027), Go modules,
+// Because the module path matches the tag major version (/v5), Go modules,
 // Docker Hub, GHCR, and GitHub Releases share a 1:1 tag with no separate
-// version mapping table. Stability guarantees within a major version cover
-// only exported symbols in pkg/migrator (New, Migrator, Service, Option,
-// WithFS, WithMetrics, Config, LoadConfigFile, LoadConfigBytes, ApplyOptions,
-// constants, Err* sentinels, and domain types). Internal packages (db,
-// coordinator, loader, data, server, notifications, common, types) are
-// excluded from stability guarantees. When a new year's major tag is cut
-// (e.g. v2028.0.1), the Go module path bumps to /v2028.
+// version mapping table and no annual import-path churn. Minor and patch
+// releases (v5.1.0, v5.1.1, ...) keep the /v5 path unchanged until an
+// intentional breaking major release (v6.0.0). Stability guarantees within a
+// major version cover only exported symbols in pkg/migrator (New, Migrator,
+// Service, Option, WithFS, WithMetrics, Config, LoadConfigFile,
+// LoadConfigBytes, ApplyOptions, constants, Err* sentinels, and domain types).
+// Internal packages (db, coordinator, loader, data, server, notifications,
+// common, types) are excluded from stability guarantees.
 //
 // # Concurrency & Lifecycle
 //

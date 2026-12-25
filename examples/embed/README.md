@@ -1,6 +1,6 @@
 # Embedded Migrations Example (`//go:embed`)
 
-This example shows how to embed SQL migrations directly into a Go binary using `//go:embed` and run them with `github.com/lukaszbudnik/migrator/v2027/pkg/migrator`.
+This example shows how to embed SQL migrations directly into a Go binary using `//go:embed` and run them with `github.com/lukaszbudnik/migrator/v5/pkg/migrator`.
 
 ## Run tests (no database required)
 
