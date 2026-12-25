@@ -30,7 +30,7 @@ const (
 type Factory func(ctx context.Context, config *config.Config, metrics metrics.Metrics) (migrator.Service, error)
 
 type serviceHolder struct {
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	config     *config.Config
 	metrics    metrics.Metrics
 	newService Factory
@@ -39,6 +39,14 @@ type serviceHolder struct {
 }
 
 func (h *serviceHolder) get(ctx context.Context) (migrator.Service, *graphql.Schema, error) {
+	h.mu.RLock()
+	if h.svc != nil && h.schema != nil {
+		svc, schema := h.svc, h.schema
+		h.mu.RUnlock()
+		return svc, schema, nil
+	}
+	h.mu.RUnlock()
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.svc != nil && h.schema != nil {
@@ -53,6 +61,18 @@ func (h *serviceHolder) get(ctx context.Context) (migrator.Service, *graphql.Sch
 	h.svc = svc
 	h.schema = schema
 	return h.svc, h.schema, nil
+}
+
+func (h *serviceHolder) close() error {
+	h.mu.Lock()
+	svc := h.svc
+	h.svc = nil
+	h.schema = nil
+	h.mu.Unlock()
+	if svc == nil {
+		return nil
+	}
+	return svc.Close()
 }
 
 type errorResponse struct {
@@ -194,6 +214,13 @@ func serviceHandler(c *gin.Context, holder *serviceHolder) {
 }
 
 func CreateRouterAndPrometheus(versionInfo *types.VersionInfo, config *config.Config, newService Factory) *gin.Engine {
+	r, _ := CreateRouterAndPrometheusWithClose(versionInfo, config, newService)
+	return r
+}
+
+// CreateRouterAndPrometheusWithClose builds the Gin router with Prometheus instrumentation
+// and returns a close function that releases the lazily initialized migrator.Service.
+func CreateRouterAndPrometheusWithClose(versionInfo *types.VersionInfo, config *config.Config, newService Factory) (*gin.Engine, func() error) {
 	r := gin.New()
 
 	p := ginprom.New(
@@ -219,11 +246,17 @@ func CreateRouterAndPrometheus(versionInfo *types.VersionInfo, config *config.Co
 
 	metrics := metrics.New(p)
 
-	return SetupRouter(r, versionInfo, config, metrics, newService)
+	return SetupRouterWithClose(r, versionInfo, config, metrics, newService)
 }
 
 // SetupRouter setups router
 func SetupRouter(r *gin.Engine, versionInfo *types.VersionInfo, config *config.Config, metrics metrics.Metrics, newService Factory) *gin.Engine {
+	router, _ := SetupRouterWithClose(r, versionInfo, config, metrics, newService)
+	return router
+}
+
+// SetupRouterWithClose sets up the router and returns a close function for the underlying migrator.Service.
+func SetupRouterWithClose(r *gin.Engine, versionInfo *types.VersionInfo, config *config.Config, metrics metrics.Metrics, newService Factory) (*gin.Engine, func() error) {
 	r.HandleMethodNotAllowed = true
 	r.Use(logLevelHandler(config), recovery(), requestIDHandler(), requestLoggerHandler(), deprecationHeaderHandler(config))
 
@@ -253,5 +286,5 @@ func SetupRouter(r *gin.Engine, versionInfo *types.VersionInfo, config *config.C
 	v2.GET("/schema", makeHandler(holder, schemaHandler))
 	v2.POST("/service", makeHandler(holder, serviceHandler))
 
-	return r
+	return r, holder.close
 }

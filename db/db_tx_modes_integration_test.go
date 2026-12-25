@@ -749,3 +749,91 @@ func TestOnTenantFailureStopPartialResultsIntegration(t *testing.T) {
 		})
 	}
 }
+
+type txRecordingMetrics struct {
+	increments []string
+}
+
+func (m *txRecordingMetrics) SetGaugeValue(string, []string, float64) error { return nil }
+func (m *txRecordingMetrics) AddGaugeValue(string, []string, float64) error { return nil }
+func (m *txRecordingMetrics) IncrementGaugeValue(name string, _ []string) error {
+	m.increments = append(m.increments, name)
+	return nil
+}
+
+type txRecordingNotifier struct {
+	calls int
+}
+
+func (n *txRecordingNotifier) Notify(context.Context, *types.Summary) (string, error) {
+	n.calls++
+	return "ok", nil
+}
+
+// TestContextCanceledUnderContinueReturnsErrorAndSuppressesMetricsIntegration verifies
+// that canceling ctx mid-run under onTenantFailure=continue returns ctx.Err(), avoids
+// fabricating failed outcomes for unstarted tenants, and suppresses success metrics/webhooks.
+func TestContextCanceledUnderContinueReturnsErrorAndSuppressesMetricsIntegration(t *testing.T) {
+	cfg, err := config.FromFile("../test/migrator-postgresql.yaml")
+	require.NoError(t, err)
+
+	ts := time.Now().UnixNano()
+	t1 := fmt.Sprintf("cancel_a_%d", ts)
+	t2 := fmt.Sprintf("cancel_b_%d", ts)
+
+	setupConn, err := db.New(newIntegrationTestContext(), cfg)
+	require.NoError(t, err)
+	_, _, err = setupConn.CreateTenant(context.Background(), t1, fmt.Sprintf("cancel-setup-a-%d", ts), types.ActionSync, []types.Migration{}, false)
+	require.NoError(t, err)
+	_, _, err = setupConn.CreateTenant(context.Background(), t2, fmt.Sprintf("cancel-setup-b-%d", ts), types.ActionSync, []types.Migration{}, false)
+	require.NoError(t, err)
+	setupConn.Dispose()
+
+	scopedCfg := *cfg
+	scopedCfg.TransactionMode = config.TransactionModeTenant
+	scopedCfg.OnTenantFailure = config.OnTenantFailureContinue
+	scopedCfg.TenantSelect = fmt.Sprintf("select name from migrator.migrator_tenants where name in ('%s', '%s') order by name asc", t1, t2)
+
+	slowMig := types.Migration{
+		Name:          fmt.Sprintf("%d_slow.sql", ts),
+		SourceDir:     "tenants",
+		File:          fmt.Sprintf("tenants/%d_slow.sql", ts),
+		MigrationType: types.MigrationTypeTenantMigration,
+		Contents:      "select pg_sleep(0.4);",
+		CheckSum:      fmt.Sprintf("cancel-slow-%d", ts),
+	}
+
+	ldr := &mutableLoader{migrations: []types.Migration{slowMig}}
+	met := &txRecordingMetrics{}
+	not := &txRecordingNotifier{}
+
+	c, err := coordinator.New(
+		newIntegrationTestContext(),
+		&scopedCfg,
+		met,
+		db.New,
+		func(context.Context, *config.Config) loader.Loader { return ldr },
+		func(context.Context, *config.Config) notifications.Notifier { return not },
+	)
+	require.NoError(t, err)
+	defer c.Dispose()
+
+	// Warm up pool & metadata outside the short timeout so cancellation hits inside createVersionGranular.
+	_, err = c.GetTenants(context.Background())
+	require.NoError(t, err)
+
+	runCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	res, err := c.CreateVersion(runCtx, fmt.Sprintf("cancel-run-%d", ts), types.ActionApply, false)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotNil(t, res)
+	require.NotNil(t, res.Summary)
+	assert.NotEqual(t, types.VersionStatusCompleted, res.Summary.Status)
+	// t2 was never started and must not be fabricated as a failed tenant/migration.
+	assert.LessOrEqual(t, res.Summary.FailedTenants, int32(1))
+	assert.LessOrEqual(t, res.Summary.FailedMigrations, int32(1))
+	assert.Empty(t, met.increments, "canceled run must not increment versions_created metric")
+	assert.Equal(t, 0, not.calls, "canceled run must not emit success webhooks")
+}

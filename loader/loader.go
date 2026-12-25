@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/lukaszbudnik/migrator/v5/common"
 	"github.com/lukaszbudnik/migrator/v5/config"
 	"github.com/lukaszbudnik/migrator/v5/types"
 )
@@ -45,10 +46,7 @@ type baseLoader struct {
 }
 
 func normalizeCtx(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
-	}
-	return ctx
+	return common.NormalizeContext(ctx)
 }
 
 func checksumSHA256(contents []byte) string {

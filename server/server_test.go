@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -405,4 +406,46 @@ func TestServiceAndSchemaReusedAcrossRequests(t *testing.T) {
 		assert.Equal(t, http.StatusOK, w.Code)
 	}
 	assert.Equal(t, 1, calls)
+}
+
+func TestSetupRouterWithCloseAndConcurrentAccess(t *testing.T) {
+	cfg, err := config.FromFile(configFile)
+	assert.Nil(t, err)
+
+	// Closing before any request initializes the service is a safe no-op.
+	_, noopClose := SetupRouterWithClose(gin.New(), &types.VersionInfo{}, cfg, newNoopMetrics(), newMockedService)
+	assert.NoError(t, noopClose())
+
+	var created *mockedService
+	var createCalls int
+	factory := func(ctx context.Context, cfg *config.Config, met metrics.Metrics) (migrator.Service, error) {
+		createCalls++
+		created = &mockedService{errorThreshold: -1}
+		return created, nil
+	}
+
+	router, closeFn := SetupRouterWithClose(gin.New(), &types.VersionInfo{}, cfg, newNoopMetrics(), factory)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w := httptest.NewRecorder()
+			req, _ := http.NewRequest("GET", "/health", nil)
+			router.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusOK, w.Code)
+		}()
+	}
+	wg.Wait()
+
+	assert.Equal(t, 1, createCalls)
+	assert.NotNil(t, created)
+	assert.Equal(t, 0, created.closed)
+
+	assert.NoError(t, closeFn())
+	assert.Equal(t, 1, created.closed)
+	// Second close is idempotent
+	assert.NoError(t, closeFn())
+	assert.Equal(t, 1, created.closed)
 }

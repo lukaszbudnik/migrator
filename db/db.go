@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -85,10 +86,7 @@ const (
 )
 
 func normalizeCtx(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
-	}
-	return ctx
+	return common.NormalizeContext(ctx)
 }
 
 func (bc *baseConnector) isInitialised() bool {
@@ -303,6 +301,48 @@ func (bc *baseConnector) AcquireLock(ctx context.Context) error {
 	return bc.acquireLockCore(ctx)
 }
 
+// retryLockUntilDeadline polls tryAcquire until it succeeds, fails, ctx is canceled,
+// or the lock timeout deadline expires. If ctx carries an earlier common.LockDeadlineKey
+// deadline, that shared deadline is honored so multi-layer waits share one LockTimeout budget.
+func retryLockUntilDeadline(
+	ctx context.Context,
+	timeout time.Duration,
+	retryInterval time.Duration,
+	tryAcquire func() (bool, error),
+) error {
+	deadline := time.Now().Add(timeout)
+	if shared, ok := ctx.Value(common.LockDeadlineKey{}).(time.Time); ok && shared.Before(deadline) {
+		deadline = shared
+	}
+
+	for {
+		acquired, err := tryAcquire()
+		if err != nil {
+			return err
+		}
+		if acquired {
+			return nil
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("%w: timed out after %v waiting for database lock", types.ErrLockTimeout, timeout)
+		}
+
+		wait := retryInterval
+		if remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("context canceled while waiting for database lock: %w", ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
 func (bc *baseConnector) acquireLockCore(ctx context.Context) error {
 	bc.lockMu.Lock()
 	if bc.lockConn != nil {
@@ -317,55 +357,36 @@ func (bc *baseConnector) acquireLockCore(ctx context.Context) error {
 	}
 
 	timeout := bc.config.GetLockTimeout()
-	deadline := time.Now().Add(timeout)
-
 	conn, err := sqlDB.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to obtain DB connection for lock: %w", err)
 	}
 
-	retryInterval := bc.getLockRetryInterval()
-	for {
-		acquired, err := bc.dialect.TryAcquireLock(ctx, conn)
-		if err != nil {
-			_ = conn.Close()
-			return fmt.Errorf("failed to acquire database lock: %w", err)
+	err = retryLockUntilDeadline(ctx, timeout, bc.getLockRetryInterval(), func() (bool, error) {
+		acquired, tryErr := bc.dialect.TryAcquireLock(ctx, conn)
+		if tryErr != nil {
+			return false, fmt.Errorf("failed to acquire database lock: %w", tryErr)
 		}
-		if acquired {
-			bc.lockMu.Lock()
-			if bc.lockConn != nil {
-				bc.lockMu.Unlock()
-				releaseCtx, cancel := context.WithTimeout(context.Background(), defaultLockReleaseTimeout)
-				_ = bc.dialect.ReleaseLock(releaseCtx, conn)
-				cancel()
-				_ = conn.Close()
-				return fmt.Errorf("%w: lock is already held by this connector", types.ErrLockAlreadyHeld)
-			}
-			bc.lockConn = conn
-			bc.lockMu.Unlock()
-			common.LogDebug(ctx, "Database lock acquired")
-			return nil
-		}
-
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			_ = conn.Close()
-			return fmt.Errorf("%w: timed out after %v waiting for database lock", types.ErrLockTimeout, timeout)
-		}
-
-		wait := retryInterval
-		if remaining < wait {
-			wait = remaining
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			_ = conn.Close()
-			return fmt.Errorf("context canceled while waiting for database lock: %w", ctx.Err())
-		case <-timer.C:
-		}
+		return acquired, nil
+	})
+	if err != nil {
+		_ = conn.Close()
+		return err
 	}
+
+	bc.lockMu.Lock()
+	if bc.lockConn != nil {
+		bc.lockMu.Unlock()
+		releaseCtx, cancel := context.WithTimeout(context.Background(), defaultLockReleaseTimeout)
+		_ = bc.dialect.ReleaseLock(releaseCtx, conn)
+		cancel()
+		_ = conn.Close()
+		return fmt.Errorf("%w: lock is already held by this connector", types.ErrLockAlreadyHeld)
+	}
+	bc.lockConn = conn
+	bc.lockMu.Unlock()
+	common.LogDebug(ctx, "Database lock acquired")
+	return nil
 }
 
 // ReleaseLock releases the DB-level exclusive lock and closes the dedicated lock connection.
@@ -1044,6 +1065,9 @@ func (bc *baseConnector) executeSchemaTask(ctx context.Context, sqlDB *sql.DB, v
 	insertMigrationSQL := bc.dialect.GetMigrationInsertSQL()
 
 	if mode == config.TransactionModeTenant {
+		if ctx.Err() != nil {
+			return outcome
+		}
 		tx, err := sqlDB.BeginTx(ctx, nil)
 		if err != nil {
 			m := task.items[0].migration
@@ -1055,6 +1079,10 @@ func (bc *baseConnector) executeSchemaTask(ctx context.Context, sqlDB *sql.DB, v
 
 		var appliedInTx []plannedItem
 		for _, item := range task.items {
+			if ctx.Err() != nil {
+				_ = tx.Rollback()
+				return outcome
+			}
 			m := item.migration
 			common.LogDebug(ctx, "Applying migration type: %d, schema: %s, file: %s (mode=tenant)", m.MigrationType, task.schema, m.File)
 			if action == types.ActionApply {
@@ -1093,6 +1121,9 @@ func (bc *baseConnector) executeSchemaTask(ctx context.Context, sqlDB *sql.DB, v
 
 	// mode == config.TransactionModeMigration: one transaction per migration file per schema
 	for _, item := range task.items {
+		if ctx.Err() != nil {
+			return outcome
+		}
 		m := item.migration
 		common.LogDebug(ctx, "Applying migration type: %d, schema: %s, file: %s (mode=migration)", m.MigrationType, task.schema, m.File)
 		tx, err := sqlDB.BeginTx(ctx, nil)
@@ -1187,6 +1218,102 @@ func aggregateOutcomesIntoSummary(summary *types.Summary, outcomes []schemaRunOu
 	return firstFailure
 }
 
+// runSchemaTasks executes Phase 1 (single-schema migrations sequentially)
+// followed by Phase 2 (tenant migrations sequentially or in a bounded worker pool).
+// Unstarted tasks skipped due to context cancellation are NOT fabricated as failed
+// outcomes; instead ctxErr is returned so callers always surface ctx.Err().
+func runSchemaTasks(
+	ctx context.Context,
+	singleTasks []schemaTask,
+	tenantTasks []schemaTask,
+	stopOnFailure bool,
+	concurrency int,
+	execFn func(task schemaTask, isTenant bool) schemaRunOutcome,
+) (allOutcomes []schemaRunOutcome, singleFailed bool, ctxErr error) {
+	// Phase 1: Single-schema migrations always execute sequentially before tenant fan-out.
+	for _, task := range singleTasks {
+		if err := ctx.Err(); err != nil {
+			return allOutcomes, false, err
+		}
+		outcome := execFn(task, false)
+		allOutcomes = append(allOutcomes, outcome)
+		if outcome.failedMig != nil {
+			return allOutcomes, true, ctx.Err()
+		}
+	}
+
+	// Phase 2: Tenant migrations execute sequentially or in a bounded worker pool.
+	if len(tenantTasks) == 0 {
+		return allOutcomes, false, ctx.Err()
+	}
+	if concurrency <= 1 || len(tenantTasks) == 1 {
+		for _, task := range tenantTasks {
+			if err := ctx.Err(); err != nil {
+				return allOutcomes, false, err
+			}
+			outcome := execFn(task, true)
+			allOutcomes = append(allOutcomes, outcome)
+			if outcome.failedMig != nil && stopOnFailure {
+				break
+			}
+		}
+		return allOutcomes, false, ctx.Err()
+	}
+
+	if concurrency > len(tenantTasks) {
+		concurrency = len(tenantTasks)
+	}
+	var stopFlag atomic.Bool
+	taskCh := make(chan int, len(tenantTasks))
+	for i := range tenantTasks {
+		taskCh <- i
+	}
+	close(taskCh)
+
+	tenantOutcomes := make([]schemaRunOutcome, len(tenantTasks))
+	ran := make([]bool, len(tenantTasks))
+	var wg sync.WaitGroup
+	for w := 0; w < concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range taskCh {
+				if stopFlag.Load() {
+					return
+				}
+				if ctx.Err() != nil {
+					stopFlag.Store(true)
+					return
+				}
+				outcome := execFn(tenantTasks[idx], true)
+				tenantOutcomes[idx] = outcome
+				ran[idx] = true
+				if outcome.failedMig != nil && stopOnFailure {
+					stopFlag.Store(true)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	for i := range tenantOutcomes {
+		if ran[i] {
+			allOutcomes = append(allOutcomes, tenantOutcomes[i])
+		}
+	}
+	return allOutcomes, false, ctx.Err()
+}
+
+func adjustStatusForCancellation(summary *types.Summary, ctxErr error) {
+	if ctxErr == nil || summary.Status != types.VersionStatusCompleted {
+		return
+	}
+	if summary.MigrationsGrandTotal+summary.ScriptsGrandTotal > 0 {
+		summary.Status = types.VersionStatusPartial
+	} else {
+		summary.Status = types.VersionStatusFailed
+	}
+}
+
 func (bc *baseConnector) createVersionGranular(ctx context.Context, sqlDB *sql.DB, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, mode string) (*types.Summary, *types.Version, error) {
 	startedAt := time.Now()
 	versionID, err := bc.insertVersionStandalone(ctx, sqlDB, versionName, types.VersionStatusInProgress)
@@ -1195,87 +1322,12 @@ func (bc *baseConnector) createVersionGranular(ctx context.Context, sqlDB *sql.D
 	}
 
 	singleTasks, tenantTasks := splitPlanIntoSchemaTasks(plan)
-	var allOutcomes []schemaRunOutcome
-
-	// Phase 1: Single-schema migrations always execute sequentially before tenant fan-out.
-	singleFailed := false
-	for _, task := range singleTasks {
-		if err := ctx.Err(); err != nil {
-			m := task.items[0].migration
-			allOutcomes = append(allOutcomes, schemaRunOutcome{schema: task.schema, isTenant: false, failedMig: &m, failedErr: err})
-			singleFailed = true
-			break
-		}
-		outcome := bc.executeSchemaTask(ctx, sqlDB, versionID, action, mode, task, false)
-		allOutcomes = append(allOutcomes, outcome)
-		if outcome.failedMig != nil {
-			singleFailed = true
-			break
-		}
-	}
-
-	// Phase 2: Tenant migrations execute sequentially or in a bounded worker pool.
-	if !singleFailed && len(tenantTasks) > 0 {
-		stopOnFailure := bc.config.GetOnTenantFailure() == config.OnTenantFailureStop
-		concurrency := bc.config.GetTenantConcurrency()
-		if concurrency <= 1 || len(tenantTasks) == 1 {
-			for _, task := range tenantTasks {
-				if err := ctx.Err(); err != nil {
-					m := task.items[0].migration
-					allOutcomes = append(allOutcomes, schemaRunOutcome{schema: task.schema, isTenant: true, failedMig: &m, failedErr: err})
-					break
-				}
-				outcome := bc.executeSchemaTask(ctx, sqlDB, versionID, action, mode, task, true)
-				allOutcomes = append(allOutcomes, outcome)
-				if outcome.failedMig != nil && stopOnFailure {
-					break
-				}
-			}
-		} else {
-			if concurrency > len(tenantTasks) {
-				concurrency = len(tenantTasks)
-			}
-			var stopFlag atomic.Bool
-			taskCh := make(chan int, len(tenantTasks))
-			for i := range tenantTasks {
-				taskCh <- i
-			}
-			close(taskCh)
-
-			tenantOutcomes := make([]schemaRunOutcome, len(tenantTasks))
-			ran := make([]bool, len(tenantTasks))
-			var wg sync.WaitGroup
-			for w := 0; w < concurrency; w++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for idx := range taskCh {
-						if stopOnFailure && stopFlag.Load() {
-							return
-						}
-						if err := ctx.Err(); err != nil {
-							m := tenantTasks[idx].items[0].migration
-							tenantOutcomes[idx] = schemaRunOutcome{schema: tenantTasks[idx].schema, isTenant: true, failedMig: &m, failedErr: err}
-							ran[idx] = true
-							stopFlag.Store(true)
-							return
-						}
-						outcome := bc.executeSchemaTask(ctx, sqlDB, versionID, action, mode, tenantTasks[idx], true)
-						tenantOutcomes[idx] = outcome
-						ran[idx] = true
-						if outcome.failedMig != nil && stopOnFailure {
-							stopFlag.Store(true)
-						}
-					}
-				}()
-			}
-			wg.Wait()
-			for i := range tenantOutcomes {
-				if ran[i] {
-					allOutcomes = append(allOutcomes, tenantOutcomes[i])
-				}
-			}
-		}
+	stopOnFailure := bc.config.GetOnTenantFailure() == config.OnTenantFailureStop
+	allOutcomes, singleFailed, ctxErr := runSchemaTasks(ctx, singleTasks, tenantTasks, stopOnFailure, bc.config.GetTenantConcurrency(), func(task schemaTask, isTenant bool) schemaRunOutcome {
+		return bc.executeSchemaTask(ctx, sqlDB, versionID, action, mode, task, isTenant)
+	})
+	if ctxErr == nil {
+		ctxErr = ctx.Err()
 	}
 
 	summary := &types.Summary{
@@ -1284,6 +1336,7 @@ func (bc *baseConnector) createVersionGranular(ctx context.Context, sqlDB *sql.D
 		Tenants:   totalTenants,
 	}
 	firstFailure := aggregateOutcomesIntoSummary(summary, allOutcomes)
+	adjustStatusForCancellation(summary, ctxErr)
 	summary.Duration = time.Since(startedAt).Seconds()
 
 	bc.updateVersionStatusStandalone(ctx, sqlDB, versionID, summary.Status)
@@ -1301,7 +1354,14 @@ func (bc *baseConnector) createVersionGranular(ctx context.Context, sqlDB *sql.D
 		}
 	}
 
-	if firstFailure != nil && bc.config.GetOnTenantFailure() == config.OnTenantFailureStop {
+	if ctxErr != nil {
+		if firstFailure != nil && errors.Is(firstFailure.err, ctxErr) {
+			return summary, version, fmt.Errorf("SQL migration %v on schema %s failed with error: %w (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err, versionID, summary.Status)
+		}
+		return summary, version, fmt.Errorf("SQL migration run canceled: %w (version %d status: %s)", ctxErr, versionID, summary.Status)
+	}
+
+	if firstFailure != nil && (singleFailed || stopOnFailure) {
 		return summary, version, fmt.Errorf("SQL migration %v on schema %s failed with error: %w (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err, versionID, summary.Status)
 	}
 

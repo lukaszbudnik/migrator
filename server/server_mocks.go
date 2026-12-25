@@ -14,6 +14,7 @@ import (
 type mockedService struct {
 	errorThreshold int
 	counter        int
+	closed         int
 }
 
 func newMockedService(ctx context.Context, config *config.Config, metrics metrics.Metrics) (migrator.Service, error) {
@@ -27,6 +28,7 @@ func newMockedErrorService(errorThreshold int) Factory {
 }
 
 func (m *mockedService) Close() error {
+	m.closed++
 	return nil
 }
 

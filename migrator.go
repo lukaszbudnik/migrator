@@ -3,8 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/lukaszbudnik/migrator/v5/common"
@@ -54,8 +59,40 @@ func main() {
 	}
 
 	gin.SetMode(gin.ReleaseMode)
-	g := server.CreateRouterAndPrometheus(versionInfo, cfg, newService)
-	if err := g.Run(":" + server.GetPort(cfg)); err != nil {
-		common.Log("ERROR", "Error starting migrator: %v", err)
+	g, closeService := server.CreateRouterAndPrometheusWithClose(versionInfo, cfg, newService)
+	defer func() {
+		if err := closeService(); err != nil {
+			common.Log("ERROR", "Error closing migrator service: %v", err)
+		}
+	}()
+
+	srv := &http.Server{
+		Addr:    ":" + server.GetPort(cfg),
+		Handler: g,
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			common.Log("ERROR", "Error starting migrator: %v", err)
+		}
+	case <-sigCtx.Done():
+		common.Log("INFO", "Shutting down migrator server...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			common.Log("ERROR", "Error shutting down migrator server: %v", err)
+		}
 	}
 }

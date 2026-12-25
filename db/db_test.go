@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -415,4 +416,115 @@ func TestCreateVersionWithPlanEmptyNoOp(t *testing.T) {
 	assert.Nil(t, version)
 	assert.Equal(t, int32(0), summary.MigrationsGrandTotal)
 	assert.Nil(t, mock.ExpectationsWereMet())
+}
+
+func TestRunSchemaTasksContextCanceledOmitsSyntheticFailures(t *testing.T) {
+	m1 := types.Migration{Name: "001.sql", SourceDir: "tenants", File: "tenants/001.sql", MigrationType: types.MigrationTypeTenantMigration}
+	tenantTasks := []schemaTask{
+		{schema: "t1", items: []plannedItem{{planIdx: 0, migration: m1}}},
+		{schema: "t2", items: []plannedItem{{planIdx: 0, migration: m1}}},
+		{schema: "t3", items: []plannedItem{{planIdx: 0, migration: m1}}},
+	}
+
+	for _, concurrency := range []int{1, 3} {
+		t.Run(fmt.Sprintf("concurrency=%d", concurrency), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var started atomic.Int32
+			outcomes, singleFailed, ctxErr := runSchemaTasks(ctx, nil, tenantTasks, false, concurrency, func(task schemaTask, isTenant bool) schemaRunOutcome {
+				if started.Add(1) == 1 {
+					cancel()
+				}
+				return schemaRunOutcome{schema: task.schema, isTenant: isTenant, applied: task.items}
+			})
+
+			assert.False(t, singleFailed)
+			assert.ErrorIs(t, ctxErr, context.Canceled)
+			assert.NotEmpty(t, outcomes)
+			for _, o := range outcomes {
+				assert.Nil(t, o.failedMig, "unstarted canceled tasks must not fabricate failed migrations")
+				assert.Nil(t, o.failedErr)
+			}
+
+			summary := &types.Summary{Tenants: int32(len(tenantTasks))}
+			firstFailure := aggregateOutcomesIntoSummary(summary, outcomes)
+			adjustStatusForCancellation(summary, ctxErr)
+			assert.Nil(t, firstFailure)
+			assert.Equal(t, int32(0), summary.FailedMigrations)
+			assert.Equal(t, types.VersionStatusPartial, summary.Status)
+		})
+	}
+}
+
+func TestCreateVersionGranularContextCanceledUnderContinue(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	assert.NoError(t, err)
+	defer sqlDB.Close()
+
+	cfg := &config.Config{
+		Driver:          "postgres",
+		TransactionMode: config.TransactionModeTenant,
+		OnTenantFailure: config.OnTenantFailureContinue,
+	}
+	d, err := newDialect(cfg)
+	assert.NoError(t, err)
+	connector := baseConnector{config: cfg, dialect: d, db: sqlDB, initialised: true}
+
+	m1 := types.Migration{
+		Name:          "001.sql",
+		SourceDir:     "tenants",
+		File:          "tenants/001.sql",
+		MigrationType: types.MigrationTypeTenantMigration,
+		Contents:      "create table {schema}.t1 (id int)",
+		CheckSum:      "chk1",
+	}
+	plan := []types.PlannedMigration{
+		{Migration: m1, Schemas: []string{"t1", "t2"}},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	// insertVersionStandalone returns quickly
+	mock.ExpectQuery("insert into migrator.migrator_versions").
+		WithArgs("cancel-sha", "in_progress").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+	// Tenant t1 starts and delays long enough for ctx to expire before t2 starts
+	mock.ExpectBegin()
+	mock.ExpectExec("create table t1.t1").
+		WillDelayFor(120 * time.Millisecond).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectRollback()
+	// updateVersionStatusStandalone and GetVersionByID run under context.WithoutCancel
+	mock.ExpectExec("insert into migrator.migrator_migrations").
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("update migrator.migrator_versions").
+		WithArgs(sqlmock.AnyArg(), 7).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("select").
+		WillReturnRows(sqlmock.NewRows([]string{"vid", "vname", "vstatus", "vcreated", "mid", "name", "source_dir", "filename", "type", "db_schema", "created", "contents", "checksum", "mstatus", "error"}).
+			AddRow(7, "cancel-sha", "failed", time.Now(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil))
+
+	summary, version, runErr := connector.CreateVersionWithPlan(ctx, "cancel-sha", types.ActionApply, plan, 2, false)
+	assert.ErrorIs(t, runErr, context.DeadlineExceeded)
+	assert.NotNil(t, summary)
+	assert.NotNil(t, version)
+	assert.NotEqual(t, types.VersionStatusCompleted, summary.Status)
+	// t2 was never started, so FailedTenants must be at most 1 (only t1 if its in-flight query failed)
+	assert.LessOrEqual(t, summary.FailedTenants, int32(1))
+	assert.LessOrEqual(t, summary.FailedMigrations, int32(1))
+}
+
+func TestRetryLockUntilDeadlineHonorsSharedDeadline(t *testing.T) {
+	shared := time.Now().Add(35 * time.Millisecond)
+	ctx := context.WithValue(context.Background(), common.LockDeadlineKey{}, shared)
+
+	start := time.Now()
+	err := retryLockUntilDeadline(ctx, 5*time.Second, 10*time.Millisecond, func() (bool, error) {
+		return false, nil
+	})
+	elapsed := time.Since(start)
+	assert.ErrorIs(t, err, types.ErrLockTimeout)
+	assert.Less(t, elapsed, 500*time.Millisecond, "shared LockDeadlineKey must cap lock wait instead of waiting full timeout")
 }

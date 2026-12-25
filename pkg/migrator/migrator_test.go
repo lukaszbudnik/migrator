@@ -8,6 +8,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/lukaszbudnik/migrator/v5/common"
 	"github.com/lukaszbudnik/migrator/v5/config"
 	"github.com/lukaszbudnik/migrator/v5/db"
 	"github.com/lukaszbudnik/migrator/v5/loader"
@@ -644,4 +645,96 @@ func TestMigratorOptionsAndLockErrors(t *testing.T) {
 	conn.lockErr = migrator.ErrLockAlreadyHeld
 	_, err = m.Apply(ctx, migrator.ApplyOptions{VersionName: "v-held"})
 	assert.ErrorIs(t, err, migrator.ErrLockAlreadyHeld)
+}
+
+func TestMigratorCloseWakesQueuedWritersImmediately(t *testing.T) {
+	ctx := context.Background()
+	cfg := &migrator.Config{
+		BaseLocation:     ".",
+		Driver:           "postgres",
+		DataSource:       "postgres://unused",
+		SingleMigrations: []string{"ref"},
+		LockTimeout:      "30s",
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var deadlineCaptured time.Time
+
+	conn := &memConnector{
+		onApply: func(applyCtx context.Context) {
+			if d, ok := applyCtx.Value(common.LockDeadlineKey{}).(time.Time); ok {
+				deadlineCaptured = d
+			}
+			close(started)
+			<-release
+		},
+	}
+	ldr := &staticTestLoader{
+		migrations: []migrator.Migration{{
+			Name:          "001.sql",
+			SourceDir:     "ref",
+			File:          "ref/001.sql",
+			MigrationType: migrator.MigrationTypeSingleMigration,
+			Contents:      "select 1;",
+			CheckSum:      "chk1",
+		}},
+	}
+
+	m, err := migrator.New(ctx, cfg,
+		migrator.WithLoaderFactoryForTest(func(context.Context, *config.Config) loader.Loader { return ldr }),
+		migrator.WithConnectorFactoryForTest(func(context.Context, *config.Config) (db.Connector, error) { return conn, nil }),
+	)
+	require.NoError(t, err)
+
+	// Writer 1 enters Apply and holds writeMu + mu.RLock until release is closed.
+	firstDone := make(chan error, 1)
+	go func() {
+		_, applyErr := m.Apply(ctx, migrator.ApplyOptions{VersionName: "w1"})
+		firstDone <- applyErr
+	}()
+	<-started
+
+	// Writer 2 (Apply) and Writer 3 (CreateTenant) block in acquireWriteSlot waiting on writeMu.
+	w2Err := make(chan error, 1)
+	w3Err := make(chan error, 1)
+	go func() {
+		_, err := m.Apply(ctx, migrator.ApplyOptions{VersionName: "w2"})
+		w2Err <- err
+	}()
+	go func() {
+		_, err := m.CreateTenant(ctx, "late-tenant", migrator.ApplyOptions{VersionName: "w3"})
+		w3Err <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Calling Close() must wake both queued writers immediately with ErrClosed without waiting for LockTimeout or Writer 1.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- m.Close()
+	}()
+
+	select {
+	case err := <-w2Err:
+		assert.ErrorIs(t, err, migrator.ErrClosed)
+	case <-time.After(1 * time.Second):
+		t.Fatal("queued Apply writer did not wake promptly on Close()")
+	}
+	select {
+	case err := <-w3Err:
+		assert.ErrorIs(t, err, migrator.ErrClosed)
+	case <-time.After(1 * time.Second):
+		t.Fatal("queued CreateTenant writer did not wake promptly on Close()")
+	}
+
+	// Unblock Writer 1; Close() completes and disposes connector exactly once.
+	close(release)
+	require.NoError(t, <-firstDone)
+	require.NoError(t, <-closeDone)
+
+	conn.mu.Lock()
+	assert.Equal(t, 1, conn.disposed)
+	assert.Equal(t, 1, conn.createCalled, "queued writers must never execute after Close() begins")
+	conn.mu.Unlock()
+	assert.False(t, deadlineCaptured.IsZero(), "beginWrite must attach shared LockDeadlineKey to ctx")
 }

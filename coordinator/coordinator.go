@@ -82,10 +82,7 @@ func New(ctx context.Context, config *config.Config, metrics metrics.Metrics, ne
 }
 
 func normalizeCtx(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
-	}
-	return ctx
+	return common.NormalizeContext(ctx)
 }
 
 func (c *coordinator) GetTenants(ctx context.Context) ([]types.Tenant, error) {

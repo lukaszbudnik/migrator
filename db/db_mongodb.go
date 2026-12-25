@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/graph-gophers/graphql-go"
@@ -499,6 +498,9 @@ func (mc *mongoDBConnector) updateVersionStatus(ctx context.Context, mdb *mongo.
 func (mc *mongoDBConnector) executeMongoSchemaTask(ctx context.Context, client *mongo.Client, mdb *mongo.Database, versionID int32, action types.Action, task schemaTask, isTenant bool) schemaRunOutcome {
 	outcome := schemaRunOutcome{schema: task.schema, isTenant: isTenant}
 	for _, item := range task.items {
+		if ctx.Err() != nil {
+			return outcome
+		}
 		m := item.migration
 		if action == types.ActionApply {
 			if err := mc.executeMigration(ctx, client, m, task.schema); err != nil {
@@ -570,87 +572,12 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(ctx context.Context, versionNa
 	}
 
 	singleTasks, tenantTasks := splitPlanIntoSchemaTasks(plan)
-	var allOutcomes []schemaRunOutcome
-
-	// Phase 1: Single-schema migrations run sequentially before tenant fan-out
-	singleFailed := false
-	for _, task := range singleTasks {
-		if err := ctx.Err(); err != nil {
-			m := task.items[0].migration
-			allOutcomes = append(allOutcomes, schemaRunOutcome{schema: task.schema, isTenant: false, failedMig: &m, failedErr: err})
-			singleFailed = true
-			break
-		}
-		outcome := mc.executeMongoSchemaTask(ctx, client, mdb, versionID, action, task, false)
-		allOutcomes = append(allOutcomes, outcome)
-		if outcome.failedMig != nil {
-			singleFailed = true
-			break
-		}
-	}
-
-	// Phase 2: Tenant migrations run sequentially or with bounded concurrency
-	if !singleFailed && len(tenantTasks) > 0 {
-		stopOnFailure := mc.config.GetOnTenantFailure() == config.OnTenantFailureStop
-		concurrency := mc.config.GetTenantConcurrency()
-		if concurrency <= 1 || len(tenantTasks) == 1 {
-			for _, task := range tenantTasks {
-				if err := ctx.Err(); err != nil {
-					m := task.items[0].migration
-					allOutcomes = append(allOutcomes, schemaRunOutcome{schema: task.schema, isTenant: true, failedMig: &m, failedErr: err})
-					break
-				}
-				outcome := mc.executeMongoSchemaTask(ctx, client, mdb, versionID, action, task, true)
-				allOutcomes = append(allOutcomes, outcome)
-				if outcome.failedMig != nil && stopOnFailure {
-					break
-				}
-			}
-		} else {
-			if concurrency > len(tenantTasks) {
-				concurrency = len(tenantTasks)
-			}
-			var stopFlag atomic.Bool
-			taskCh := make(chan int, len(tenantTasks))
-			for i := range tenantTasks {
-				taskCh <- i
-			}
-			close(taskCh)
-
-			tenantOutcomes := make([]schemaRunOutcome, len(tenantTasks))
-			ran := make([]bool, len(tenantTasks))
-			var wg sync.WaitGroup
-			for w := 0; w < concurrency; w++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for idx := range taskCh {
-						if stopOnFailure && stopFlag.Load() {
-							return
-						}
-						if err := ctx.Err(); err != nil {
-							m := tenantTasks[idx].items[0].migration
-							tenantOutcomes[idx] = schemaRunOutcome{schema: tenantTasks[idx].schema, isTenant: true, failedMig: &m, failedErr: err}
-							ran[idx] = true
-							stopFlag.Store(true)
-							return
-						}
-						outcome := mc.executeMongoSchemaTask(ctx, client, mdb, versionID, action, tenantTasks[idx], true)
-						tenantOutcomes[idx] = outcome
-						ran[idx] = true
-						if outcome.failedMig != nil && stopOnFailure {
-							stopFlag.Store(true)
-						}
-					}
-				}()
-			}
-			wg.Wait()
-			for i := range tenantOutcomes {
-				if ran[i] {
-					allOutcomes = append(allOutcomes, tenantOutcomes[i])
-				}
-			}
-		}
+	stopOnFailure := mc.config.GetOnTenantFailure() == config.OnTenantFailureStop
+	allOutcomes, singleFailed, ctxErr := runSchemaTasks(ctx, singleTasks, tenantTasks, stopOnFailure, mc.config.GetTenantConcurrency(), func(task schemaTask, isTenant bool) schemaRunOutcome {
+		return mc.executeMongoSchemaTask(ctx, client, mdb, versionID, action, task, isTenant)
+	})
+	if ctxErr == nil {
+		ctxErr = ctx.Err()
 	}
 
 	summary := &types.Summary{
@@ -659,6 +586,7 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(ctx context.Context, versionNa
 		Tenants:   totalTenants,
 	}
 	firstFailure := aggregateOutcomesIntoSummary(summary, allOutcomes)
+	adjustStatusForCancellation(summary, ctxErr)
 	summary.Duration = time.Since(startTime).Seconds()
 
 	mc.updateVersionStatus(ctx, mdb, versionID, summary.Status)
@@ -676,7 +604,14 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(ctx context.Context, versionNa
 		}
 	}
 
-	if firstFailure != nil && mc.config.GetOnTenantFailure() == config.OnTenantFailureStop {
+	if ctxErr != nil {
+		if firstFailure != nil && errors.Is(firstFailure.err, ctxErr) {
+			return summary, version, fmt.Errorf("MongoDB migration %v on database %s failed with error: %w (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err, versionID, summary.Status)
+		}
+		return summary, version, fmt.Errorf("MongoDB migration run canceled: %w (version %d status: %s)", ctxErr, versionID, summary.Status)
+	}
+
+	if firstFailure != nil && (singleFailed || stopOnFailure) {
 		return summary, version, fmt.Errorf("MongoDB migration %v on database %s failed with error: %w (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err, versionID, summary.Status)
 	}
 
@@ -737,12 +672,14 @@ func (mc *mongoDBConnector) CreateTenant(ctx context.Context, tenantName string,
 		items = append(items, plannedItem{planIdx: i, migration: m})
 	}
 	outcome := mc.executeMongoSchemaTask(ctx, client, mdb, versionID, action, schemaTask{schema: tenantName, items: items}, true)
+	ctxErr := ctx.Err()
 	summary := &types.Summary{
 		VersionID: versionID,
 		StartedAt: graphql.Time{Time: startTime},
 		Tenants:   1,
 	}
 	firstFailure := aggregateOutcomesIntoSummary(summary, []schemaRunOutcome{outcome})
+	adjustStatusForCancellation(summary, ctxErr)
 	summary.Duration = time.Since(startTime).Seconds()
 
 	mc.updateVersionStatus(ctx, mdb, versionID, summary.Status)
@@ -758,6 +695,13 @@ func (mc *mongoDBConnector) CreateTenant(ctx context.Context, tenantName string,
 			Created:      graphql.Time{Time: startTime},
 			DBMigrations: []types.DBMigration{},
 		}
+	}
+
+	if ctxErr != nil {
+		if firstFailure != nil && errors.Is(firstFailure.err, ctxErr) {
+			return summary, version, fmt.Errorf("MongoDB migration %v on database %s failed with error: %w (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err, versionID, summary.Status)
+		}
+		return summary, version, fmt.Errorf("MongoDB migration run canceled: %w (version %d status: %s)", ctxErr, versionID, summary.Status)
 	}
 
 	if firstFailure != nil && mc.config.GetOnTenantFailure() == config.OnTenantFailureStop {
@@ -894,53 +838,32 @@ func (mc *mongoDBConnector) acquireLockCore(ctx context.Context) error {
 	}
 
 	timeout := mc.config.GetLockTimeout()
-	deadline := time.Now().Add(timeout)
 	ttl := mc.getLockTTL()
-	retryInterval := mc.getLockRetryInterval()
 	locksCol := mdb.Collection(migratorLocksTable)
 
-	for {
-		acquired, err := mc.tryAcquireLock(ctx, mdb, ownerID, ttl)
-		if err != nil {
-			return err
-		}
-		if acquired {
-			stop, done := mc.startLockRenewal(context.WithoutCancel(ctx), locksCol, ownerID, ttl)
-			mc.lockMu.Lock()
-			if mc.lockOwner != "" {
-				mc.lockMu.Unlock()
-				stop()
-				<-done
-				releaseCtx, cancel := context.WithTimeout(context.Background(), defaultLockReleaseTimeout)
-				_, _ = locksCol.DeleteOne(releaseCtx, bson.M{"_id": migratorLockName, "owner": ownerID})
-				cancel()
-				return fmt.Errorf("%w: lock is already held by this connector", types.ErrLockAlreadyHeld)
-			}
-			mc.lockOwner = ownerID
-			mc.lockStop = stop
-			mc.lockRenewEnd = done
-			mc.lockMu.Unlock()
-			common.LogDebug(ctx, "MongoDB lock acquired")
-			return nil
-		}
-
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return fmt.Errorf("%w: timed out after %v waiting for database lock", types.ErrLockTimeout, timeout)
-		}
-
-		wait := retryInterval
-		if remaining < wait {
-			wait = remaining
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return fmt.Errorf("context canceled while waiting for database lock: %w", ctx.Err())
-		case <-timer.C:
-		}
+	if err := retryLockUntilDeadline(ctx, timeout, mc.getLockRetryInterval(), func() (bool, error) {
+		return mc.tryAcquireLock(ctx, mdb, ownerID, ttl)
+	}); err != nil {
+		return err
 	}
+
+	stop, done := mc.startLockRenewal(context.WithoutCancel(ctx), locksCol, ownerID, ttl)
+	mc.lockMu.Lock()
+	if mc.lockOwner != "" {
+		mc.lockMu.Unlock()
+		stop()
+		<-done
+		releaseCtx, cancel := context.WithTimeout(context.Background(), defaultLockReleaseTimeout)
+		_, _ = locksCol.DeleteOne(releaseCtx, bson.M{"_id": migratorLockName, "owner": ownerID})
+		cancel()
+		return fmt.Errorf("%w: lock is already held by this connector", types.ErrLockAlreadyHeld)
+	}
+	mc.lockOwner = ownerID
+	mc.lockStop = stop
+	mc.lockRenewEnd = done
+	mc.lockMu.Unlock()
+	common.LogDebug(ctx, "MongoDB lock acquired")
+	return nil
 }
 
 func (mc *mongoDBConnector) ReleaseLock(ctx context.Context) error {

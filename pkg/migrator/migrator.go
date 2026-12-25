@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lukaszbudnik/migrator/v5/common"
 	"github.com/lukaszbudnik/migrator/v5/coordinator"
 	"github.com/lukaszbudnik/migrator/v5/db"
 	"github.com/lukaszbudnik/migrator/v5/loader"
@@ -17,6 +18,8 @@ import (
 type Migrator struct {
 	mu          sync.RWMutex
 	writeMu     chan struct{}
+	closing     chan struct{}
+	closeOnce   sync.Once
 	lockTimeout time.Duration
 	coord       coordinator.Coordinator
 	closed      bool
@@ -121,17 +124,21 @@ func New(ctx context.Context, cfg *Config, opts ...Option) (*Migrator, error) {
 
 	return &Migrator{
 		writeMu:     writeMu,
+		closing:     make(chan struct{}),
 		lockTimeout: cfgCopy.GetLockTimeout(),
 		coord:       coord,
 	}, nil
 }
 
 func (m *Migrator) begin(ctx context.Context) (context.Context, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = common.NormalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	select {
+	case <-m.closing:
+		return nil, ErrClosed
+	default:
 	}
 	m.mu.RLock()
 	if m.closed {
@@ -141,17 +148,66 @@ func (m *Migrator) begin(ctx context.Context) (context.Context, error) {
 	return ctx, nil
 }
 
-func (m *Migrator) acquireWriteSlot(ctx context.Context) error {
+func (m *Migrator) beginWrite(ctx context.Context) (context.Context, func(), error) {
+	ctx = common.NormalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	select {
+	case <-m.closing:
+		return nil, nil, ErrClosed
+	default:
+	}
+
+	deadline := time.Now().Add(m.lockTimeout)
+	if err := m.acquireWriteSlot(ctx, deadline); err != nil {
+		return nil, nil, err
+	}
+
+	select {
+	case <-m.closing:
+		m.releaseWriteSlot()
+		return nil, nil, ErrClosed
+	default:
+	}
+
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		m.releaseWriteSlot()
+		return nil, nil, ErrClosed
+	}
+
+	ctx = context.WithValue(ctx, common.LockDeadlineKey{}, deadline)
+	release := func() {
+		m.mu.RUnlock()
+		m.releaseWriteSlot()
+	}
+	return ctx, release, nil
+}
+
+func (m *Migrator) acquireWriteSlot(ctx context.Context, deadline time.Time) error {
+	select {
+	case <-m.closing:
+		return ErrClosed
+	default:
+	}
 	select {
 	case <-m.writeMu:
 		return nil
 	default:
 	}
 
-	timer := time.NewTimer(m.lockTimeout)
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return fmt.Errorf("%w: timed out after %v waiting for database lock", ErrLockTimeout, m.lockTimeout)
+	}
+	timer := time.NewTimer(remaining)
 	defer timer.Stop()
 
 	select {
+	case <-m.closing:
+		return ErrClosed
 	case <-m.writeMu:
 		return nil
 	case <-ctx.Done():
@@ -170,16 +226,11 @@ func (m *Migrator) releaseWriteSlot() {
 // Under onTenantFailure=stop in granular SQL modes (tenant/migration) or MongoDB, a mid-run failure
 // returns both partial *CreateResults and a non-nil error without recording success metrics or webhooks.
 func (m *Migrator) Apply(ctx context.Context, opts ApplyOptions) (*CreateResults, error) {
-	ctx, err := m.begin(ctx)
+	ctx, release, err := m.beginWrite(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer m.mu.RUnlock()
-
-	if err := m.acquireWriteSlot(ctx); err != nil {
-		return nil, err
-	}
-	defer m.releaseWriteSlot()
+	defer release()
 
 	return m.coord.CreateVersion(ctx, opts.VersionName, opts.Action, opts.DryRun)
 }
@@ -189,16 +240,11 @@ func (m *Migrator) Apply(ctx context.Context, opts ApplyOptions) (*CreateResults
 // Under onTenantFailure=stop in granular SQL modes (tenant/migration) or MongoDB, a mid-run failure
 // returns both partial *CreateResults and a non-nil error without recording success metrics or webhooks.
 func (m *Migrator) CreateTenant(ctx context.Context, tenant string, opts ApplyOptions) (*CreateResults, error) {
-	ctx, err := m.begin(ctx)
+	ctx, release, err := m.beginWrite(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer m.mu.RUnlock()
-
-	if err := m.acquireWriteSlot(ctx); err != nil {
-		return nil, err
-	}
-	defer m.releaseWriteSlot()
+	defer release()
 
 	return m.coord.CreateTenant(ctx, opts.VersionName, opts.Action, opts.DryRun, tenant)
 }
@@ -339,6 +385,9 @@ func (m *Migrator) HealthCheck(ctx context.Context) HealthResponse {
 
 // Close releases underlying database connections and locks. It is idempotent.
 func (m *Migrator) Close() error {
+	m.closeOnce.Do(func() {
+		close(m.closing)
+	})
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
