@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"errors"
 
 	"github.com/lukaszbudnik/migrator/v5/pkg/migrator"
@@ -36,8 +35,6 @@ func classifyError(err error, signalErr func() error) (int, string) {
 		return ExitOK, ""
 	}
 	switch {
-	case errors.Is(err, context.Canceled) && signalErr != nil && signalErr() != nil:
-		return ExitInterrupted, ErrorCodeInterrupted
 	case errors.Is(err, migrator.ErrInvalidConfig),
 		errors.Is(err, migrator.ErrUnsupportedDriver),
 		errors.Is(err, migrator.ErrInvalidAction),

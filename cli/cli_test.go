@@ -464,11 +464,165 @@ func TestCLIHardeningEdgeCasesAndTextOutput(t *testing.T) {
 		cfg := &migrator.Config{LogLevel: "DEBUG"}
 		jsonCtx, jsonCancel := withCommandContext(context.Background(), cfg, "apply", outputFormatJSON, 0)
 		defer jsonCancel()
-		assert.Equal(t, "NONE", jsonCtx.Value(common.LogLevelKey{}))
+		assert.Equal(t, common.LogLevelNone, jsonCtx.Value(common.LogLevelKey{}))
 		assert.Equal(t, "", common.LogInfo(jsonCtx, "should be suppressed"))
 
 		textCtx, textCancel := withCommandContext(context.Background(), cfg, "apply", outputFormatText, 0)
 		defer textCancel()
 		assert.Equal(t, "DEBUG", textCtx.Value(common.LogLevelKey{}))
+	})
+
+	// 7. status --strict catches pending singleMigrations (even with 0 tenants) and scopes to --tenant
+	t.Run("status strict checks pending single migrations and scopes tenant", func(t *testing.T) {
+		// 0 tenants, 1 pending single migration -> must fail
+		svc := &fakeService{statusRes: migrator.StatusOverview{
+			TotalTenants: 0, UpToDateTenants: 0, OutOfDateTenants: 0, FailedTenants: 0,
+			TotalPendingMigrations: 1, ChecksumValid: true,
+		}}
+		var stdout, stderr bytes.Buffer
+		code := Run(context.Background(), []string{"status", "--strict", "-c", cfgPath, "--output", "json"}, &stdout, &stderr, Dependencies{
+			NewService: func(context.Context, *migrator.Config) (migrator.Service, error) { return svc, nil },
+		})
+		assert.Equal(t, ExitFailure, code)
+		assert.Equal(t, ErrorCodeStatusNotReady, decodeJSON(t, &stdout).ErrorCode)
+
+		// --tenant healthy passes even when another tenant has out-of-date status or checksum mismatch
+		stdout.Reset()
+		svc = &fakeService{statusRes: migrator.StatusOverview{
+			TotalTenants: 2, UpToDateTenants: 1, OutOfDateTenants: 1, ChecksumValid: false,
+			Tenants: []migrator.TenantStatus{{Tenant: "acme", AppliedCount: 1, PendingCount: 0, UpToDate: true, ChecksumMismatches: []string{}}},
+		}}
+		code = Run(context.Background(), []string{"status", "--tenant", "acme", "--strict", "-c", cfgPath, "--output", "json"}, &stdout, &stderr, Dependencies{
+			NewService: func(context.Context, *migrator.Config) (migrator.Service, error) { return svc, nil },
+		})
+		assert.Equal(t, ExitOK, code)
+		assert.True(t, decodeJSON(t, &stdout).OK)
+
+		// --tenant with its own checksum mismatch fails under --strict
+		stdout.Reset()
+		svc = &fakeService{statusRes: migrator.StatusOverview{
+			TotalTenants: 2, UpToDateTenants: 1, OutOfDateTenants: 1, ChecksumValid: false,
+			Tenants: []migrator.TenantStatus{{Tenant: "acme", AppliedCount: 1, PendingCount: 0, UpToDate: true, ChecksumMismatches: []string{"tenants/001.sql"}}},
+		}}
+		code = Run(context.Background(), []string{"status", "--tenant", "acme", "--strict", "-c", cfgPath, "--output", "json"}, &stdout, &stderr, Dependencies{
+			NewService: func(context.Context, *migrator.Config) (migrator.Service, error) { return svc, nil },
+		})
+		assert.Equal(t, ExitFailure, code)
+		assert.Equal(t, ErrorCodeStatusNotReady, decodeJSON(t, &stdout).ErrorCode)
+
+		// --tenant missing fails under --strict
+		stdout.Reset()
+		svc = &fakeService{statusRes: migrator.StatusOverview{TotalTenants: 1, UpToDateTenants: 1, ChecksumValid: true}}
+		code = Run(context.Background(), []string{"status", "--tenant", "ghost", "--strict", "-c", cfgPath, "--output", "json"}, &stdout, &stderr, Dependencies{
+			NewService: func(context.Context, *migrator.Config) (migrator.Service, error) { return svc, nil },
+		})
+		assert.Equal(t, ExitFailure, code)
+		assert.Equal(t, ErrorCodeStatusNotReady, decodeJSON(t, &stdout).ErrorCode)
+	})
+
+	// 8. Additional edge cases: --version extra arg, negative --timeout, invalid flag before config load,
+	//    huge termination log cap, --timeout deadline propagation, and ErrChecksumMismatch on apply.
+	t.Run("additional cli edge cases", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		assert.Equal(t, ExitUsageOrConfig, Run(context.Background(), []string{"--version", "apply", "--output", "json"}, &stdout, &stderr, Dependencies{}))
+
+		stdout.Reset()
+		code := Run(context.Background(), []string{"--timeout=-5s", "--output", "json"}, &stdout, &stderr, Dependencies{})
+		assert.Equal(t, ExitUsageOrConfig, code)
+		assert.Contains(t, decodeJSON(t, &stdout).Error, "non-negative")
+
+		// Invalid subcommand flag fails with usage error even when config file does not exist
+		stdout.Reset()
+		code = Run(context.Background(), []string{"apply", "--unknown-flag", "-c", "/nonexistent/cfg.yaml", "--output", "json"}, &stdout, &stderr, Dependencies{})
+		assert.Equal(t, ExitUsageOrConfig, code)
+		assert.Contains(t, decodeJSON(t, &stdout).Error, "unknown-flag")
+
+		// Huge versionName + HTML-significant chars stay valid JSON <= 4096 bytes without HTML escaping
+		termLog := filepath.Join(t.TempDir(), "term-log-big")
+		writeTerminationLog(termLog, &stderr, terminationSummary{
+			Command:     "apply",
+			OK:          false,
+			ExitCode:    ExitFailure,
+			VersionName: strings.Repeat("v", 5000),
+			Error:       "<bad> & " + strings.Repeat("é", 2500),
+		})
+		raw, err := os.ReadFile(termLog)
+		require.NoError(t, err)
+		assert.LessOrEqual(t, len(raw), maxTermLogBytes)
+		assert.NotContains(t, string(raw), `\u003c`)
+		var parsed terminationSummary
+		require.NoError(t, json.Unmarshal(raw, &parsed))
+		assert.True(t, strings.HasPrefix(parsed.Error, "<bad> & "))
+
+		// --timeout propagates a deadline onto ctx passed to NewService
+		var hasDeadline bool
+		svc := &fakeService{applyRes: &migrator.CreateResults{Summary: &migrator.Summary{Status: migrator.VersionStatusCompleted}}}
+		stdout.Reset()
+		code = Run(context.Background(), []string{"apply", "--version-name", "v1", "--timeout", "2s", "-c", cfgPath, "--output", "json"}, &stdout, &stderr, Dependencies{
+			NewService: func(ctx context.Context, _ *migrator.Config) (migrator.Service, error) {
+				_, hasDeadline = ctx.Deadline()
+				return svc, nil
+			},
+		})
+		assert.Equal(t, ExitOK, code)
+		assert.True(t, hasDeadline)
+
+		// ErrChecksumMismatch on apply exits 3
+		stdout.Reset()
+		svc = &fakeService{applyErr: migrator.ErrChecksumMismatch}
+		code = Run(context.Background(), []string{"apply", "--version-name", "v1", "-c", cfgPath, "--output", "json"}, &stdout, &stderr, Dependencies{
+			NewService: func(context.Context, *migrator.Config) (migrator.Service, error) { return svc, nil },
+		})
+		assert.Equal(t, ExitValidationFailed, code)
+		assert.Equal(t, ErrorCodeChecksumMismatch, decodeJSON(t, &stdout).ErrorCode)
+
+		// MIGRATOR_OUTPUT and MIGRATOR_TERMINATION_LOG env defaults
+		envTermLog := filepath.Join(t.TempDir(), "env-term-log")
+		t.Setenv("MIGRATOR_OUTPUT", "json")
+		t.Setenv("MIGRATOR_TERMINATION_LOG", envTermLog)
+		stdout.Reset()
+		svc = &fakeService{applyRes: &migrator.CreateResults{Summary: &migrator.Summary{VersionID: 7, Status: migrator.VersionStatusCompleted}}}
+		code = Run(context.Background(), []string{"apply", "--version-name", "env-out", "-c", cfgPath}, &stdout, &stderr, Dependencies{
+			NewService: func(context.Context, *migrator.Config) (migrator.Service, error) { return svc, nil },
+		})
+		assert.Equal(t, ExitOK, code)
+		assert.True(t, decodeJSON(t, &stdout).OK)
+		envRaw, err := os.ReadFile(envTermLog)
+		require.NoError(t, err)
+		var envTerm terminationSummary
+		require.NoError(t, json.Unmarshal(envRaw, &envTerm))
+		assert.Equal(t, "env-out", envTerm.VersionName)
+
+		// Missing config file, unknown subcommand, and missing --version-name exit 2
+		for _, args := range [][]string{
+			{"validate", "-c", "/nonexistent/cfg.yaml"},
+			{"bogus"},
+			{"apply", "-c", cfgPath},
+		} {
+			stdout.Reset()
+			code = Run(context.Background(), args, &stdout, &stderr, Dependencies{})
+			assert.Equal(t, ExitUsageOrConfig, code, "args=%v stdout=%s", args, stdout.String())
+			assert.Equal(t, ErrorCodeUsageOrConfig, decodeJSON(t, &stdout).ErrorCode)
+		}
+
+		// create-tenant without --version-name defaults to "create-tenant-<name>"
+		stdout.Reset()
+		svc = &fakeService{createRes: &migrator.CreateResults{Summary: &migrator.Summary{Status: migrator.VersionStatusCompleted}}}
+		code = Run(context.Background(), []string{"create-tenant", "acme", "-c", cfgPath}, &stdout, &stderr, Dependencies{
+			NewService: func(context.Context, *migrator.Config) (migrator.Service, error) { return svc, nil },
+		})
+		assert.Equal(t, ExitOK, code)
+		assert.Equal(t, "acme", svc.lastTenant)
+		assert.Equal(t, "create-tenant-acme", svc.lastOpts.VersionName)
+
+		// -- preserves end-of-options semantics for positional args starting with '-'
+		stdout.Reset()
+		svc = &fakeService{createRes: &migrator.CreateResults{Summary: &migrator.Summary{Status: migrator.VersionStatusCompleted}}}
+		code = Run(context.Background(), []string{"create-tenant", "-c", cfgPath, "--", "-dash-tenant"}, &stdout, &stderr, Dependencies{
+			NewService: func(context.Context, *migrator.Config) (migrator.Service, error) { return svc, nil },
+		})
+		assert.Equal(t, ExitOK, code)
+		assert.Equal(t, "-dash-tenant", svc.lastTenant)
+		assert.Equal(t, "create-tenant--dash-tenant", svc.lastOpts.VersionName)
 	})
 }

@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -32,6 +31,14 @@ type globalOptions struct {
 	output     string
 	timeout    time.Duration
 	termLog    string
+}
+
+type runner struct {
+	ctx    context.Context
+	stdout io.Writer
+	stderr io.Writer
+	opts   globalOptions
+	deps   Dependencies
 }
 
 func defaultGlobalOptions() globalOptions {
@@ -64,8 +71,8 @@ var knownSubcommands = map[string]bool{
 	"help":          true,
 }
 
-func isGlobalValueFlag(arg string) (string, bool) {
-	switch arg {
+func globalFlagKind(name string) (string, bool) {
+	switch name {
 	case "-configFile", "--configFile", "--config-file", "-c":
 		return "config", true
 	case "-output", "--output", "-o":
@@ -79,41 +86,8 @@ func isGlobalValueFlag(arg string) (string, bool) {
 	}
 }
 
-func parseGlobalInlineFlag(arg string, opts *globalOptions) bool {
-	for _, prefix := range []string{"-configFile=", "--configFile=", "--config-file=", "-c="} {
-		if strings.HasPrefix(arg, prefix) {
-			opts.configFile = strings.TrimPrefix(arg, prefix)
-			return true
-		}
-	}
-	for _, prefix := range []string{"-output=", "--output=", "-o="} {
-		if strings.HasPrefix(arg, prefix) {
-			opts.output = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, prefix)))
-			return true
-		}
-	}
-	for _, prefix := range []string{"-timeout=", "--timeout="} {
-		if strings.HasPrefix(arg, prefix) {
-			raw := strings.TrimPrefix(arg, prefix)
-			if d, err := time.ParseDuration(raw); err == nil {
-				opts.timeout = d
-			} else {
-				opts.timeout = -1 // sentinel to report invalid duration
-			}
-			return true
-		}
-	}
-	for _, prefix := range []string{"-termination-log=", "--termination-log="} {
-		if strings.HasPrefix(arg, prefix) {
-			opts.termLog = strings.TrimSpace(strings.TrimPrefix(arg, prefix))
-			return true
-		}
-	}
-	return false
-}
-
 // extractGlobalFlags strips global flags from anywhere in args (before subcommand,
-// after subcommand, or after positional args) while preserving subcommand arguments.
+// after subcommand, or after positional args) while preserving `--` and subcommand arguments.
 func extractGlobalFlags(args []string) (subcmd string, rest []string, opts globalOptions, helpReq bool, versionReq bool, err error) {
 	opts = defaultGlobalOptions()
 	var remaining []string
@@ -127,16 +101,21 @@ func extractGlobalFlags(args []string) (subcmd string, rest []string, opts globa
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
+			remaining = append(remaining, a)
 			remaining = append(remaining, args[i+1:]...)
 			break
 		}
-		if kind, ok := isGlobalValueFlag(a); ok {
-			if i+1 >= len(args) {
-				recordErr(fmt.Errorf("flag %s requires a value", a))
-				continue
+		name, inlineVal, hasEq := strings.Cut(a, "=")
+		if kind, ok := globalFlagKind(name); ok {
+			val := inlineVal
+			if !hasEq {
+				if i+1 >= len(args) {
+					recordErr(fmt.Errorf("flag %s requires a value", name))
+					continue
+				}
+				i++
+				val = args[i]
 			}
-			val := args[i+1]
-			i++
 			switch kind {
 			case "config":
 				opts.configFile = val
@@ -148,16 +127,13 @@ func extractGlobalFlags(args []string) (subcmd string, rest []string, opts globa
 					recordErr(fmt.Errorf("invalid --timeout %q: %w", val, parseErr))
 					continue
 				}
+				if d < 0 {
+					recordErr(fmt.Errorf("invalid --timeout %q: must be non-negative", val))
+					continue
+				}
 				opts.timeout = d
 			case "termination-log":
 				opts.termLog = strings.TrimSpace(val)
-			}
-			continue
-		}
-		if parseGlobalInlineFlag(a, &opts) {
-			if opts.timeout < 0 {
-				recordErr(fmt.Errorf("invalid --timeout value in %q", a))
-				opts.timeout = 0
 			}
 			continue
 		}
@@ -176,10 +152,6 @@ func extractGlobalFlags(args []string) (subcmd string, rest []string, opts globa
 		recordErr(fmt.Errorf("invalid --output %q: must be 'text' or 'json'", opts.output))
 		opts.output = outputFormatText
 	}
-	if opts.timeout < 0 {
-		recordErr(fmt.Errorf("invalid --timeout: must be non-negative"))
-		opts.timeout = 0
-	}
 	if firstErr != nil {
 		return "", nil, opts, false, false, firstErr
 	}
@@ -188,16 +160,19 @@ func extractGlobalFlags(args []string) (subcmd string, rest []string, opts globa
 		return "serve", nil, opts, helpReq, versionReq, nil
 	}
 
+	if versionReq {
+		return "version", remaining, opts, helpReq, true, nil
+	}
+
 	if knownSubcommands[remaining[0]] {
-		return remaining[0], remaining[1:], opts, helpReq, versionReq, nil
+		return remaining[0], remaining[1:], opts, helpReq, false, nil
 	}
 
-	// Preserve legacy behavior: unknown leading flags fail clearly as usage errors.
 	if strings.HasPrefix(remaining[0], "-") {
-		return "", nil, opts, helpReq, versionReq, fmt.Errorf("unknown flag %q", remaining[0])
+		return "", nil, opts, helpReq, false, fmt.Errorf("unknown flag %q", remaining[0])
 	}
 
-	return "", nil, opts, helpReq, versionReq, fmt.Errorf("unknown command %q (run 'migrator help' for usage)", remaining[0])
+	return "", nil, opts, helpReq, false, fmt.Errorf("unknown command %q (run 'migrator help' for usage)", remaining[0])
 }
 
 func usageText() string {
@@ -246,13 +221,28 @@ func newFlagSet(name string) (*flag.FlagSet, *bytes.Buffer) {
 	return fs, buf
 }
 
-// reorderFlagsBeforePositionals moves flag tokens before positional args so Go's
-// stdlib flag package accepts `create-tenant acme --version-name v1`.
-func reorderFlagsBeforePositionals(args []string, valueFlags map[string]bool) []string {
+type boolFlagger interface {
+	IsBoolFlag() bool
+}
+
+// parseFlagSetFlexible moves non-bool flags before positional arguments (deriving value
+// flags directly from fs.VisitAll) and preserves `--` end-of-options semantics.
+func parseFlagSetFlexible(fs *flag.FlagSet, args []string) error {
+	valueFlags := map[string]bool{}
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(boolFlagger); ok && bf.IsBoolFlag() {
+			return
+		}
+		valueFlags["-"+f.Name] = true
+		valueFlags["--"+f.Name] = true
+	})
+
 	var flagsPart, posPart []string
+	hasTerminator := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
+			hasTerminator = true
 			posPart = append(posPart, args[i+1:]...)
 			break
 		}
@@ -266,7 +256,11 @@ func reorderFlagsBeforePositionals(args []string, valueFlags map[string]bool) []
 		}
 		posPart = append(posPart, a)
 	}
-	return append(flagsPart, posPart...)
+	reordered := append(flagsPart, posPart...)
+	if hasTerminator {
+		reordered = append(append(flagsPart, "--"), posPart...)
+	}
+	return fs.Parse(reordered)
 }
 
 func parseMigrationType(raw string) (migrator.MigrationType, error) {
@@ -285,23 +279,12 @@ func parseMigrationType(raw string) (migrator.MigrationType, error) {
 	}
 }
 
-func emitSimpleError(stdout, stderr io.Writer, opts globalOptions, cmd string, exitCode int, errCode, msg string) int {
-	res := jsonResult{
-		OK:        false,
-		Command:   cmd,
-		ExitCode:  exitCode,
-		ErrorCode: errCode,
-		Error:     msg,
-	}
-	return emitResult(stdout, stderr, opts.output, opts.termLog, "", res, nil)
-}
-
-func withCommandContext(ctx context.Context, cfg *migrator.Config, cmd string, outputFormat string, timeout time.Duration) (context.Context, context.CancelFunc) {
+func withCommandContext(ctx context.Context, cfg *migrator.Config, cmd, outputFormat string, timeout time.Duration) (context.Context, context.CancelFunc) {
 	ctx = common.NormalizeContext(ctx)
 	logLevel := cfg.LogLevel
 	if outputFormat == outputFormatJSON {
 		// Suppress stderr log lines so merged log streams (e.g. kubectl logs | jq) stay pure JSON.
-		logLevel = "NONE"
+		logLevel = common.LogLevelNone
 	}
 	ctx = context.WithValue(ctx, common.LogLevelKey{}, logLevel)
 	ctx = context.WithValue(ctx, common.RequestIDKey{}, fmt.Sprintf("cli-%s-%d", cmd, time.Now().UnixNano()))
@@ -322,21 +305,19 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 	ctx = common.NormalizeContext(ctx)
 
 	subcmd, rest, opts, helpReq, versionReq, err := extractGlobalFlags(args)
+	r := &runner{ctx: ctx, stdout: stdout, stderr: stderr, opts: opts, deps: deps}
 	if err != nil {
-		if opts.output != outputFormatJSON {
-			opts.output = outputFormatText
-		}
-		return emitSimpleError(stdout, stderr, opts, "cli", ExitUsageOrConfig, ErrorCodeUsageOrConfig, err.Error())
+		return r.emitError("cli", ExitUsageOrConfig, ErrorCodeUsageOrConfig, err.Error())
 	}
 
 	if helpReq || subcmd == "help" {
-		fmt.Fprint(stdout, usageText())
+		fmt.Fprint(r.stdout, usageText())
 		return ExitOK
 	}
 
 	if versionReq || subcmd == "version" {
-		if !versionReq && len(rest) > 0 {
-			return emitSimpleError(stdout, stderr, opts, "version", ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", rest[0]))
+		if len(rest) > 0 {
+			return r.emitError("version", ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", rest[0]))
 		}
 		res := jsonResult{
 			OK:          true,
@@ -344,317 +325,102 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 			ExitCode:    ExitOK,
 			VersionInfo: deps.VersionInfo,
 		}
-		return emitResult(stdout, stderr, opts.output, opts.termLog, "", res, func(w io.Writer) {
+		return emitResult(r.stdout, r.stderr, r.opts.output, r.opts.termLog, "", res, func(w io.Writer) {
 			renderVersionText(w, deps.VersionInfo)
 		})
 	}
 
-	if subcmd == "serve" && len(rest) > 0 {
-		return emitSimpleError(stdout, stderr, opts, "serve", ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", rest[0]))
-	}
-	if (subcmd == "validate" || subcmd == "health") && len(rest) > 0 {
-		return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", rest[0]))
-	}
-
-	cfg, err := migrator.LoadConfigFile(opts.configFile)
-	if err != nil {
-		return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("error reading config file %q: %v", opts.configFile, err))
-	}
-
-	if subcmd == "serve" {
-		if deps.Serve == nil {
-			return emitSimpleError(stdout, stderr, opts, "serve", ExitFailure, ErrorCodeMigrationFailed, "serve handler is not configured")
-		}
-		if err := deps.Serve(ctx, deps.VersionInfo, cfg); err != nil {
-			code, errCode := classifyError(err, deps.SignalErr)
-			return emitSimpleError(stdout, stderr, opts, "serve", code, errCode, err.Error())
-		}
-		return ExitOK
-	}
-
-	cmdCtx, cancel := withCommandContext(ctx, cfg, subcmd, opts.output, opts.timeout)
-	defer cancel()
-
-	// Parse subcommand flags before opening any DB connections so invalid flags fail fast with exit 2.
 	switch subcmd {
+	case "serve":
+		if len(rest) > 0 {
+			return r.emitError("serve", ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", rest[0]))
+		}
+		return r.runServe()
 	case "apply", "sync", "repair":
-		fs, errBuf := newFlagSet(subcmd)
-		var versionName string
-		var dryRun bool
-		fs.StringVar(&versionName, "version-name", os.Getenv("MIGRATOR_VERSION_NAME"), "version name for audit trail")
-		fs.BoolVar(&dryRun, "dry-run", false, "run without committing changes")
-		reordered := reorderFlagsBeforePositionals(rest, map[string]bool{"-version-name": true, "--version-name": true})
-		if err := fs.Parse(reordered); err != nil {
-			return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, strings.TrimSpace(errBuf.String()))
-		}
-		if fs.NArg() > 0 {
-			return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
-		}
-		versionName = strings.TrimSpace(versionName)
-		if versionName == "" {
-			return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, "--version-name is required (or set MIGRATOR_VERSION_NAME)")
-		}
-		action := migrator.ActionApply
-		if subcmd == "sync" {
-			action = migrator.ActionSync
-		} else if subcmd == "repair" {
-			action = migrator.ActionRepair
-		}
-		return runWithService(cmdCtx, cfg, stdout, stderr, opts, subcmd, deps, func(svc migrator.Service) int {
-			results, runErr := svc.Apply(cmdCtx, migrator.ApplyOptions{
-				VersionName: versionName,
-				Action:      action,
-				DryRun:      dryRun,
-			})
-			return finishMutation(stdout, stderr, opts, subcmd, versionName, dryRun, results, runErr, deps.SignalErr)
-		})
-
+		return r.runApplyLike(subcmd, rest)
 	case "create-tenant":
-		fs, errBuf := newFlagSet(subcmd)
-		var tenantName, versionName string
-		var dryRun, syncMode bool
-		fs.StringVar(&tenantName, "tenant", "", "tenant name to create")
-		fs.StringVar(&versionName, "version-name", os.Getenv("MIGRATOR_VERSION_NAME"), "version name for audit trail")
-		fs.BoolVar(&dryRun, "dry-run", false, "run without committing changes")
-		fs.BoolVar(&syncMode, "sync", false, "mark tenant migrations applied without executing")
-		reordered := reorderFlagsBeforePositionals(rest, map[string]bool{
-			"-tenant": true, "--tenant": true,
-			"-version-name": true, "--version-name": true,
-		})
-		if err := fs.Parse(reordered); err != nil {
-			return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, strings.TrimSpace(errBuf.String()))
-		}
-		if fs.NArg() > 1 {
-			return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("expected at most 1 tenant argument, got %d", fs.NArg()))
-		}
-		if fs.NArg() == 1 {
-			pos := strings.TrimSpace(fs.Arg(0))
-			if tenantName != "" && tenantName != pos {
-				return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("conflicting tenant names: %q and %q", tenantName, pos))
-			}
-			tenantName = pos
-		}
-		tenantName = strings.TrimSpace(tenantName)
-		if tenantName == "" {
-			return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, "tenant name is required: migrator create-tenant <name>")
-		}
-		versionName = strings.TrimSpace(versionName)
-		if versionName == "" {
-			versionName = "create-tenant-" + tenantName
-		}
-		action := migrator.ActionApply
-		if syncMode {
-			action = migrator.ActionSync
-		}
-		return runWithService(cmdCtx, cfg, stdout, stderr, opts, subcmd, deps, func(svc migrator.Service) int {
-			results, runErr := svc.CreateTenant(cmdCtx, tenantName, migrator.ApplyOptions{
-				VersionName: versionName,
-				Action:      action,
-				DryRun:      dryRun,
-			})
-			return finishMutation(stdout, stderr, opts, subcmd, versionName, dryRun, results, runErr, deps.SignalErr)
-		})
-
+		return r.runCreateTenant(rest)
 	case "status":
-		fs, errBuf := newFlagSet(subcmd)
-		var tenantFilter string
-		var strict bool
-		fs.StringVar(&tenantFilter, "tenant", "", "optional tenant filter")
-		fs.BoolVar(&strict, "strict", false, "exit 1 if checksums are invalid or any tenant is out-of-date or failed")
-		reordered := reorderFlagsBeforePositionals(rest, map[string]bool{"-tenant": true, "--tenant": true})
-		if err := fs.Parse(reordered); err != nil {
-			return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, strings.TrimSpace(errBuf.String()))
-		}
-		if fs.NArg() > 0 {
-			return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
-		}
-		var tenantPtr *string
-		if strings.TrimSpace(tenantFilter) != "" {
-			t := strings.TrimSpace(tenantFilter)
-			tenantPtr = &t
-		}
-		return runWithService(cmdCtx, cfg, stdout, stderr, opts, subcmd, deps, func(svc migrator.Service) int {
-			st, runErr := svc.Status(cmdCtx, tenantPtr)
-			if runErr != nil {
-				code, errCode := classifyError(runErr, deps.SignalErr)
-				return emitSimpleError(stdout, stderr, opts, subcmd, code, errCode, runErr.Error())
-			}
-			if st.Tenants == nil {
-				st.Tenants = []migrator.TenantStatus{}
-			}
-			res := jsonResult{
-				OK:       true,
-				Command:  subcmd,
-				ExitCode: ExitOK,
-				Status:   &st,
-			}
-			if strict && (!st.ChecksumValid || st.OutOfDateTenants > 0 || st.FailedTenants > 0) {
-				res.OK = false
-				res.ExitCode = ExitFailure
-				res.ErrorCode = ErrorCodeStatusNotReady
-				res.Error = fmt.Sprintf("status --strict check failed: outOfDateTenants=%d failedTenants=%d checksumValid=%v", st.OutOfDateTenants, st.FailedTenants, st.ChecksumValid)
-			}
-			return emitResult(stdout, stderr, opts.output, opts.termLog, "", res, func(w io.Writer) {
-				renderStatusText(w, st)
-			})
-		})
-
+		return r.runStatus(rest)
 	case "pending":
-		fs, errBuf := newFlagSet(subcmd)
-		var tenantFilter, sourceDir, migTypeRaw string
-		fs.StringVar(&tenantFilter, "tenant", "", "optional tenant filter")
-		fs.StringVar(&sourceDir, "source-dir", "", "optional source directory filter")
-		fs.StringVar(&migTypeRaw, "type", "", "optional migration type filter")
-		reordered := reorderFlagsBeforePositionals(rest, map[string]bool{
-			"-tenant": true, "--tenant": true,
-			"-source-dir": true, "--source-dir": true,
-			"-type": true, "--type": true,
-		})
-		if err := fs.Parse(reordered); err != nil {
-			return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, strings.TrimSpace(errBuf.String()))
-		}
-		if fs.NArg() > 0 {
-			return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
-		}
-		var filters migrator.PendingMigrationFilters
-		hasFilter := false
-		if t := strings.TrimSpace(tenantFilter); t != "" {
-			filters.Tenant = &t
-			hasFilter = true
-		}
-		if d := strings.TrimSpace(sourceDir); d != "" {
-			filters.SourceDir = &d
-			hasFilter = true
-		}
-		if strings.TrimSpace(migTypeRaw) != "" {
-			mt, mtErr := parseMigrationType(migTypeRaw)
-			if mtErr != nil {
-				return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, mtErr.Error())
-			}
-			filters.MigrationType = &mt
-			hasFilter = true
-		}
-		var filterPtr *migrator.PendingMigrationFilters
-		if hasFilter {
-			filterPtr = &filters
-		}
-		return runWithService(cmdCtx, cfg, stdout, stderr, opts, subcmd, deps, func(svc migrator.Service) int {
-			pending, runErr := svc.Pending(cmdCtx, filterPtr)
-			if runErr != nil {
-				code, errCode := classifyError(runErr, deps.SignalErr)
-				return emitSimpleError(stdout, stderr, opts, subcmd, code, errCode, runErr.Error())
-			}
-			if pending == nil {
-				pending = []migrator.PendingMigration{}
-			}
-			res := jsonResult{
-				OK:       true,
-				Command:  subcmd,
-				ExitCode: ExitOK,
-				Pending:  &pending,
-			}
-			return emitResult(stdout, stderr, opts.output, opts.termLog, "", res, func(w io.Writer) {
-				renderPendingText(w, pending)
-			})
-		})
-
+		return r.runPending(rest)
 	case "validate":
-		return runWithService(cmdCtx, cfg, stdout, stderr, opts, subcmd, deps, func(svc migrator.Service) int {
-			val, runErr := svc.Validate(cmdCtx)
-			if runErr != nil {
-				code, errCode := classifyError(runErr, deps.SignalErr)
-				return emitSimpleError(stdout, stderr, opts, subcmd, code, errCode, runErr.Error())
-			}
-			if val.OffendingMigrations == nil {
-				val.OffendingMigrations = []migrator.Migration{}
-			}
-			res := jsonResult{
-				OK:         val.Valid,
-				Command:    subcmd,
-				ExitCode:   ExitOK,
-				Validation: &val,
-			}
-			if !val.Valid {
-				res.ExitCode = ExitValidationFailed
-				res.ErrorCode = ErrorCodeChecksumMismatch
-				res.Error = fmt.Sprintf("checksum validation failed for %d migration(s)", len(val.OffendingMigrations))
-			}
-			return emitResult(stdout, stderr, opts.output, opts.termLog, "", res, func(w io.Writer) {
-				renderValidateText(w, val)
-			})
-		})
-
+		if len(rest) > 0 {
+			return r.emitError("validate", ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", rest[0]))
+		}
+		return r.runValidate()
 	case "health":
-		return runWithService(cmdCtx, cfg, stdout, stderr, opts, subcmd, deps, func(svc migrator.Service) int {
-			h := svc.HealthCheck(cmdCtx)
-			if h.Checks == nil {
-				h.Checks = []migrator.HealthChecks{}
-			}
-			ok := h.Status == migrator.HealthStatusUp
-			res := jsonResult{
-				OK:       ok,
-				Command:  subcmd,
-				ExitCode: ExitOK,
-				Health:   &h,
-			}
-			if !ok {
-				if deps.SignalErr != nil && deps.SignalErr() != nil {
-					res.ExitCode = ExitInterrupted
-					res.ErrorCode = ErrorCodeInterrupted
-					res.Error = deps.SignalErr().Error()
-				} else {
-					res.ExitCode = ExitFailure
-					res.ErrorCode = ErrorCodeHealthDown
-					res.Error = fmt.Sprintf("health check reported %s", h.Status)
-				}
-			}
-			return emitResult(stdout, stderr, opts.output, opts.termLog, "", res, func(w io.Writer) {
-				renderHealthText(w, h)
-			})
-		})
-
+		if len(rest) > 0 {
+			return r.emitError("health", ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", rest[0]))
+		}
+		return r.runHealth()
 	default:
-		return emitSimpleError(stdout, stderr, opts, subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unknown command %q", subcmd))
+		return r.emitError(subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unknown command %q", subcmd))
 	}
 }
 
-func runWithService(
-	ctx context.Context,
-	cfg *migrator.Config,
-	stdout, stderr io.Writer,
-	opts globalOptions,
-	subcmd string,
-	deps Dependencies,
-	fn func(migrator.Service) int,
-) int {
-	newSvc := deps.NewService
+func (r *runner) emitError(cmd string, exitCode int, errCode, msg string) int {
+	return emitResult(r.stdout, r.stderr, r.opts.output, r.opts.termLog, "", jsonResult{
+		OK:        false,
+		Command:   cmd,
+		ExitCode:  exitCode,
+		ErrorCode: errCode,
+		Error:     msg,
+	}, nil)
+}
+
+func (r *runner) loadConfig(subcmd string) (*migrator.Config, bool) {
+	cfg, err := migrator.LoadConfigFile(r.opts.configFile)
+	if err != nil {
+		r.emitError(subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("error reading config file %q: %v", r.opts.configFile, err))
+		return nil, false
+	}
+	return cfg, true
+}
+
+func (r *runner) runServe() int {
+	cfg, ok := r.loadConfig("serve")
+	if !ok {
+		return ExitUsageOrConfig
+	}
+	if r.deps.Serve == nil {
+		return r.emitError("serve", ExitFailure, ErrorCodeMigrationFailed, "serve handler is not configured")
+	}
+	if err := r.deps.Serve(r.ctx, r.deps.VersionInfo, cfg); err != nil {
+		code, errCode := classifyError(err, r.deps.SignalErr)
+		return r.emitError("serve", code, errCode, err.Error())
+	}
+	return ExitOK
+}
+
+func (r *runner) withService(subcmd string, fn func(context.Context, migrator.Service) int) int {
+	cfg, ok := r.loadConfig(subcmd)
+	if !ok {
+		return ExitUsageOrConfig
+	}
+	cmdCtx, cancel := withCommandContext(r.ctx, cfg, subcmd, r.opts.output, r.opts.timeout)
+	defer cancel()
+
+	newSvc := r.deps.NewService
 	if newSvc == nil {
 		newSvc = func(c context.Context, cf *migrator.Config) (migrator.Service, error) {
 			return migrator.New(c, cf)
 		}
 	}
-	svc, err := newSvc(ctx, cfg)
+	svc, err := newSvc(cmdCtx, cfg)
 	if err != nil {
-		code, errCode := classifyError(err, deps.SignalErr)
-		return emitSimpleError(stdout, stderr, opts, subcmd, code, errCode, err.Error())
+		code, errCode := classifyError(err, r.deps.SignalErr)
+		return r.emitError(subcmd, code, errCode, err.Error())
 	}
 	defer func() {
 		if closeErr := svc.Close(); closeErr != nil {
-			fmt.Fprintf(stderr, "WARN: error closing migrator service: %v\n", closeErr)
+			fmt.Fprintf(r.stderr, "WARN: error closing migrator service: %v\n", closeErr)
 		}
 	}()
-	return fn(svc)
+	return fn(cmdCtx, svc)
 }
 
-func finishMutation(
-	stdout, stderr io.Writer,
-	opts globalOptions,
-	subcmd, versionName string,
-	dryRun bool,
-	results *migrator.CreateResults,
-	runErr error,
-	signalErr func() error,
-) int {
+func (r *runner) finishMutation(subcmd, versionName string, dryRun bool, results *migrator.CreateResults, runErr error) int {
 	res := jsonResult{
 		OK:       true,
 		Command:  subcmd,
@@ -666,10 +432,7 @@ func finishMutation(
 	}
 
 	if runErr != nil {
-		code, errCode := classifyError(runErr, signalErr)
-		if errors.Is(runErr, context.Canceled) && signalErr != nil && signalErr() != nil {
-			code, errCode = ExitInterrupted, ErrorCodeInterrupted
-		}
+		code, errCode := classifyError(runErr, r.deps.SignalErr)
 		res.OK = false
 		res.ExitCode = code
 		res.ErrorCode = errCode
@@ -682,7 +445,259 @@ func finishMutation(
 			subcmd, results.Summary.Status, results.Summary.FailedTenants, results.Summary.FailedMigrations)
 	}
 
-	return emitResult(stdout, stderr, opts.output, opts.termLog, versionName, res, func(w io.Writer) {
+	return emitResult(r.stdout, r.stderr, r.opts.output, r.opts.termLog, versionName, res, func(w io.Writer) {
 		renderApplyText(w, subcmd, versionName, dryRun, results)
+	})
+}
+
+func (r *runner) runApplyLike(subcmd string, rest []string) int {
+	fs, errBuf := newFlagSet(subcmd)
+	var versionName string
+	var dryRun bool
+	fs.StringVar(&versionName, "version-name", os.Getenv("MIGRATOR_VERSION_NAME"), "version name for audit trail")
+	fs.BoolVar(&dryRun, "dry-run", false, "run without committing changes")
+	if err := parseFlagSetFlexible(fs, rest); err != nil {
+		return r.emitError(subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, strings.TrimSpace(errBuf.String()))
+	}
+	if fs.NArg() > 0 {
+		return r.emitError(subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
+	}
+	versionName = strings.TrimSpace(versionName)
+	if versionName == "" {
+		return r.emitError(subcmd, ExitUsageOrConfig, ErrorCodeUsageOrConfig, "--version-name is required (or set MIGRATOR_VERSION_NAME)")
+	}
+	action := migrator.ActionApply
+	if subcmd == "sync" {
+		action = migrator.ActionSync
+	} else if subcmd == "repair" {
+		action = migrator.ActionRepair
+	}
+	return r.withService(subcmd, func(ctx context.Context, svc migrator.Service) int {
+		results, runErr := svc.Apply(ctx, migrator.ApplyOptions{
+			VersionName: versionName,
+			Action:      action,
+			DryRun:      dryRun,
+		})
+		return r.finishMutation(subcmd, versionName, dryRun, results, runErr)
+	})
+}
+
+func (r *runner) runCreateTenant(rest []string) int {
+	fs, errBuf := newFlagSet("create-tenant")
+	var tenantName, versionName string
+	var dryRun, syncMode bool
+	fs.StringVar(&tenantName, "tenant", "", "tenant name to create")
+	fs.StringVar(&versionName, "version-name", os.Getenv("MIGRATOR_VERSION_NAME"), "version name for audit trail")
+	fs.BoolVar(&dryRun, "dry-run", false, "run without committing changes")
+	fs.BoolVar(&syncMode, "sync", false, "mark tenant migrations applied without executing")
+	if err := parseFlagSetFlexible(fs, rest); err != nil {
+		return r.emitError("create-tenant", ExitUsageOrConfig, ErrorCodeUsageOrConfig, strings.TrimSpace(errBuf.String()))
+	}
+	if fs.NArg() > 1 {
+		return r.emitError("create-tenant", ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("expected at most 1 tenant argument, got %d", fs.NArg()))
+	}
+	if fs.NArg() == 1 {
+		pos := strings.TrimSpace(fs.Arg(0))
+		if tenantName != "" && tenantName != pos {
+			return r.emitError("create-tenant", ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("conflicting tenant names: %q and %q", tenantName, pos))
+		}
+		tenantName = pos
+	}
+	tenantName = strings.TrimSpace(tenantName)
+	if tenantName == "" {
+		return r.emitError("create-tenant", ExitUsageOrConfig, ErrorCodeUsageOrConfig, "tenant name is required: migrator create-tenant <name>")
+	}
+	versionName = strings.TrimSpace(versionName)
+	if versionName == "" {
+		versionName = "create-tenant-" + tenantName
+	}
+	action := migrator.ActionApply
+	if syncMode {
+		action = migrator.ActionSync
+	}
+	return r.withService("create-tenant", func(ctx context.Context, svc migrator.Service) int {
+		results, runErr := svc.CreateTenant(ctx, tenantName, migrator.ApplyOptions{
+			VersionName: versionName,
+			Action:      action,
+			DryRun:      dryRun,
+		})
+		return r.finishMutation("create-tenant", versionName, dryRun, results, runErr)
+	})
+}
+
+func checkStrictStatus(st migrator.StatusOverview, tenantFilter *string) string {
+	if tenantFilter != nil {
+		for _, t := range st.Tenants {
+			if t.Tenant == *tenantFilter {
+				if !t.UpToDate || t.PendingCount > 0 || len(t.ChecksumMismatches) > 0 || t.LastFailure != nil {
+					return fmt.Sprintf("status --strict check failed for tenant %q: upToDate=%v pendingCount=%d checksumMismatches=%d hasFailure=%v",
+						t.Tenant, t.UpToDate, t.PendingCount, len(t.ChecksumMismatches), t.LastFailure != nil)
+				}
+				return ""
+			}
+		}
+		return fmt.Sprintf("status --strict check failed: tenant %q not found", *tenantFilter)
+	}
+	if !st.ChecksumValid || st.OutOfDateTenants > 0 || st.FailedTenants > 0 || st.TotalPendingMigrations > 0 {
+		return fmt.Sprintf("status --strict check failed: checksumValid=%v outOfDateTenants=%d failedTenants=%d totalPendingMigrations=%d",
+			st.ChecksumValid, st.OutOfDateTenants, st.FailedTenants, st.TotalPendingMigrations)
+	}
+	return ""
+}
+
+func (r *runner) runStatus(rest []string) int {
+	fs, errBuf := newFlagSet("status")
+	var tenantFilter string
+	var strict bool
+	fs.StringVar(&tenantFilter, "tenant", "", "optional tenant filter")
+	fs.BoolVar(&strict, "strict", false, "exit 1 if checksums are invalid or any migration is pending/failed")
+	if err := parseFlagSetFlexible(fs, rest); err != nil {
+		return r.emitError("status", ExitUsageOrConfig, ErrorCodeUsageOrConfig, strings.TrimSpace(errBuf.String()))
+	}
+	if fs.NArg() > 0 {
+		return r.emitError("status", ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
+	}
+	var tenantPtr *string
+	if t := strings.TrimSpace(tenantFilter); t != "" {
+		tenantPtr = &t
+	}
+	return r.withService("status", func(ctx context.Context, svc migrator.Service) int {
+		st, runErr := svc.Status(ctx, tenantPtr)
+		if runErr != nil {
+			code, errCode := classifyError(runErr, r.deps.SignalErr)
+			return r.emitError("status", code, errCode, runErr.Error())
+		}
+		if st.Tenants == nil {
+			st.Tenants = []migrator.TenantStatus{}
+		}
+		res := jsonResult{
+			OK:       true,
+			Command:  "status",
+			ExitCode: ExitOK,
+			Status:   &st,
+		}
+		if strict {
+			if msg := checkStrictStatus(st, tenantPtr); msg != "" {
+				res.OK = false
+				res.ExitCode = ExitFailure
+				res.ErrorCode = ErrorCodeStatusNotReady
+				res.Error = msg
+			}
+		}
+		return emitResult(r.stdout, r.stderr, r.opts.output, r.opts.termLog, "", res, func(w io.Writer) {
+			renderStatusText(w, st)
+		})
+	})
+}
+
+func (r *runner) runPending(rest []string) int {
+	fs, errBuf := newFlagSet("pending")
+	var tenantFilter, sourceDir, migTypeRaw string
+	fs.StringVar(&tenantFilter, "tenant", "", "optional tenant filter")
+	fs.StringVar(&sourceDir, "source-dir", "", "optional source directory filter")
+	fs.StringVar(&migTypeRaw, "type", "", "optional migration type filter")
+	if err := parseFlagSetFlexible(fs, rest); err != nil {
+		return r.emitError("pending", ExitUsageOrConfig, ErrorCodeUsageOrConfig, strings.TrimSpace(errBuf.String()))
+	}
+	if fs.NArg() > 0 {
+		return r.emitError("pending", ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
+	}
+	var filters migrator.PendingMigrationFilters
+	hasFilter := false
+	if t := strings.TrimSpace(tenantFilter); t != "" {
+		filters.Tenant = &t
+		hasFilter = true
+	}
+	if d := strings.TrimSpace(sourceDir); d != "" {
+		filters.SourceDir = &d
+		hasFilter = true
+	}
+	if strings.TrimSpace(migTypeRaw) != "" {
+		mt, mtErr := parseMigrationType(migTypeRaw)
+		if mtErr != nil {
+			return r.emitError("pending", ExitUsageOrConfig, ErrorCodeUsageOrConfig, mtErr.Error())
+		}
+		filters.MigrationType = &mt
+		hasFilter = true
+	}
+	var filterPtr *migrator.PendingMigrationFilters
+	if hasFilter {
+		filterPtr = &filters
+	}
+	return r.withService("pending", func(ctx context.Context, svc migrator.Service) int {
+		pending, runErr := svc.Pending(ctx, filterPtr)
+		if runErr != nil {
+			code, errCode := classifyError(runErr, r.deps.SignalErr)
+			return r.emitError("pending", code, errCode, runErr.Error())
+		}
+		if pending == nil {
+			pending = []migrator.PendingMigration{}
+		}
+		res := jsonResult{
+			OK:       true,
+			Command:  "pending",
+			ExitCode: ExitOK,
+			Pending:  &pending,
+		}
+		return emitResult(r.stdout, r.stderr, r.opts.output, r.opts.termLog, "", res, func(w io.Writer) {
+			renderPendingText(w, pending)
+		})
+	})
+}
+
+func (r *runner) runValidate() int {
+	return r.withService("validate", func(ctx context.Context, svc migrator.Service) int {
+		val, runErr := svc.Validate(ctx)
+		if runErr != nil {
+			code, errCode := classifyError(runErr, r.deps.SignalErr)
+			return r.emitError("validate", code, errCode, runErr.Error())
+		}
+		if val.OffendingMigrations == nil {
+			val.OffendingMigrations = []migrator.Migration{}
+		}
+		res := jsonResult{
+			OK:         val.Valid,
+			Command:    "validate",
+			ExitCode:   ExitOK,
+			Validation: &val,
+		}
+		if !val.Valid {
+			res.ExitCode = ExitValidationFailed
+			res.ErrorCode = ErrorCodeChecksumMismatch
+			res.Error = fmt.Sprintf("checksum validation failed for %d migration(s)", len(val.OffendingMigrations))
+		}
+		return emitResult(r.stdout, r.stderr, r.opts.output, r.opts.termLog, "", res, func(w io.Writer) {
+			renderValidateText(w, val)
+		})
+	})
+}
+
+func (r *runner) runHealth() int {
+	return r.withService("health", func(ctx context.Context, svc migrator.Service) int {
+		h := svc.HealthCheck(ctx)
+		if h.Checks == nil {
+			h.Checks = []migrator.HealthChecks{}
+		}
+		ok := h.Status == migrator.HealthStatusUp
+		res := jsonResult{
+			OK:       ok,
+			Command:  "health",
+			ExitCode: ExitOK,
+			Health:   &h,
+		}
+		if !ok {
+			if r.deps.SignalErr != nil && r.deps.SignalErr() != nil {
+				res.ExitCode = ExitInterrupted
+				res.ErrorCode = ErrorCodeInterrupted
+				res.Error = r.deps.SignalErr().Error()
+			} else {
+				res.ExitCode = ExitFailure
+				res.ErrorCode = ErrorCodeHealthDown
+				res.Error = fmt.Sprintf("health check reported %s", h.Status)
+			}
+		}
+		return emitResult(r.stdout, r.stderr, r.opts.output, r.opts.termLog, "", res, func(w io.Writer) {
+			renderHealthText(w, h)
+		})
 	})
 }

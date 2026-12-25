@@ -42,3 +42,10 @@ spec:
         - name: migrations
           configMap:
             name: "{{ .Values.migrator.migrationsConfigMapName }}"
+            # Map ConfigMap keys into source subdirectories (matching singleMigrations/tenantMigrations in migrator.yaml),
+            # e.g.:
+            # items:
+            #   - key: ref_settings.sql
+            #     path: ref/202601010001_create_settings.sql
+            #   - key: tenant_items.sql
+            #     path: tenants/202601010002_create_items.sql

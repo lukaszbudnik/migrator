@@ -93,4 +93,11 @@ func TestShouldLogMessage(t *testing.T) {
 	assert.False(t, shouldLogMessage(panicLevel, infoLevel))
 	assert.False(t, shouldLogMessage(panicLevel, errorLevel))
 	assert.True(t, shouldLogMessage(panicLevel, panicLevel))
+
+	// NONE logLevel suppresses all levels
+	assert.False(t, shouldLogMessage(LogLevelNone, debugLevel))
+	assert.False(t, shouldLogMessage(LogLevelNone, infoLevel))
+	assert.False(t, shouldLogMessage(LogLevelNone, warnLevel))
+	assert.False(t, shouldLogMessage(LogLevelNone, errorLevel))
+	assert.False(t, shouldLogMessage(LogLevelNone, panicLevel))
 }

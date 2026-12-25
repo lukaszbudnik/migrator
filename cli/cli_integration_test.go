@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/lukaszbudnik/migrator/v5/cli"
+	"github.com/lukaszbudnik/migrator/v5/config"
+	"github.com/lukaszbudnik/migrator/v5/db"
 	"github.com/lukaszbudnik/migrator/v5/pkg/migrator"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -75,8 +77,9 @@ func TestCLIAllFourDatabasesIntegration(t *testing.T) {
 				var stdout, stderr bytes.Buffer
 				fullArgs := append([]string{"-c", cfgFile, "--output", "json", "--termination-log", termLog}, args...)
 				code := cli.Run(ctx, fullArgs, &stdout, &stderr, cli.Dependencies{})
+				assert.Empty(t, stderr.String(), "stderr must remain empty under --output json for %v", args)
 				var parsed map[string]any
-				require.NoError(t, json.Unmarshal(stdout.Bytes(), &parsed), "stdout not valid JSON for %v: %q (stderr: %q)", args, stdout.String(), stderr.String())
+				require.NoError(t, json.Unmarshal(stdout.Bytes(), &parsed), "stdout not valid JSON for %v: %q", args, stdout.String())
 				return code, parsed
 			}
 
@@ -85,43 +88,121 @@ func TestCLIAllFourDatabasesIntegration(t *testing.T) {
 			assert.Equal(t, cli.ExitOK, code, "health output: %v", out)
 			assert.Equal(t, true, out["ok"])
 
-			// 2. pending before apply
+			// 2. status --strict fails before migrations are applied (pending single migration, 0 tenants)
+			code, out = runJSON("status", "--strict")
+			assert.Equal(t, cli.ExitFailure, code, "status --strict must fail when singleMigrations are pending: %v", out)
+			assert.Equal(t, cli.ErrorCodeStatusNotReady, out["errorCode"])
+
+			// 3. pending before apply reports the unapplied single migration
 			code, out = runJSON("pending")
 			assert.Equal(t, cli.ExitOK, code, "pending output: %v", out)
 			assert.Equal(t, true, out["ok"])
+			pendingList, ok := out["pending"].([]any)
+			require.True(t, ok)
+			assert.Len(t, pendingList, 1)
 
-			// 3. apply --dry-run
+			// 4. apply --dry-run must report planned work without persisting it
 			code, out = runJSON("apply", "--version-name", fmt.Sprintf("cli-dry-%d", ts), "--dry-run")
 			assert.Equal(t, cli.ExitOK, code, "apply --dry-run output: %v", out)
 			assert.Equal(t, true, out["ok"])
+			code, out = runJSON("pending")
+			assert.Equal(t, cli.ExitOK, code)
+			assert.Len(t, out["pending"], 1, "dry-run must not apply pending migrations")
 
-			// 4. create-tenant (provisions tenant + applies tenant migration)
+			// 5. create-tenant (provisions tenant + applies tenant migration)
 			code, out = runJSON("create-tenant", tenant, "--version-name", fmt.Sprintf("cli-tenant-%d", ts))
 			assert.Equal(t, cli.ExitOK, code, "create-tenant output: %v", out)
 			assert.Equal(t, true, out["ok"])
+			ctSummary, ok := out["summary"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, float64(1), ctSummary["migrationsGrandTotal"])
 
-			// 5. apply (applies single migration)
+			// 6. apply (applies single migration)
 			code, out = runJSON("apply", "--version-name", fmt.Sprintf("cli-apply-%d", ts))
 			assert.Equal(t, cli.ExitOK, code, "apply output: %v", out)
 			assert.Equal(t, true, out["ok"])
+			applySummary, ok := out["summary"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, float64(1), applySummary["migrationsGrandTotal"])
 
 			rawTerm, err := os.ReadFile(termLog)
 			require.NoError(t, err)
-			assert.Less(t, len(rawTerm), 4096)
+			assert.LessOrEqual(t, len(rawTerm), 4096)
+			var termMap map[string]any
+			require.NoError(t, json.Unmarshal(rawTerm, &termMap))
+			assert.Equal(t, true, termMap["ok"])
+			assert.Equal(t, float64(0), termMap["exitCode"])
+			assert.Equal(t, float64(1), termMap["migrationsApplied"])
 
-			// 6. status --strict (clean, up-to-date)
-			code, out = runJSON("status", "--tenant", tenant, "--strict")
-			assert.Equal(t, cli.ExitOK, code, "status output: %v", out)
+			// 7. status --strict (clean, up-to-date) both fleet-wide and tenant-scoped
+			code, out = runJSON("status", "--strict")
+			assert.Equal(t, cli.ExitOK, code, "fleet status output: %v", out)
 			assert.Equal(t, true, out["ok"])
 
-			// 7. tamper applied file -> validate returns exit 3
+			code, out = runJSON("status", "--tenant", tenant, "--strict")
+			assert.Equal(t, cli.ExitOK, code, "tenant status output: %v", out)
+			assert.Equal(t, true, out["ok"])
+
+			// 7b. pending single migration in a multi-tenant setup fails status --strict until synced
+			var syncPath, syncContents string
+			if database == "mongodb" {
+				syncPath = filepath.Join(publicDir, fmt.Sprintf("%d_sync.js", ts+1))
+				syncContents = fmt.Sprintf("db.cli_sync_%d.insertOne({k: 1})", ts)
+			} else {
+				syncPath = filepath.Join(publicDir, fmt.Sprintf("%d_sync.sql", ts+1))
+				syncContents = fmt.Sprintf("create table cli_sync_%d (id int)", ts)
+			}
+			require.NoError(t, os.WriteFile(syncPath, []byte(syncContents), 0644))
+
+			code, out = runJSON("status", "--strict")
+			assert.Equal(t, cli.ExitFailure, code, "status --strict must fail when singleMigration is pending even if tenants are up-to-date: %v", out)
+			assert.Equal(t, cli.ErrorCodeStatusNotReady, out["errorCode"])
+
+			code, out = runJSON("sync", "--version-name", fmt.Sprintf("cli-sync-%d", ts))
+			assert.Equal(t, cli.ExitOK, code, "sync output: %v", out)
+			assert.Equal(t, true, out["ok"])
+			syncSummary, ok := out["summary"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, float64(1), syncSummary["migrationsGrandTotal"])
+
+			code, out = runJSON("status", "--strict")
+			assert.Equal(t, cli.ExitOK, code, "status --strict after sync output: %v", out)
+			assert.Equal(t, true, out["ok"])
+
+			// 7c. real lock contention returns exit code 4 (lock_conflict)
+			func() {
+				lockCfg := cfg
+				lockCfg.LockTimeout = "150ms"
+				lockYAML, err := yaml.Marshal(&lockCfg)
+				require.NoError(t, err)
+				lockCfgFile := filepath.Join(dir, "migrator-lock.yaml")
+				require.NoError(t, os.WriteFile(lockCfgFile, lockYAML, 0644))
+
+				rawLockCfg, err := config.FromFile(lockCfgFile)
+				require.NoError(t, err)
+				holder, err := db.New(ctx, rawLockCfg)
+				require.NoError(t, err)
+				defer holder.Dispose()
+				require.NoError(t, holder.AcquireLock(ctx))
+				defer func() { _ = holder.ReleaseLock(ctx) }()
+
+				var stdout, stderr bytes.Buffer
+				code := cli.Run(ctx, []string{"-c", lockCfgFile, "--output", "json", "apply", "--version-name", fmt.Sprintf("cli-locked-%d", ts)}, &stdout, &stderr, cli.Dependencies{})
+				assert.Equal(t, cli.ExitLockError, code, "expected lock error stdout=%q stderr=%q", stdout.String(), stderr.String())
+				assert.Empty(t, stderr.String(), "stderr must remain empty under --output json during lock conflict")
+				var parsed map[string]any
+				require.NoError(t, json.Unmarshal(stdout.Bytes(), &parsed), "stdout not valid JSON: %q", stdout.String())
+				assert.Equal(t, cli.ErrorCodeLockConflict, parsed["errorCode"])
+			}()
+
+			// 8. tamper applied file -> validate returns exit 3
 			require.NoError(t, os.WriteFile(singlePath, []byte(editedSingleContents), 0644))
 			code, out = runJSON("validate")
 			assert.Equal(t, cli.ExitValidationFailed, code, "validate output: %v", out)
 			assert.Equal(t, false, out["ok"])
 			assert.Equal(t, cli.ErrorCodeChecksumMismatch, out["errorCode"])
 
-			// 8. repair -> validate returns exit 0
+			// 9. repair -> validate returns exit 0
 			code, out = runJSON("repair", "--version-name", fmt.Sprintf("cli-repair-%d", ts))
 			assert.Equal(t, cli.ExitOK, code, "repair output: %v", out)
 			assert.Equal(t, true, out["ok"])

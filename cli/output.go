@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,9 +15,11 @@ import (
 )
 
 const (
-	outputFormatText = "text"
-	outputFormatJSON = "json"
-	maxTermErrLen    = 1024
+	outputFormatText  = "text"
+	outputFormatJSON  = "json"
+	maxTermLogBytes   = 4096
+	maxTermErrLen     = 1024
+	maxTermVersionLen = 256
 )
 
 type jsonResult struct {
@@ -69,6 +72,16 @@ func writeJSON(w io.Writer, res jsonResult) {
 	_ = enc.Encode(res)
 }
 
+func encodeJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func writeTerminationLog(path string, stderr io.Writer, term terminationSummary) {
 	if strings.TrimSpace(path) == "" {
 		return
@@ -76,12 +89,27 @@ func writeTerminationLog(path string, stderr io.Writer, term terminationSummary)
 	if term.Error != "" {
 		term.Error = truncateString(term.Error, maxTermErrLen)
 	}
-	data, err := json.Marshal(term)
+	if term.VersionName != "" {
+		term.VersionName = truncateString(term.VersionName, maxTermVersionLen)
+	}
+	data, err := encodeJSONNoEscape(term)
 	if err != nil {
 		fmt.Fprintf(stderr, "WARN: failed to marshal termination log: %v\n", err)
 		return
 	}
-	data = append(data, '\n')
+	// Guarantee final JSON stays strictly within Kubernetes's 4096-byte /dev/termination-log cap.
+	for len(data) > maxTermLogBytes && (len(term.Error) > 16 || len(term.VersionName) > 16) {
+		if len(term.Error) > 16 {
+			term.Error = truncateString(term.Error, len(term.Error)/2)
+		} else {
+			term.VersionName = truncateString(term.VersionName, len(term.VersionName)/2)
+		}
+		if next, encErr := encodeJSONNoEscape(term); encErr == nil {
+			data = next
+		} else {
+			break
+		}
+	}
 	if err := os.WriteFile(path, data, 0644); err != nil {
 		fmt.Fprintf(stderr, "WARN: failed to write termination log %q: %v\n", path, err)
 	}
