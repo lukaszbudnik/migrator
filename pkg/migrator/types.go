@@ -6,7 +6,6 @@ import (
 
 	"github.com/lukaszbudnik/migrator/v5/config"
 	"github.com/lukaszbudnik/migrator/v5/coordinator"
-	"github.com/lukaszbudnik/migrator/v5/metrics"
 	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
@@ -76,7 +75,7 @@ type (
 	HealthData              = types.HealthData
 	SourceMigrationFilters  = coordinator.SourceMigrationFilters
 	PendingMigrationFilters = coordinator.PendingMigrationFilters
-	Metrics                 = metrics.Metrics
+	Metrics                 = types.Metrics
 )
 
 // ApplyOptions configures Apply and CreateTenant calls.

@@ -580,42 +580,19 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(ctx context.Context, versionNa
 		ctxErr = ctx.Err()
 	}
 
-	summary := &types.Summary{
-		VersionID: versionID,
-		StartedAt: graphql.Time{Time: startTime},
-		Tenants:   totalTenants,
-	}
-	firstFailure := aggregateOutcomesIntoSummary(summary, allOutcomes)
-	adjustStatusForCancellation(summary, ctxErr)
-	summary.Duration = time.Since(startTime).Seconds()
-
-	mc.updateVersionStatus(ctx, mdb, versionID, summary.Status)
-
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
-	version, err := mc.GetVersionByID(readCtx, versionID)
-	cancel()
-	if err != nil {
-		version = &types.Version{
-			ID:           versionID,
-			Name:         versionName,
-			Status:       summary.Status,
-			Created:      graphql.Time{Time: startTime},
-			DBMigrations: []types.DBMigration{},
-		}
-	}
-
-	if ctxErr != nil {
-		if firstFailure != nil && errors.Is(firstFailure.err, ctxErr) {
-			return summary, version, fmt.Errorf("MongoDB migration %v on database %s failed with error: %w (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err, versionID, summary.Status)
-		}
-		return summary, version, fmt.Errorf("MongoDB migration run canceled: %w (version %d status: %s)", ctxErr, versionID, summary.Status)
-	}
-
-	if firstFailure != nil && (singleFailed || stopOnFailure) {
-		return summary, version, fmt.Errorf("MongoDB migration %v on database %s failed with error: %w (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err, versionID, summary.Status)
-	}
-
-	return summary, version, nil
+	return finalizeGranularVersion(ctx, granularFinalizerConfig{
+		versionID:     versionID,
+		versionName:   versionName,
+		startedAt:     startTime,
+		totalTenants:  totalTenants,
+		outcomes:      allOutcomes,
+		ctxErr:        ctxErr,
+		returnFailErr: singleFailed || stopOnFailure,
+		driverLabel:   "MongoDB",
+		targetLabel:   "database",
+		updateStatus:  func(status types.VersionStatus) { mc.updateVersionStatus(ctx, mdb, versionID, status) },
+		loadVersion:   mc.GetVersionByID,
+	})
 }
 
 func (mc *mongoDBConnector) CreateTenant(ctx context.Context, tenantName string, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error) {
@@ -672,43 +649,19 @@ func (mc *mongoDBConnector) CreateTenant(ctx context.Context, tenantName string,
 		items = append(items, plannedItem{planIdx: i, migration: m})
 	}
 	outcome := mc.executeMongoSchemaTask(ctx, client, mdb, versionID, action, schemaTask{schema: tenantName, items: items}, true)
-	ctxErr := ctx.Err()
-	summary := &types.Summary{
-		VersionID: versionID,
-		StartedAt: graphql.Time{Time: startTime},
-		Tenants:   1,
-	}
-	firstFailure := aggregateOutcomesIntoSummary(summary, []schemaRunOutcome{outcome})
-	adjustStatusForCancellation(summary, ctxErr)
-	summary.Duration = time.Since(startTime).Seconds()
-
-	mc.updateVersionStatus(ctx, mdb, versionID, summary.Status)
-
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
-	version, err := mc.GetVersionByID(readCtx, versionID)
-	cancel()
-	if err != nil {
-		version = &types.Version{
-			ID:           versionID,
-			Name:         versionName,
-			Status:       summary.Status,
-			Created:      graphql.Time{Time: startTime},
-			DBMigrations: []types.DBMigration{},
-		}
-	}
-
-	if ctxErr != nil {
-		if firstFailure != nil && errors.Is(firstFailure.err, ctxErr) {
-			return summary, version, fmt.Errorf("MongoDB migration %v on database %s failed with error: %w (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err, versionID, summary.Status)
-		}
-		return summary, version, fmt.Errorf("MongoDB migration run canceled: %w (version %d status: %s)", ctxErr, versionID, summary.Status)
-	}
-
-	if firstFailure != nil && mc.config.GetOnTenantFailure() == config.OnTenantFailureStop {
-		return summary, version, fmt.Errorf("MongoDB migration %v on database %s failed with error: %w (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err, versionID, summary.Status)
-	}
-
-	return summary, version, nil
+	return finalizeGranularVersion(ctx, granularFinalizerConfig{
+		versionID:     versionID,
+		versionName:   versionName,
+		startedAt:     startTime,
+		totalTenants:  1,
+		outcomes:      []schemaRunOutcome{outcome},
+		ctxErr:        ctx.Err(),
+		returnFailErr: mc.config.GetOnTenantFailure() == config.OnTenantFailureStop,
+		driverLabel:   "MongoDB",
+		targetLabel:   "database",
+		updateStatus:  func(status types.VersionStatus) { mc.updateVersionStatus(ctx, mdb, versionID, status) },
+		loadVersion:   mc.GetVersionByID,
+	})
 }
 
 func (mc *mongoDBConnector) getLockTTL() time.Duration {
@@ -892,7 +845,6 @@ func (mc *mongoDBConnector) releaseLockCore(ctx context.Context) error {
 }
 
 func (mc *mongoDBConnector) releaseLockState(ctx context.Context, owner string, stop context.CancelFunc, done chan struct{}) error {
-
 	if owner == "" {
 		return nil
 	}

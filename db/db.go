@@ -412,7 +412,6 @@ func (bc *baseConnector) releaseLockCore(ctx context.Context) error {
 }
 
 func (bc *baseConnector) releaseLockConn(ctx context.Context, conn *sql.Conn) error {
-
 	if conn == nil {
 		return nil
 	}
@@ -1026,26 +1025,12 @@ func (bc *baseConnector) insertFailedMigrationStandalone(ctx context.Context, sq
 func (bc *baseConnector) recordFailedAuditVersion(ctx context.Context, sqlDB *sql.DB, versionName string, m types.Migration, schema string, errMsg string) {
 	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
 	defer cancel()
-	versionInsertSQL := bc.dialect.GetVersionInsertSQL()
-	var versionID int64
-	if bc.dialect.LastInsertIDSupported() {
-		res, err := sqlDB.ExecContext(auditCtx, versionInsertSQL, versionName, string(types.VersionStatusFailed))
-		if err != nil {
-			common.LogWarn(ctx, "Could not record failed audit version %s: %v", versionName, err)
-			return
-		}
-		versionID, err = res.LastInsertId()
-		if err != nil {
-			common.LogWarn(ctx, "Could not retrieve failed audit version ID for %s: %v", versionName, err)
-			return
-		}
-	} else {
-		if err := sqlDB.QueryRowContext(auditCtx, versionInsertSQL, versionName, string(types.VersionStatusFailed)).Scan(&versionID); err != nil {
-			common.LogWarn(ctx, "Could not record failed audit version %s: %v", versionName, err)
-			return
-		}
+	versionID, err := bc.insertVersionStandalone(auditCtx, sqlDB, versionName, types.VersionStatusFailed)
+	if err != nil {
+		common.LogWarn(ctx, "Could not record failed audit version %s: %v", versionName, err)
+		return
 	}
-	bc.insertFailedMigrationStandalone(ctx, sqlDB, int32(versionID), m, schema, errMsg)
+	bc.insertFailedMigrationStandalone(ctx, sqlDB, versionID, m, schema, errMsg)
 }
 
 type schemaRunOutcome struct {
@@ -1054,6 +1039,40 @@ type schemaRunOutcome struct {
 	applied   []plannedItem
 	failedMig *types.Migration
 	failedErr error
+}
+
+func (bc *baseConnector) execMigrationStepInTx(
+	ctx context.Context,
+	sqlDB *sql.DB,
+	tx *sql.Tx,
+	versionID int32,
+	action types.Action,
+	schema string,
+	schemaPlaceHolder string,
+	insertMigrationSQL string,
+	m types.Migration,
+	outcome *schemaRunOutcome,
+) bool {
+	if action == types.ActionApply {
+		contents := strings.ReplaceAll(m.Contents, schemaPlaceHolder, schema)
+		if _, err := tx.ExecContext(ctx, contents); err != nil {
+			_ = tx.Rollback()
+			mCopy := m
+			outcome.failedMig = &mCopy
+			outcome.failedErr = err
+			bc.insertFailedMigrationStandalone(ctx, sqlDB, versionID, mCopy, schema, err.Error())
+			return false
+		}
+	}
+	if _, err := tx.ExecContext(ctx, insertMigrationSQL, m.Name, m.SourceDir, m.File, m.MigrationType, schema, m.Contents, m.CheckSum, versionID, string(types.MigrationStatusApplied), ""); err != nil {
+		_ = tx.Rollback()
+		mCopy := m
+		outcome.failedMig = &mCopy
+		outcome.failedErr = fmt.Errorf("failed to record migration metadata: %w", err)
+		bc.insertFailedMigrationStandalone(ctx, sqlDB, versionID, mCopy, schema, outcome.failedErr.Error())
+		return false
+	}
+	return true
 }
 
 func (bc *baseConnector) executeSchemaTask(ctx context.Context, sqlDB *sql.DB, versionID int32, action types.Action, mode string, task schemaTask, isTenant bool) schemaRunOutcome {
@@ -1085,23 +1104,7 @@ func (bc *baseConnector) executeSchemaTask(ctx context.Context, sqlDB *sql.DB, v
 			}
 			m := item.migration
 			common.LogDebug(ctx, "Applying migration type: %d, schema: %s, file: %s (mode=tenant)", m.MigrationType, task.schema, m.File)
-			if action == types.ActionApply {
-				contents := strings.ReplaceAll(m.Contents, schemaPlaceHolder, task.schema)
-				if _, err := tx.ExecContext(ctx, contents); err != nil {
-					_ = tx.Rollback()
-					mCopy := m
-					outcome.failedMig = &mCopy
-					outcome.failedErr = err
-					bc.insertFailedMigrationStandalone(ctx, sqlDB, versionID, mCopy, task.schema, err.Error())
-					return outcome
-				}
-			}
-			if _, err := tx.ExecContext(ctx, insertMigrationSQL, m.Name, m.SourceDir, m.File, m.MigrationType, task.schema, m.Contents, m.CheckSum, versionID, string(types.MigrationStatusApplied), ""); err != nil {
-				_ = tx.Rollback()
-				mCopy := m
-				outcome.failedMig = &mCopy
-				outcome.failedErr = fmt.Errorf("failed to record migration metadata: %w", err)
-				bc.insertFailedMigrationStandalone(ctx, sqlDB, versionID, mCopy, task.schema, outcome.failedErr.Error())
+			if !bc.execMigrationStepInTx(ctx, sqlDB, tx, versionID, action, task.schema, schemaPlaceHolder, insertMigrationSQL, m, &outcome) {
 				return outcome
 			}
 			appliedInTx = append(appliedInTx, item)
@@ -1135,24 +1138,7 @@ func (bc *baseConnector) executeSchemaTask(ctx context.Context, sqlDB *sql.DB, v
 			return outcome
 		}
 
-		if action == types.ActionApply {
-			contents := strings.ReplaceAll(m.Contents, schemaPlaceHolder, task.schema)
-			if _, err := tx.ExecContext(ctx, contents); err != nil {
-				_ = tx.Rollback()
-				mCopy := m
-				outcome.failedMig = &mCopy
-				outcome.failedErr = err
-				bc.insertFailedMigrationStandalone(ctx, sqlDB, versionID, mCopy, task.schema, err.Error())
-				return outcome
-			}
-		}
-
-		if _, err := tx.ExecContext(ctx, insertMigrationSQL, m.Name, m.SourceDir, m.File, m.MigrationType, task.schema, m.Contents, m.CheckSum, versionID, string(types.MigrationStatusApplied), ""); err != nil {
-			_ = tx.Rollback()
-			mCopy := m
-			outcome.failedMig = &mCopy
-			outcome.failedErr = fmt.Errorf("failed to record migration metadata: %w", err)
-			bc.insertFailedMigrationStandalone(ctx, sqlDB, versionID, mCopy, task.schema, outcome.failedErr.Error())
+		if !bc.execMigrationStepInTx(ctx, sqlDB, tx, versionID, action, task.schema, schemaPlaceHolder, insertMigrationSQL, m, &outcome) {
 			return outcome
 		}
 
@@ -1314,6 +1300,59 @@ func adjustStatusForCancellation(summary *types.Summary, ctxErr error) {
 	}
 }
 
+type granularFinalizerConfig struct {
+	versionID     int32
+	versionName   string
+	startedAt     time.Time
+	totalTenants  int32
+	outcomes      []schemaRunOutcome
+	ctxErr        error
+	returnFailErr bool
+	driverLabel   string
+	targetLabel   string
+	updateStatus  func(types.VersionStatus)
+	loadVersion   func(context.Context, int32) (*types.Version, error)
+}
+
+func finalizeGranularVersion(ctx context.Context, cfg granularFinalizerConfig) (*types.Summary, *types.Version, error) {
+	summary := &types.Summary{
+		VersionID: cfg.versionID,
+		StartedAt: graphql.Time{Time: cfg.startedAt},
+		Tenants:   cfg.totalTenants,
+	}
+	firstFailure := aggregateOutcomesIntoSummary(summary, cfg.outcomes)
+	adjustStatusForCancellation(summary, cfg.ctxErr)
+	summary.Duration = time.Since(cfg.startedAt).Seconds()
+
+	cfg.updateStatus(summary.Status)
+
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
+	version, err := cfg.loadVersion(readCtx, cfg.versionID)
+	cancel()
+	if err != nil {
+		version = &types.Version{
+			ID:           cfg.versionID,
+			Name:         cfg.versionName,
+			Status:       summary.Status,
+			Created:      graphql.Time{Time: cfg.startedAt},
+			DBMigrations: []types.DBMigration{},
+		}
+	}
+
+	if cfg.ctxErr != nil {
+		if firstFailure != nil && errors.Is(firstFailure.err, cfg.ctxErr) {
+			return summary, version, fmt.Errorf("%s migration %v on %s %s failed with error: %w (version %d status: %s)", cfg.driverLabel, firstFailure.migration.File, cfg.targetLabel, firstFailure.schema, firstFailure.err, cfg.versionID, summary.Status)
+		}
+		return summary, version, fmt.Errorf("%s migration run canceled: %w (version %d status: %s)", cfg.driverLabel, cfg.ctxErr, cfg.versionID, summary.Status)
+	}
+
+	if firstFailure != nil && cfg.returnFailErr {
+		return summary, version, fmt.Errorf("%s migration %v on %s %s failed with error: %w (version %d status: %s)", cfg.driverLabel, firstFailure.migration.File, cfg.targetLabel, firstFailure.schema, firstFailure.err, cfg.versionID, summary.Status)
+	}
+
+	return summary, version, nil
+}
+
 func (bc *baseConnector) createVersionGranular(ctx context.Context, sqlDB *sql.DB, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, mode string) (*types.Summary, *types.Version, error) {
 	startedAt := time.Now()
 	versionID, err := bc.insertVersionStandalone(ctx, sqlDB, versionName, types.VersionStatusInProgress)
@@ -1330,42 +1369,19 @@ func (bc *baseConnector) createVersionGranular(ctx context.Context, sqlDB *sql.D
 		ctxErr = ctx.Err()
 	}
 
-	summary := &types.Summary{
-		VersionID: versionID,
-		StartedAt: graphql.Time{Time: startedAt},
-		Tenants:   totalTenants,
-	}
-	firstFailure := aggregateOutcomesIntoSummary(summary, allOutcomes)
-	adjustStatusForCancellation(summary, ctxErr)
-	summary.Duration = time.Since(startedAt).Seconds()
-
-	bc.updateVersionStatusStandalone(ctx, sqlDB, versionID, summary.Status)
-
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
-	version, err := bc.GetVersionByID(readCtx, versionID)
-	cancel()
-	if err != nil {
-		version = &types.Version{
-			ID:           versionID,
-			Name:         versionName,
-			Status:       summary.Status,
-			Created:      graphql.Time{Time: startedAt},
-			DBMigrations: []types.DBMigration{},
-		}
-	}
-
-	if ctxErr != nil {
-		if firstFailure != nil && errors.Is(firstFailure.err, ctxErr) {
-			return summary, version, fmt.Errorf("SQL migration %v on schema %s failed with error: %w (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err, versionID, summary.Status)
-		}
-		return summary, version, fmt.Errorf("SQL migration run canceled: %w (version %d status: %s)", ctxErr, versionID, summary.Status)
-	}
-
-	if firstFailure != nil && (singleFailed || stopOnFailure) {
-		return summary, version, fmt.Errorf("SQL migration %v on schema %s failed with error: %w (version %d status: %s)", firstFailure.migration.File, firstFailure.schema, firstFailure.err, versionID, summary.Status)
-	}
-
-	return summary, version, nil
+	return finalizeGranularVersion(ctx, granularFinalizerConfig{
+		versionID:     versionID,
+		versionName:   versionName,
+		startedAt:     startedAt,
+		totalTenants:  totalTenants,
+		outcomes:      allOutcomes,
+		ctxErr:        ctxErr,
+		returnFailErr: singleFailed || stopOnFailure,
+		driverLabel:   "SQL",
+		targetLabel:   "schema",
+		updateStatus:  func(status types.VersionStatus) { bc.updateVersionStatusStandalone(ctx, sqlDB, versionID, status) },
+		loadVersion:   bc.GetVersionByID,
+	})
 }
 
 // CreateTenant creates new tenant and applies passed tenant migrations

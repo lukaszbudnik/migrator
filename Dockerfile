@@ -2,15 +2,14 @@ FROM --platform=$BUILDPLATFORM golang:1.26-alpine3.22 AS builder
 
 LABEL org.opencontainers.image.authors="Łukasz Budnik <lukasz.budnik@gmail.com>"
 
-ARG TARGETOS=linux
-ARG TARGETARCH
-
 WORKDIR /go/migrator
 COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
 
+ARG TARGETOS=linux
+ARG TARGETARCH
 ARG GIT_REF
 ARG GIT_SHA
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \

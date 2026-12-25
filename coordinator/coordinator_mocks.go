@@ -10,7 +10,6 @@ import (
 	"github.com/lukaszbudnik/migrator/v5/config"
 	"github.com/lukaszbudnik/migrator/v5/db"
 	"github.com/lukaszbudnik/migrator/v5/loader"
-	"github.com/lukaszbudnik/migrator/v5/metrics"
 	"github.com/lukaszbudnik/migrator/v5/notifications"
 	"github.com/lukaszbudnik/migrator/v5/types"
 )
@@ -208,7 +207,7 @@ func newDifferentScriptCheckSumMockedConnector(context.Context, *config.Config) 
 	return &mockedDifferentScriptCheckSumMockedConnector{mockedConnector{}}, nil
 }
 
-func newNoopMetrics() metrics.Metrics {
+func newNoopMetrics() types.Metrics {
 	return &noopMetrics{}
 }
 

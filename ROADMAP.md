@@ -227,7 +227,7 @@ These two are tightly connected and should be designed together.
 - [x] `.github/workflows/release.yml` idempotently creates GitHub Releases with auto-generated notes on `v*` tags.
 - [x] Multi-arch image tags and verification commands are documented in `README.md`.
 
-### 4.3 Post-review Docker, loader, and library hardening ⬜
+### 4.3 Post-review Docker, loader, and library hardening ✅ (2026-12-25)
 
 **Problem:** Automated adversarial reviews of `4.2` (PR #817) and `3.1` (PR #820) identified non-blocking build, runtime, and code-quality improvements: `ARG TARGETARCH` placement in `Dockerfile` invalidates the `go mod download` BuildKit cache across architectures; `docker-entrypoint.sh` runs `migrator` without `exec` (preventing PID 1 `SIGTERM` delivery); `docker-image.yml` and `docker-publish.yml` perform redundant QEMU setup and multi-call `imagetools inspect` queries; `server.serviceHolder` can lazily re-open a service if a request arrives after `close()`; SQL/MongoDB connectors duplicate version-finalization and per-migration execution helpers; long-lived S3/Azure loaders rebuild SDK clients on every call; `pkg/migrator` transitively pulls in `ginprom`/`gin` via `metrics.Metrics`; and `AGENTS.md` does not yet document the `ai-generated` GitHub PR label requirement.
 
@@ -237,10 +237,10 @@ These two are tightly connected and should be designed together.
 - **AI PR label governance (`AGENTS.md`, `.github/pull_request_template.md`):** Document that AI agents opening PRs must attach the `ai-generated` GitHub label (`gh pr create --label ai-generated ...`) and populate `AI Agent / Model Used`.
 
 **Acceptance criteria:**
-- [ ] `Dockerfile` shares `go mod download` cache across `linux/amd64` and `linux/arm64`, `docker-entrypoint.sh` uses `exec`, and `docker-image.yml` / `docker-publish.yml` incorporate the streamlined QEMU, `$GITHUB_ENV`, and single-call `imagetools inspect` checks.
-- [ ] `serviceHolder` rejects post-`close()` resurrection with `migrator.ErrClosed`; S3 and Azure loaders cache initialized SDK clients concurrency-safely with retry on transient init failure; SQL/MongoDB granular finalization and per-migration helpers are deduplicated.
-- [ ] `go list -deps ./pkg/migrator` no longer includes `github.com/gin-gonic/gin` or `github.com/Depado/ginprom`, while `metrics.Metrics` remains 100% backward compatible.
-- [ ] `AGENTS.md` and `.github/pull_request_template.md` document the `ai-generated` GitHub label requirement, and all unit, `-race`, 4-DB integration, HTTP integration, and multi-arch Docker checks pass.
+- [x] `Dockerfile` shares `go mod download` cache across `linux/amd64` and `linux/arm64`, `docker-entrypoint.sh` uses `exec`, and `docker-image.yml` / `docker-publish.yml` incorporate the streamlined QEMU, `$GITHUB_ENV`, and single-call `imagetools inspect` checks.
+- [x] `serviceHolder` rejects post-`close()` resurrection with `migrator.ErrClosed`; S3 and Azure loaders cache initialized SDK clients concurrency-safely with retry on transient init failure; SQL/MongoDB granular finalization and per-migration helpers are deduplicated.
+- [x] `go list -deps ./pkg/migrator` no longer includes `github.com/gin-gonic/gin` or `github.com/Depado/ginprom`, while `metrics.Metrics` remains 100% backward compatible.
+- [x] `AGENTS.md` and `.github/pull_request_template.md` document the `ai-generated` GitHub label requirement, and all unit, `-race`, 4-DB integration, HTTP integration, and multi-arch Docker checks pass.
 
 ---
 

@@ -2,6 +2,7 @@
 
 - **Roadmap Item ID:** <!-- e.g. 1.5, 2.1, 4.1, B6, or N/A (must match an ID in ROADMAP.md) -->
 - **AI Agent / Model Used:** <!-- optional: e.g. Antigravity (Gemini Pro), Claude Code, Cursor, Copilot, Codex, or Human-only -->
+<!-- AI agents with repository access: also attach the 'ai-generated' GitHub label (gh pr create --label ai-generated ...). -->
 
 ## Summary
 

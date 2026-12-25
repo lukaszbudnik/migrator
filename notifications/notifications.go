@@ -12,6 +12,7 @@ import (
 
 	gojsonq "github.com/thedevsaddam/gojsonq/v2"
 
+	"github.com/lukaszbudnik/migrator/v5/common"
 	"github.com/lukaszbudnik/migrator/v5/config"
 	"github.com/lukaszbudnik/migrator/v5/types"
 )
@@ -31,9 +32,7 @@ type baseNotifier struct {
 }
 
 func (bn *baseNotifier) Notify(ctx context.Context, summary *types.Summary) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = common.NormalizeContext(ctx)
 	summaryJSON, err := json.MarshalIndent(summary, "", "    ")
 	if err != nil {
 		return "", err
