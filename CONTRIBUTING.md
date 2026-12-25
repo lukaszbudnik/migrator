@@ -1,16 +1,35 @@
-# Contributing, code style, running unit & integration tests
+# Contributing to migrator
 
-Contributions are most welcomed.
+Contributions are welcome! Whether you are fixing a bug, adding a roadmap feature, or improving documentation, please follow the workflow below.
 
-If you would like to help me and implement a new feature, enhance existing one, or spotted and fixed bug please send me a pull request.
+> **AI coding agents:** Read [AGENTS.md](AGENTS.md) before making changes for non-negotiable backward-compatibility principles, 4-database parity rules, and PR conventions (including the `ai-generated` label and PR template).
 
-Code should be formatted, staticchecked, and tested using the following commands:
+## Local Development & Verification
 
-```
+Ensure Docker is running, then run the full quality and 4-database integration test suite (PostgreSQL, MySQL, MS SQL Server, and MongoDB):
+
+```bash
+# 1. Start the 4 database containers (PostgreSQL, MySQL, MS SQL Server, MongoDB)
+docker compose -f test/docker-compose-it.yaml up -d --wait
+
+# 2. Format, static analysis, and vet
+gofmt -l .
 ./staticcheck.sh
-docker-compose -f test/docker-compose.yaml up
+go vet ./...
+
+# 3. Unit and 4-database integration tests with coverage
 ./coverage.sh
+
+# 4. Race detector (use -p 1 so packages sharing Docker DB locks run sequentially)
+go test -race -p 1 -count=1 ./...
+
+# 5. If HTTP/GraphQL or coordinator behavior changed, rebuild and run HTTP integration tests
+docker compose -f test/docker-compose-it.yaml up -d --build --wait migrator-dev
 ./test/http-integration-tests.sh
 ```
 
-The `db/db_integration_test.go` uses go subtests and runs all tests agains 3 database containers (MySQL, PostgreSQL, and MSSQL). These databases are automatically provisioned by the docker-compose tool.
+## Pull Request Guidelines
+
+- Target `main` with one logical change per PR and use Conventional Commits (`feat:`, `fix:`, `docs:`, `perf:`, `ci:`, `chore:`).
+- Keep existing YAML configs, metadata tables, GraphQL v2 APIs, and `pkg/migrator` contracts backward compatible; document any unavoidable operator changes in [UPGRADING.md](UPGRADING.md) and `docs/`.
+- Fill out `.github/pull_request_template.md` and keep your working tree free of generated test artifacts (`coverage.txt`, `unit-tests.xml`).
