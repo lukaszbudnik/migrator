@@ -323,3 +323,10 @@ type HealthChecks struct {
 type HealthData struct {
 	Details string `json:"details"`
 }
+
+// Metrics abstracts gauge operations recorded by migrator without coupling callers to an HTTP framework.
+type Metrics interface {
+	SetGaugeValue(name string, labelValues []string, value float64) error
+	AddGaugeValue(name string, labelValues []string, value float64) error
+	IncrementGaugeValue(name string, labelValues []string) error
+}

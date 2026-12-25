@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
@@ -28,7 +29,10 @@ type AzureBlobClientFactory interface {
 // azureBlobLoader is struct used for implementing Loader interface for loading migrations from Azure Blob
 type azureBlobLoader struct {
 	baseLoader
-	clientFactory AzureBlobClientFactory
+	clientFactory   AzureBlobClientFactory
+	clientMu        sync.Mutex
+	cachedClient    AzureBlobClient
+	cachedClientKey string
 }
 
 // defaultAzureBlobClientFactory implements AzureBlobClientFactory
@@ -69,6 +73,22 @@ func (abl *azureBlobLoader) getClientFactory() AzureBlobClientFactory {
 	return &defaultAzureBlobClientFactory{}
 }
 
+func (abl *azureBlobLoader) getOrCreateClient(ctx context.Context, serviceURL, containerName string) (AzureBlobClient, error) {
+	key := serviceURL + "|" + containerName
+	abl.clientMu.Lock()
+	defer abl.clientMu.Unlock()
+	if abl.cachedClient != nil && abl.cachedClientKey == key {
+		return abl.cachedClient, nil
+	}
+	client, err := abl.getClientFactory().NewClient(ctx, serviceURL, containerName)
+	if err != nil {
+		return nil, err
+	}
+	abl.cachedClient = client
+	abl.cachedClientKey = key
+	return client, nil
+}
+
 // GetSourceMigrations returns all migrations from Azure Blob location
 func (abl *azureBlobLoader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
 	ctx = normalizeCtx(ctx)
@@ -86,7 +106,7 @@ func (abl *azureBlobLoader) GetSourceMigrations(ctx context.Context) ([]types.Mi
 		return nil, err
 	}
 
-	client, err := abl.getClientFactory().NewClient(ctx, serviceURL, containerName)
+	client, err := abl.getOrCreateClient(ctx, serviceURL, containerName)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +211,7 @@ func (abl *azureBlobLoader) HealthCheck(ctx context.Context) error {
 		return err
 	}
 
-	client, err := abl.getClientFactory().NewClient(ctx, serviceURL, containerName)
+	client, err := abl.getOrCreateClient(ctx, serviceURL, containerName)
 	if err != nil {
 		return err
 	}

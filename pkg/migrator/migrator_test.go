@@ -3,6 +3,8 @@ package migrator_test
 import (
 	"context"
 	"fmt"
+	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -737,4 +739,12 @@ func TestMigratorCloseWakesQueuedWritersImmediately(t *testing.T) {
 	assert.Equal(t, 1, conn.createCalled, "queued writers must never execute after Close() begins")
 	conn.mu.Unlock()
 	assert.False(t, deadlineCaptured.IsZero(), "beginWrite must attach shared LockDeadlineKey to ctx")
+}
+
+func TestPkgMigratorDependencyGraphExcludesGin(t *testing.T) {
+	out, err := exec.Command("go", "list", "-deps", "github.com/lukaszbudnik/migrator/v5/pkg/migrator").CombinedOutput()
+	require.NoError(t, err, "go list failed: %s", string(out))
+	deps := string(out)
+	assert.False(t, strings.Contains(deps, "github.com/gin-gonic/gin"), "pkg/migrator must not transitively depend on gin")
+	assert.False(t, strings.Contains(deps, "github.com/Depado/ginprom"), "pkg/migrator must not transitively depend on ginprom")
 }

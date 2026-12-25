@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -307,4 +308,63 @@ func TestS3ErrorPaths(t *testing.T) {
 		}
 		assert.ErrorIs(t, ldr.HealthCheck(context.Background()), want)
 	})
+}
+
+type countingS3ClientFactory struct {
+	mu      sync.Mutex
+	calls   int
+	client  S3APIClient
+	failOne error
+}
+
+func (f *countingS3ClientFactory) NewClient(context.Context) (S3APIClient, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.failOne != nil {
+		err := f.failOne
+		f.failOne = nil
+		return nil, err
+	}
+	return f.client, nil
+}
+
+func TestS3LoaderCachesClientAndRetriesTransientError(t *testing.T) {
+	cfg := &config.Config{
+		BaseLocation:     "s3://mybucket/migrations",
+		SingleMigrations: []string{"config"},
+	}
+
+	transientErr := errors.New("transient aws error")
+	factory := &countingS3ClientFactory{
+		client:  &mockS3Client{},
+		failOne: transientErr,
+	}
+	ldr := &s3Loader{
+		baseLoader:       baseLoader{config: cfg},
+		clientFactory:    factory,
+		paginatorFactory: &mockS3PaginatorFactory{},
+	}
+
+	// First call fails and must NOT be cached.
+	err := ldr.HealthCheck(context.Background())
+	require.ErrorIs(t, err, transientErr)
+	assert.Equal(t, 1, factory.calls)
+
+	// Concurrent GetSourceMigrations + HealthCheck calls retry once and share the cached client.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				assert.NoError(t, ldr.HealthCheck(context.Background()))
+			} else {
+				_, getErr := ldr.GetSourceMigrations(context.Background())
+				assert.NoError(t, getErr)
+			}
+		}(i)
+	}
+	wg.Wait()
+	assert.Equal(t, 2, factory.calls)
 }

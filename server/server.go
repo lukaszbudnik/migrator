@@ -36,10 +36,15 @@ type serviceHolder struct {
 	newService Factory
 	svc        migrator.Service
 	schema     *graphql.Schema
+	closed     bool
 }
 
 func (h *serviceHolder) get(ctx context.Context) (migrator.Service, *graphql.Schema, error) {
 	h.mu.RLock()
+	if h.closed {
+		h.mu.RUnlock()
+		return nil, nil, migrator.ErrClosed
+	}
 	if h.svc != nil && h.schema != nil {
 		svc, schema := h.svc, h.schema
 		h.mu.RUnlock()
@@ -49,6 +54,9 @@ func (h *serviceHolder) get(ctx context.Context) (migrator.Service, *graphql.Sch
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return nil, nil, migrator.ErrClosed
+	}
 	if h.svc != nil && h.schema != nil {
 		return h.svc, h.schema, nil
 	}
@@ -65,6 +73,7 @@ func (h *serviceHolder) get(ctx context.Context) (migrator.Service, *graphql.Sch
 
 func (h *serviceHolder) close() error {
 	h.mu.Lock()
+	h.closed = true
 	svc := h.svc
 	h.svc = nil
 	h.schema = nil

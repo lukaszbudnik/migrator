@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
@@ -278,4 +279,62 @@ func TestAzureErrorPaths(t *testing.T) {
 		assert.ErrorIs(t, err, want)
 		assert.Contains(t, err.Error(), "failed to read Azure blob")
 	})
+}
+
+type countingAzureClientFactory struct {
+	mu      sync.Mutex
+	calls   int
+	client  AzureBlobClient
+	failOne error
+}
+
+func (f *countingAzureClientFactory) NewClient(context.Context, string, string) (AzureBlobClient, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.failOne != nil {
+		err := f.failOne
+		f.failOne = nil
+		return nil, err
+	}
+	return f.client, nil
+}
+
+func TestAzureBlobLoaderCachesClientAndRetriesTransientError(t *testing.T) {
+	cfg := &config.Config{
+		BaseLocation:     "https://acct.blob.core.windows.net/mycontainer",
+		SingleMigrations: []string{"config"},
+	}
+
+	transientErr := errors.New("transient azure error")
+	factory := &countingAzureClientFactory{
+		client:  &mockAzureBlobClient{blobsByPrefix: sampleAzureBlobs("")},
+		failOne: transientErr,
+	}
+	ldr := &azureBlobLoader{
+		baseLoader:    baseLoader{config: cfg},
+		clientFactory: factory,
+	}
+
+	// First call fails and must NOT be cached.
+	err := ldr.HealthCheck(context.Background())
+	require.ErrorIs(t, err, transientErr)
+	assert.Equal(t, 1, factory.calls)
+
+	// Concurrent GetSourceMigrations + HealthCheck calls retry once and share the cached client.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				assert.NoError(t, ldr.HealthCheck(context.Background()))
+			} else {
+				_, getErr := ldr.GetSourceMigrations(context.Background())
+				assert.NoError(t, getErr)
+			}
+		}(i)
+	}
+	wg.Wait()
+	assert.Equal(t, 2, factory.calls)
 }

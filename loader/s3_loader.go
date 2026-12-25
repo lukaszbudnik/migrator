@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -39,6 +40,8 @@ type s3Loader struct {
 	baseLoader
 	clientFactory    S3ClientFactory
 	paginatorFactory S3PaginatorFactory
+	clientMu         sync.Mutex
+	cachedClient     S3APIClient
 }
 
 // defaultS3ClientFactory implements S3ClientFactory
@@ -73,13 +76,27 @@ func (s3l *s3Loader) getClientFactory() S3ClientFactory {
 	return &defaultS3ClientFactory{}
 }
 
+func (s3l *s3Loader) getOrCreateClient(ctx context.Context) (S3APIClient, error) {
+	s3l.clientMu.Lock()
+	defer s3l.clientMu.Unlock()
+	if s3l.cachedClient != nil {
+		return s3l.cachedClient, nil
+	}
+	client, err := s3l.getClientFactory().NewClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s3l.cachedClient = client
+	return client, nil
+}
+
 // GetSourceMigrations returns all migrations from AWS S3 location
 func (s3l *s3Loader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
 	ctx = normalizeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	client, err := s3l.getClientFactory().NewClient(ctx)
+	client, err := s3l.getOrCreateClient(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +108,7 @@ func (s3l *s3Loader) HealthCheck(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	client, err := s3l.getClientFactory().NewClient(ctx)
+	client, err := s3l.getOrCreateClient(ctx)
 	if err != nil {
 		return err
 	}

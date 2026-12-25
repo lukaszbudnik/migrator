@@ -448,4 +448,12 @@ func TestSetupRouterWithCloseAndConcurrentAccess(t *testing.T) {
 	// Second close is idempotent
 	assert.NoError(t, closeFn())
 	assert.Equal(t, 1, created.closed)
+
+	// Requests arriving after close() must fail with ErrClosed and never resurrect the service.
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest("POST", "/v2/service", strings.NewReader(`{"query":"{ tenants { name } }"}`))
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	assert.Contains(t, w.Body.String(), migrator.ErrClosed.Error())
+	assert.Equal(t, 1, createCalls)
 }

@@ -2,14 +2,11 @@ package metrics
 
 import (
 	"github.com/Depado/ginprom"
+	"github.com/lukaszbudnik/migrator/v5/types"
 )
 
 // Metrics interface abstracts all metrics operations performed by migrator
-type Metrics interface {
-	SetGaugeValue(name string, labelValues []string, value float64) error
-	AddGaugeValue(name string, labelValues []string, value float64) error
-	IncrementGaugeValue(name string, labelValues []string) error
-}
+type Metrics = types.Metrics
 
 // New returns new instance of Metrics, currently Prometheus is available
 func New(prometheus *ginprom.Prometheus) Metrics {

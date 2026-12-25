@@ -23,6 +23,8 @@ jobs:
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -72,32 +74,6 @@ jobs:
           test "${ATT_COUNT}" -ge 2
           echo "Verified OCI index (linux/amd64 + linux/arm64) and ${ATT_COUNT} attestation manifests (SPDX SBOM + SLSA provenance)"
 
-      - name: Build local linux/amd64 image for smoke test
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64
-          load: true
-          provenance: false
-          sbom: false
-          build-args: |
-            GIT_REF=${{ github.ref }}
-            GIT_SHA=${{ github.sha }}
-          tags: migrator-local:amd64
-
-      - name: Build local linux/arm64 image for smoke test
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/arm64
-          load: true
-          provenance: false
-          sbom: false
-          build-args: |
-            GIT_REF=${{ github.ref }}
-            GIT_SHA=${{ github.sha }}
-          tags: migrator-local:arm64
-
       - name: Run multi-arch smoke tests (amd64 and arm64)
         env:
           EXPECTED_REF: ${{ github.ref }}
@@ -106,6 +82,15 @@ jobs:
           set -euo pipefail
           for arch in amd64 arm64; do
             echo "=== Smoke testing linux/${arch} ==="
+            docker buildx build \
+              --platform "linux/${arch}" \
+              --load \
+              --provenance=false \
+              --sbom=false \
+              --build-arg "GIT_REF=${EXPECTED_REF}" \
+              --build-arg "GIT_SHA=${EXPECTED_SHA}" \
+              -t "migrator-local:${arch}" \
+              .
             IMG_PLATFORM=$(docker image inspect "migrator-local:${arch}" --format '{{.Os}}/{{.Architecture}}')
             test "${IMG_PLATFORM}" = "linux/${arch}"
 
@@ -115,7 +100,7 @@ jobs:
               -v "${PWD}/test:/data:ro" \
               -e MIGRATOR_YAML=/data/migrator-docker.yaml \
               "migrator-local:${arch}"
-            trap 'docker stop "${container}" >/dev/null 2>&1 || true' EXIT
+            trap 'docker rm -f "${container}" >/dev/null 2>&1 || true' EXIT
 
             ready=0
             for _ in $(seq 1 30); do
@@ -144,7 +129,7 @@ jobs:
 
             docker exec "${container}" test -s /etc/ssl/certs/ca-certificates.crt
 
-            docker stop "${container}"
+            docker stop -t 2 "${container}"
             trap - EXIT
           done
           echo "All multi-arch smoke tests passed"

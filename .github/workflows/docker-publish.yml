@@ -24,9 +24,6 @@ jobs:
       - name: Check out the repo
         uses: actions/checkout@v7
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -71,7 +68,7 @@ jobs:
             GIT_REF=${{ github.ref }}
             GIT_SHA=${{ github.sha }}
 
-      - name: Verify pushed multi-arch manifests and attestations
+      - name: Compute registry digest references
         env:
           IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -79,16 +76,25 @@ jobs:
           set -euo pipefail
           test -n "${IMAGE_DIGEST}"
           REPO_LOWER=$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
-          for ref in "lukasz/migrator@${IMAGE_DIGEST}" "ghcr.io/${REPO_LOWER}@${IMAGE_DIGEST}"; do
+          echo "REPO_LOWER=${REPO_LOWER}" >> "${GITHUB_ENV}"
+          echo "DOCKERHUB_REF=lukasz/migrator@${IMAGE_DIGEST}" >> "${GITHUB_ENV}"
+          echo "GHCR_REF=ghcr.io/${REPO_LOWER}@${IMAGE_DIGEST}" >> "${GITHUB_ENV}"
+
+      - name: Verify pushed multi-arch manifests and attestations
+        run: |
+          set -euo pipefail
+          for ref in "${DOCKERHUB_REF}" "${GHCR_REF}"; do
             echo "Inspecting ${ref}"
-            docker buildx imagetools inspect "${ref}"
-            docker buildx imagetools inspect --raw "${ref}" | jq -e '
-              any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64") and
-              any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64") and
-              any(.manifests[]; .annotations["vnd.docker.reference.type"] == "attestation-manifest")
-            ' >/dev/null
-            docker buildx imagetools inspect --format '{{json .Provenance}}' "${ref}" | jq -e 'has("linux/amd64") and has("linux/arm64")' >/dev/null
-            docker buildx imagetools inspect --format '{{json .SBOM}}' "${ref}" | jq -e 'has("linux/amd64") and has("linux/arm64")' >/dev/null
+            INSPECT_JSON=$(docker buildx imagetools inspect \
+              --format '{"manifest":{{json .Manifest}},"provenance":{{json .Provenance}},"sbom":{{json .SBOM}}}' \
+              "${ref}")
+            jq -e '
+              any(.manifest.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64") and
+              any(.manifest.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64") and
+              any(.manifest.manifests[]; .annotations["vnd.docker.reference.type"] == "attestation-manifest") and
+              (.provenance | has("linux/amd64") and has("linux/arm64")) and
+              (.sbom | has("linux/amd64") and has("linux/arm64"))
+            ' <<< "${INSPECT_JSON}" >/dev/null
           done
 
       - name: Install cosign
@@ -97,27 +103,21 @@ jobs:
 
       - name: Sign images with cosign
         if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          REPO_LOWER=$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
           cosign sign --yes --recursive \
-            "lukasz/migrator@${IMAGE_DIGEST}" \
-            "ghcr.io/${REPO_LOWER}@${IMAGE_DIGEST}"
+            "${DOCKERHUB_REF}" \
+            "${GHCR_REF}"
 
       - name: Verify cosign signatures
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          REPO_LOWER=$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
           CERT_IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/docker-publish.yml@${GITHUB_REF}"
-          for ref in "lukasz/migrator@${IMAGE_DIGEST}" "ghcr.io/${REPO_LOWER}@${IMAGE_DIGEST}"; do
+          for ref in "${DOCKERHUB_REF}" "${GHCR_REF}"; do
             echo "Verifying cosign signature for ${ref}"
             cosign verify \
               --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \

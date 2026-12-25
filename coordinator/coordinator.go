@@ -11,7 +11,6 @@ import (
 	"github.com/lukaszbudnik/migrator/v5/config"
 	"github.com/lukaszbudnik/migrator/v5/db"
 	"github.com/lukaszbudnik/migrator/v5/loader"
-	"github.com/lukaszbudnik/migrator/v5/metrics"
 	"github.com/lukaszbudnik/migrator/v5/notifications"
 	"github.com/lukaszbudnik/migrator/v5/types"
 )
@@ -55,17 +54,15 @@ type coordinator struct {
 	loader    loader.Loader
 	notifier  notifications.Notifier
 	config    *config.Config
-	metrics   metrics.Metrics
+	metrics   types.Metrics
 }
 
 // Factory is a factory method for creating Coordinator instance
-type Factory func(ctx context.Context, config *config.Config, metrics metrics.Metrics) (Coordinator, error)
+type Factory func(ctx context.Context, config *config.Config, metrics types.Metrics) (Coordinator, error)
 
 // New creates instance of Coordinator
-func New(ctx context.Context, config *config.Config, metrics metrics.Metrics, newConnector db.Factory, newLoader loader.Factory, newNotifier notifications.Factory) (Coordinator, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+func New(ctx context.Context, config *config.Config, metrics types.Metrics, newConnector db.Factory, newLoader loader.Factory, newNotifier notifications.Factory) (Coordinator, error) {
+	ctx = common.NormalizeContext(ctx)
 	connector, err := newConnector(ctx, config)
 	if err != nil {
 		return nil, err
