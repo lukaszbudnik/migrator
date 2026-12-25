@@ -263,4 +263,4 @@ These two are tightly connected and should be designed together.
 | B13 | Baseline action | Explicit "baseline at version X" in addition to `Sync`. |
 | B14 | Migration linting | Detect destructive / locking DDL before apply (Atlas-style). |
 | B15 | Comparison vs Atlas | Dedicated doc positioning migrator vs Atlas (most relevant Go-native competitor). |
-| B16 | Move long reference sections to `docs/` | Split GraphQL schema & full `migrator.yaml` reference out of `README.md` to shorten it further. |
+| B16 | Move long reference sections to `docs/` | Done ✅ (2026-12-25) — slimmed `README.md` for first-time users and moved detailed reference docs to `docs/` and `UPGRADING.md`. |
