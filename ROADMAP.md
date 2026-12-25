@@ -170,7 +170,7 @@ These two are tightly connected and should be designed together.
 - Server becomes a thin layer on top of the library.
 - Semantic versioning for the public API.
 
-### 3.2 One-shot CLI mode ⬜
+### 3.2 One-shot CLI mode ✅ (2026-12-25)
 
 **Proposal:**
 - Subcommands on the same binary / image:
@@ -184,7 +184,7 @@ These two are tightly connected and should be designed together.
 
 **Acceptance criteria (3.1 + 3.2):**
 - [x] Example Go app embedding migrations via `go:embed`.
-- [ ] Kubernetes Job example in `tutorials/`.
+- [x] Kubernetes Job example in `tutorials/`.
 - [x] Existing server users unaffected.
 
 ---

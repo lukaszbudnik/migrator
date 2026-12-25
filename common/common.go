@@ -103,6 +103,9 @@ func FindNthIndex(str string, c byte, n int) int {
 }
 
 func shouldLogMessage(configLogLevel, targetLevel string) bool {
+	if configLogLevel == "NONE" {
+		return false
+	}
 	// if configLogLevel and targetLevel match then log
 	if configLogLevel == targetLevel {
 		return true

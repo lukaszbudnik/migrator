@@ -1,0 +1,44 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: "{{ .Release.Name }}-migrator"
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrator
+          image: "ghcr.io/lukaszbudnik/migrator:{{ .Values.migrator.tag | default \"latest\" }}"
+          args:
+            - apply
+            - --version-name
+            - "{{ .Chart.AppVersion }}-rev{{ .Release.Revision }}"
+            - --output
+            - json
+            - --termination-log
+            - /dev/termination-log
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          env:
+            - name: MIGRATOR_YAML
+              value: /config/migrator.yaml
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: migrations
+              mountPath: /migrations
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: "{{ .Values.migrator.configMapName }}"
+        - name: migrations
+          configMap:
+            name: "{{ .Values.migrator.migrationsConfigMapName }}"

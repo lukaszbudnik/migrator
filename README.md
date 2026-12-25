@@ -47,7 +47,7 @@ migrator makes tenants a first-class concept:
 | Runtime                           | Go                         | JVM                        | JVM                               | Go                      | Go                     |
 | Migration format                  | SQL, MongoDB JS            | SQL, Java                  | SQL, XML / YAML / JSON            | SQL, HCL (declarative)  | SQL (goose: also Go)   |
 | Undo / down migrations            | ❌ (forward only)          | 💲 paid editions            | ✅                                | ✅                      | ✅                     |
-| CLI / one-shot mode               | 🗺️ [roadmap](ROADMAP.md)    | ✅                         | ✅                                | ✅                      | ✅                     |
+| CLI / one-shot mode               | ✅ [CLI](#-cli-one-shot-mode) | ✅                         | ✅                                | ✅                      | ✅                     |
 | Embeddable Go library             | ✅ [`pkg/migrator`](#-go-library-pkgmigrator) | n/a                        | n/a                               | ✅                      | ✅                     |
 | Licence                           | Apache 2.0                 | Apache 2.0 (Community)     | FSL (since 5.0), Apache 2.0 ≤ 4.x | Apache 2.0 core + paid  | MIT                    |
 
@@ -74,6 +74,7 @@ See [Supported databases](#-supported-databases) for driver details.
 - [📡 API](#-api)
 - [📊 Metrics](#-metrics)
 - [🏥 Health Checks](#-health-checks)
+- [💻 CLI (One-Shot Mode)](#-cli-one-shot-mode)
 - [📚 Go Library (pkg/migrator)](#-go-library-pkgmigrator)
 - [📚 Tutorials](#-tutorials)
 - [⚡ Performance](#-performance)
@@ -1118,6 +1119,51 @@ If any check has status DOWN, the overall status is DOWN and the health check re
 }
 ```
 
+## 💻 CLI (One-Shot Mode)
+
+Run migrator directly as a one-shot CLI for **Kubernetes Jobs, Helm hooks, init containers, Kubernetes Operators/CRDs, and GitHub Actions** — using the exact same binary and Docker image (`migrator` with no subcommand or `migrator serve` preserves the HTTP/GraphQL server).
+
+### Subcommands
+
+```bash
+migrator serve                                    # Default: start HTTP/GraphQL + Prometheus server
+migrator apply --version-name "$SHA" [--dry-run]  # Apply pending migrations & scripts
+migrator sync --version-name "$SHA" [--dry-run]   # Mark migrations applied without executing
+migrator repair --version-name "$SHA" [--dry-run] # Update stored checksums for modified files
+migrator create-tenant acme [--version-name v1] [--sync] [--dry-run]
+migrator status [--tenant acme] [--strict]        # Fleet overview (--strict exits 1 on drift/failure)
+migrator pending [--tenant acme] [--source-dir ref] [--type TenantMigration]
+migrator validate                                 # Verify stored checksums against source
+migrator health                                   # Check DB & loader connectivity
+migrator version                                  # Print version info (no config/DB required)
+migrator help                                     # Show usage (no config/DB required)
+```
+
+### Global flags & environment variables
+
+Global flags work before or after the subcommand (and after positional arguments like `create-tenant acme`):
+
+| Flag | Env var | Description |
+| --- | --- | --- |
+| `-configFile`, `--config-file`, `-c` | `MIGRATOR_YAML` | Path to `migrator.yaml` (default: `migrator.yaml`, container: `/data/migrator.yaml`) |
+| `--output`, `-o` | `MIGRATOR_OUTPUT` | `text` (default) or `json` (always emits one valid JSON object to `stdout`, even on errors) |
+| `--timeout` | — | Optional command deadline (e.g. `5m`, `30s`) |
+| `--termination-log` | `MIGRATOR_TERMINATION_LOG` | Write compact (<4KB) JSON result summary (e.g. `/dev/termination-log` for K8s Operators) |
+| `--version-name` | `MIGRATOR_VERSION_NAME` | Audit version name for `apply`, `sync`, `repair`, and `create-tenant` |
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success (or idempotent 0-migration no-op) |
+| `1` | Runtime error, partial/failed tenant summary (even under `onTenantFailure=continue`), health down, or `status --strict` drift |
+| `2` | Invalid CLI flags, arguments, or configuration error |
+| `3` | Checksum validation failed (`validate` or `ErrChecksumMismatch`) |
+| `4` | Database lock timeout or lock already held |
+| `130` | Interrupted by `SIGINT` / `SIGTERM` (cancels context and releases held DB locks) |
+
+See [tutorials/kubernetes-job](tutorials/kubernetes-job) for Kubernetes Job, Helm pre-upgrade hook, init container, and GitHub Actions examples.
+
 ## 📚 Go Library (pkg/migrator)
 
 Embed migrator directly in any Go application using `github.com/lukaszbudnik/migrator/v5/pkg/migrator` — including `//go:embed` migration bundles via `migrator.WithFS(...)`.
@@ -1174,6 +1220,7 @@ In-depth tutorials:
 
 | Tutorial | What you'll learn |
 | -------- | ----------------- |
+| [Running migrator as a Kubernetes Job / CI step](tutorials/kubernetes-job) | Run one-shot migrations in Kubernetes Jobs, Helm pre-upgrade hooks, init containers, and GitHub Actions. |
 | [Deploying migrator to AWS ECS](tutorials/aws-ecs) | Deploy to ECS, load migrations from S3, apply them to RDS, with secrets in AWS Secrets Manager (IAM, ECS, ECR, Secrets Manager, RDS, S3). |
 | [Deploying migrator to AWS EKS](tutorials/aws-eks) | Deploy to EKS, load migrations from S3, apply them to RDS (IAM, EKS, ECR, RDS, S3). |
 | [Deploying migrator to Azure AKS](tutorials/azure-aks) | Publish to ACR, deploy to AKS, load migrations from Blob Storage, apply them to Azure Database for PostgreSQL. |
