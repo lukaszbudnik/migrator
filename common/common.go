@@ -9,11 +9,13 @@ import (
 )
 
 const (
-	panicLevel = "PANIC"
-	errorLevel = "ERROR"
-	warnLevel  = "WARN"
-	infoLevel  = "INFO"
-	debugLevel = "DEBUG"
+	// LogLevelNone suppresses all context-scoped log output (used by CLI --output json mode).
+	LogLevelNone = "NONE"
+	panicLevel   = "PANIC"
+	errorLevel   = "ERROR"
+	warnLevel    = "WARN"
+	infoLevel    = "INFO"
+	debugLevel   = "DEBUG"
 )
 
 // RequestIDKey is used together with context for setting/getting X-Request-ID
@@ -103,6 +105,9 @@ func FindNthIndex(str string, c byte, n int) int {
 }
 
 func shouldLogMessage(configLogLevel, targetLevel string) bool {
+	if configLogLevel == LogLevelNone {
+		return false
+	}
 	// if configLogLevel and targetLevel match then log
 	if configLogLevel == targetLevel {
 		return true

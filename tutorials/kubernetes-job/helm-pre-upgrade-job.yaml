@@ -1,0 +1,51 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: "{{ .Release.Name }}-migrator"
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrator
+          image: "ghcr.io/lukaszbudnik/migrator:{{ .Values.migrator.tag | default \"latest\" }}"
+          args:
+            - apply
+            - --version-name
+            - "{{ .Chart.AppVersion }}-rev{{ .Release.Revision }}"
+            - --output
+            - json
+            - --termination-log
+            - /dev/termination-log
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          env:
+            - name: MIGRATOR_YAML
+              value: /config/migrator.yaml
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: migrations
+              mountPath: /migrations
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: "{{ .Values.migrator.configMapName }}"
+        - name: migrations
+          configMap:
+            name: "{{ .Values.migrator.migrationsConfigMapName }}"
+            # Map ConfigMap keys into source subdirectories (matching singleMigrations/tenantMigrations in migrator.yaml),
+            # e.g.:
+            # items:
+            #   - key: ref_settings.sql
+            #     path: ref/202601010001_create_settings.sql
+            #   - key: tenant_items.sql
+            #     path: tenants/202601010002_create_items.sql

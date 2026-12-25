@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo-app
+  template:
+    metadata:
+      labels:
+        app: demo-app
+    spec:
+      initContainers:
+        - name: migrator-validate
+          image: ghcr.io/lukaszbudnik/migrator:latest
+          imagePullPolicy: IfNotPresent
+          args: ["validate", "--output", "json"]
+          env:
+            - name: MIGRATOR_YAML
+              value: /config/migrator.yaml
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: migrations
+              mountPath: /migrations
+              readOnly: true
+        - name: migrator-status-gate
+          image: ghcr.io/lukaszbudnik/migrator:latest
+          imagePullPolicy: IfNotPresent
+          args: ["status", "--strict", "--output", "json"]
+          env:
+            - name: MIGRATOR_YAML
+              value: /config/migrator.yaml
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: migrations
+              mountPath: /migrations
+              readOnly: true
+      containers:
+        - name: app
+          image: busybox:1.36.1
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "echo 'App started after migrations verified'; sleep 3600"]
+          readinessProbe:
+            exec:
+              command: ["true"]
+            initialDelaySeconds: 1
+            periodSeconds: 5
+      volumes:
+        - name: config
+          configMap:
+            name: migrator-config
+        - name: migrations
+          configMap:
+            name: migrator-migrations
+            items:
+              - key: ref_settings.sql
+                path: ref/202601010001_create_settings.sql
+              - key: tenant_items.sql
+                path: tenants/202601010002_create_items.sql

@@ -1,0 +1,95 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init-sql
+data:
+  01-tenants.sql: |
+    CREATE SCHEMA IF NOT EXISTS migrator;
+    CREATE TABLE IF NOT EXISTS migrator.migrator_tenants (
+      name varchar(100) PRIMARY KEY
+    );
+    INSERT INTO migrator.migrator_tenants (name) VALUES ('acme'), ('globex')
+      ON CONFLICT (name) DO NOTHING;
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-demo
+  template:
+    metadata:
+      labels:
+        app: postgres-demo
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          env:
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_PASSWORD
+              value: supersecret
+            - name: POSTGRES_DB
+              value: migrator
+          ports:
+            - containerPort: 5432
+          volumeMounts:
+            - name: init-sql
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "migrator"]
+            initialDelaySeconds: 2
+            periodSeconds: 3
+      volumes:
+        - name: init-sql
+          configMap:
+            name: postgres-init-sql
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-demo
+spec:
+  selector:
+    app: postgres-demo
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: migrator-config
+data:
+  migrator.yaml: |
+    baseLocation: /migrations
+    driver: postgres
+    dataSource: "user=postgres password=supersecret dbname=migrator host=postgres-demo port=5432 sslmode=disable"
+    singleMigrations:
+      - ref
+    tenantMigrations:
+      - tenants
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: migrator-migrations
+data:
+  ref_settings.sql: |
+    create schema if not exists ref;
+    create table if not exists ref.settings (
+      key text primary key,
+      value text not null
+    );
+  tenant_items.sql: |
+    create schema if not exists {schema};
+    create table if not exists {schema}.items (
+      id serial primary key,
+      name text not null
+    );
