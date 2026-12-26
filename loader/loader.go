@@ -43,14 +43,17 @@ func IsUndoFile(name string) bool {
 	return ok
 }
 
+func splitDirName(file string) (dir, name string) {
+	idx := strings.LastIndexAny(file, "/\\")
+	if idx >= 0 {
+		return file[:idx+1], file[idx+1:]
+	}
+	return "", file
+}
+
 // ForwardFileForUndo maps a full undo migration file path to its paired forward file path.
 func ForwardFileForUndo(file string) (string, bool) {
-	idx := strings.LastIndexAny(file, "/\\")
-	dir, name := "", file
-	if idx >= 0 {
-		dir = file[:idx+1]
-		name = file[idx+1:]
-	}
+	dir, name := splitDirName(file)
 	fwd, ok := ForwardNameForUndo(name)
 	if !ok {
 		return "", false
@@ -60,12 +63,7 @@ func ForwardFileForUndo(file string) (string, bool) {
 
 // UndoFileFor returns the expected {base}.undo.{ext} sidecar path for a forward migration file path.
 func UndoFileFor(forwardFile string) string {
-	idx := strings.LastIndexAny(forwardFile, "/\\")
-	dir, name := "", forwardFile
-	if idx >= 0 {
-		dir = forwardFile[:idx+1]
-		name = forwardFile[idx+1:]
-	}
+	dir, name := splitDirName(forwardFile)
 	ext := path.Ext(name)
 	if ext == "" {
 		return dir + name + ".undo"
@@ -106,6 +104,13 @@ func normalizeCtx(ctx context.Context) context.Context {
 func checksumSHA256(contents []byte) string {
 	sum := sha256.Sum256(contents)
 	return hex.EncodeToString(sum[:])
+}
+
+func (bl *baseLoader) loadPhases(wantUndo bool, loadFn func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error) ([]types.Migration, error) {
+	if wantUndo {
+		return bl.loadUndoPhases(loadFn)
+	}
+	return bl.loadAllPhases(loadFn)
 }
 
 func (bl *baseLoader) loadAllPhases(loadFn func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error) ([]types.Migration, error) {

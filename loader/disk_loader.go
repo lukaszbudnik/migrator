@@ -36,13 +36,9 @@ func (dl *diskLoader) getMigrations(ctx context.Context, wantUndo bool) ([]types
 		return nil, fmt.Errorf("could not convert baseLocation to absolute path: %w", err)
 	}
 
-	loadFn := func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+	return dl.loadPhases(wantUndo, func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
 		return dl.readFromDirs(ctx, target, dl.getDirs(absBaseDir, dirs), migrationType, wantUndo)
-	}
-	if wantUndo {
-		return dl.loadUndoPhases(loadFn)
-	}
-	return dl.loadAllPhases(loadFn)
+	})
 }
 
 func (dl *diskLoader) HealthCheck(ctx context.Context) error {

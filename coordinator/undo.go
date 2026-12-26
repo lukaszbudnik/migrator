@@ -235,6 +235,33 @@ func sortFilesReverseCanonical(files []string, samples map[string]types.DBMigrat
 	})
 }
 
+type undoFileGroup struct {
+	order   []string
+	samples map[string]types.DBMigration
+	schemas map[string][]string
+	seen    map[migrationSchemaKey]bool
+}
+
+func newUndoFileGroup() *undoFileGroup {
+	return &undoFileGroup{
+		samples: make(map[string]types.DBMigration),
+		schemas: make(map[string][]string),
+		seen:    make(map[migrationSchemaKey]bool),
+	}
+}
+
+func (g *undoFileGroup) add(dbm types.DBMigration) {
+	k := migrationSchemaKey{file: dbm.File, schema: dbm.Schema}
+	if _, exists := g.samples[dbm.File]; !exists {
+		g.samples[dbm.File] = dbm
+		g.order = append(g.order, dbm.File)
+	}
+	if !g.seen[k] {
+		g.seen[k] = true
+		g.schemas[dbm.File] = append(g.schemas[dbm.File], dbm.Schema)
+	}
+}
+
 func buildUndoPlan(st undoState, selected []int32, undoMigrations []types.Migration, opts VersionOptions) ([]types.PlannedMigration, error) {
 	lookupUndo := buildUndoLookup(undoMigrations)
 
@@ -249,39 +276,22 @@ func buildUndoPlan(st undoState, selected []int32, undoMigrations []types.Migrat
 			items = append(items, st.failedByVer[vid]...)
 		}
 		sort.Slice(items, func(i, j int) bool {
-			return items[i].ID > items[j].ID
+			if items[i].ID != items[j].ID {
+				return items[i].ID > items[j].ID
+			}
+			if items[i].Schema != items[j].Schema {
+				return items[i].Schema > items[j].Schema
+			}
+			return items[i].File > items[j].File
 		})
 
-		var tenantOrder []string
-		tenantSchemas := make(map[string][]string)
-		tenantSample := make(map[string]types.DBMigration)
-		tenantSeenSchema := make(map[migrationSchemaKey]bool)
-
-		var singleOrder []string
-		singleSample := make(map[string]types.DBMigration)
-		singleSchemas := make(map[string][]string)
-		singleSeenSchema := make(map[migrationSchemaKey]bool)
-
+		tenantGroup := newUndoFileGroup()
+		singleGroup := newUndoFileGroup()
 		for _, dbm := range items {
-			k := migrationSchemaKey{file: dbm.File, schema: dbm.Schema}
 			if dbm.MigrationType == types.MigrationTypeTenantMigration {
-				if _, exists := tenantSample[dbm.File]; !exists {
-					tenantSample[dbm.File] = dbm
-					tenantOrder = append(tenantOrder, dbm.File)
-				}
-				if !tenantSeenSchema[k] {
-					tenantSeenSchema[k] = true
-					tenantSchemas[dbm.File] = append(tenantSchemas[dbm.File], dbm.Schema)
-				}
+				tenantGroup.add(dbm)
 			} else {
-				if _, exists := singleSample[dbm.File]; !exists {
-					singleSample[dbm.File] = dbm
-					singleOrder = append(singleOrder, dbm.File)
-				}
-				if !singleSeenSchema[k] {
-					singleSeenSchema[k] = true
-					singleSchemas[dbm.File] = append(singleSchemas[dbm.File], dbm.Schema)
-				}
+				singleGroup.add(dbm)
 			}
 		}
 
@@ -289,10 +299,10 @@ func buildUndoPlan(st undoState, selected []int32, undoMigrations []types.Migrat
 		// rather than cross-tenant auto-increment ID, which can invert under concurrent workers.
 		// Single-schema migrations always execute sequentially on 1 thread, so non-zero DBMigration.ID
 		// reflects exact config.SingleMigrations order even when dir names are non-alphabetical.
-		sortFilesReverseCanonical(tenantOrder, tenantSample)
-		sort.Slice(singleOrder, func(i, j int) bool {
-			a := singleSample[singleOrder[i]]
-			b := singleSample[singleOrder[j]]
+		sortFilesReverseCanonical(tenantGroup.order, tenantGroup.samples)
+		sort.Slice(singleGroup.order, func(i, j int) bool {
+			a := singleGroup.samples[singleGroup.order[i]]
+			b := singleGroup.samples[singleGroup.order[j]]
 			if a.ID != b.ID && a.ID > 0 && b.ID > 0 {
 				return a.ID > b.ID
 			}
@@ -304,9 +314,9 @@ func buildUndoPlan(st undoState, selected []int32, undoMigrations []types.Migrat
 			return a.File > b.File
 		})
 
-		appendGroup := func(order []string, samples map[string]types.DBMigration, schemas map[string][]string) {
-			for _, f := range order {
-				dbm := samples[f]
+		appendGroup := func(g *undoFileGroup) {
+			for _, f := range g.order {
+				dbm := g.samples[f]
 				undoSrc, ok := lookupUndo(dbm)
 				if !ok {
 					expected := loader.UndoFileFor(dbm.File)
@@ -325,14 +335,14 @@ func buildUndoPlan(st undoState, selected []int32, undoMigrations []types.Migrat
 						Contents:      undoSrc.Contents,
 						CheckSum:      undoSrc.CheckSum,
 					},
-					Schemas: schemas[f],
+					Schemas: g.schemas[f],
 				})
 			}
 		}
 
 		// Reverse dependency order: tenant migrations first, then single-schema migrations.
-		appendGroup(tenantOrder, tenantSample, tenantSchemas)
-		appendGroup(singleOrder, singleSample, singleSchemas)
+		appendGroup(tenantGroup)
+		appendGroup(singleGroup)
 	}
 
 	if len(missingFiles) > 0 {

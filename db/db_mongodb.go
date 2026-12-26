@@ -495,6 +495,15 @@ func (mc *mongoDBConnector) updateVersionStatus(ctx context.Context, mdb *mongo.
 	}
 }
 
+func (mc *mongoDBConnector) recordFailedMigrationStandalone(ctx context.Context, mdb *mongo.Database, versionID int32, m types.Migration, schema, errMsg string) {
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
+	recErr := mc.recordMigration(auditCtx, mdb, versionID, m, schema, types.MigrationStatusFailed, errMsg)
+	cancel()
+	if recErr != nil {
+		common.LogError(ctx, "Failed to record failed MongoDB migration %s on %s: %v", m.File, schema, recErr)
+	}
+}
+
 func (mc *mongoDBConnector) executeMongoSchemaTask(ctx context.Context, client *mongo.Client, mdb *mongo.Database, versionID int32, action types.Action, task schemaTask, isTenant bool) schemaRunOutcome {
 	outcome := schemaRunOutcome{schema: task.schema, isTenant: isTenant}
 	for _, item := range task.items {
@@ -507,12 +516,7 @@ func (mc *mongoDBConnector) executeMongoSchemaTask(ctx context.Context, client *
 				mCopy := m
 				outcome.failedMig = &mCopy
 				outcome.failedErr = err
-				auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
-				recErr := mc.recordMigration(auditCtx, mdb, versionID, mCopy, task.schema, types.MigrationStatusFailed, err.Error())
-				cancel()
-				if recErr != nil {
-					common.LogError(ctx, "Failed to record failed MongoDB migration %s on %s: %v", mCopy.File, task.schema, recErr)
-				}
+				mc.recordFailedMigrationStandalone(ctx, mdb, versionID, mCopy, task.schema, err.Error())
 				return outcome
 			}
 		}
@@ -1057,6 +1061,13 @@ func (mc *mongoDBConnector) executeMongoDBCommand(ctx context.Context, client *m
 	}
 }
 
+func replaceNewDateExtJSON(jsJSON string) string {
+	if !strings.Contains(jsJSON, "new Date()") {
+		return jsJSON
+	}
+	return strings.ReplaceAll(jsJSON, "new Date()", fmt.Sprintf("{\"$date\":\"%s\"}", time.Now().Format(time.RFC3339Nano)))
+}
+
 // handleInsertOne executes insertOne operation
 func (mc *mongoDBConnector) handleInsertOne(ctx context.Context, col *mongo.Collection, args string) error {
 	// Extract JSON document from insertOne({...})
@@ -1068,8 +1079,8 @@ func (mc *mongoDBConnector) handleInsertOne(ctx context.Context, col *mongo.Coll
 
 	jsonDoc := args[start : end+1]
 
-	// Convert JavaScript object notation to proper JSON
-	jsonDoc = mc.jsToJSON(jsonDoc)
+	// Convert JavaScript object notation to proper JSON and substitute new Date()
+	jsonDoc = replaceNewDateExtJSON(mc.jsToJSON(jsonDoc))
 
 	// Parse JSON to BSON
 	var doc bson.M
@@ -1226,10 +1237,7 @@ func (mc *mongoDBConnector) handleUpdate(ctx context.Context, col *mongo.Collect
 	}
 
 	updateJSON := remaining[updateStart : updateEnd+1]
-	updateJSON = mc.jsToJSON(updateJSON)
-
-	// Handle new Date() - replace with current time in extended JSON format
-	updateJSON = strings.ReplaceAll(updateJSON, "new Date()", fmt.Sprintf("{\"$date\":\"%s\"}", time.Now().Format(time.RFC3339Nano)))
+	updateJSON = replaceNewDateExtJSON(mc.jsToJSON(updateJSON))
 
 	// Parse update document
 	var update bson.M

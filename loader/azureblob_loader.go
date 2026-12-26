@@ -123,17 +123,13 @@ func (abl *azureBlobLoader) getMigrations(ctx context.Context, wantUndo bool) ([
 }
 
 func (abl *azureBlobLoader) doGetSourceMigrations(ctx context.Context, client AzureBlobClient, containerName, optionalPrefixes string, wantUndo bool) ([]types.Migration, error) {
-	loaderFn := func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+	return abl.loadPhases(wantUndo, func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
 		objects, err := abl.getObjectList(ctx, client, containerName, optionalPrefixes, dirs)
 		if err != nil {
 			return err
 		}
 		return abl.getObjects(ctx, client, containerName, target, objects, migrationType, wantUndo)
-	}
-	if wantUndo {
-		return abl.loadUndoPhases(loaderFn)
-	}
-	return abl.loadAllPhases(loaderFn)
+	})
 }
 
 func (abl *azureBlobLoader) getObjectList(ctx context.Context, client AzureBlobClient, containerName, optionalPrefixes string, prefixes []string) ([]string, error) {

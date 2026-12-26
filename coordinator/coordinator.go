@@ -510,9 +510,9 @@ func (c *coordinator) CreateVersionWithOptions(ctx context.Context, versionName 
 	}
 
 	if action == types.ActionUndo {
-		if c.metrics != nil {
+		if c.metrics != nil && !dryRun && version != nil {
 			c.metrics.IncrementGaugeValue("versions_created", []string{})
-			if !dryRun {
+			if summary.MigrationsGrandTotal > 0 {
 				// GetStatus refreshes status gauges internally via updateStatusMetrics.
 				_, _ = c.GetStatus(ctx, nil)
 			}

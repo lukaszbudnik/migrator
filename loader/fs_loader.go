@@ -77,13 +77,9 @@ func (fl *fsLoader) getMigrations(ctx context.Context, wantUndo bool) ([]types.M
 	}
 
 	baseDir := fl.normalizeBaseLocation()
-	loadFn := func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+	return fl.loadPhases(wantUndo, func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
 		return fl.readFromDirs(ctx, target, fl.getDirs(baseDir, dirs), migrationType, wantUndo)
-	}
-	if wantUndo {
-		return fl.loadUndoPhases(loadFn)
-	}
-	return fl.loadAllPhases(loadFn)
+	})
 }
 
 // HealthCheck verifies that the root baseLocation and all configured migration directories exist in the fs.FS.

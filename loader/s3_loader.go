@@ -152,17 +152,13 @@ func (s3l *s3Loader) doGetSourceMigrations(ctx context.Context, client S3APIClie
 		optionalPrefixes = strings.Join(bucketWithPrefixes[1:], "/")
 	}
 
-	loaderFn := func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+	return s3l.loadPhases(wantUndo, func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
 		objects, err := s3l.getObjectList(ctx, client, bucket, optionalPrefixes, dirs)
 		if err != nil {
 			return err
 		}
 		return s3l.getObjects(ctx, client, bucket, target, objects, migrationType, wantUndo)
-	}
-	if wantUndo {
-		return s3l.loadUndoPhases(loaderFn)
-	}
-	return s3l.loadAllPhases(loaderFn)
+	})
 }
 
 func (s3l *s3Loader) getObjectList(ctx context.Context, client S3APIClient, bucket, optionalPrefixes string, prefixes []string) ([]*string, error) {

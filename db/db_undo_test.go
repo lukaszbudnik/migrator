@@ -3,11 +3,14 @@ package db
 import (
 	"context"
 	"errors"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/lukaszbudnik/migrator/v5/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func TestSplitSQLStatements(t *testing.T) {
@@ -177,4 +180,25 @@ func TestExtractFirstObjectAndMalformedDropIndex(t *testing.T) {
 	err = mc.handleDropIndex(context.Background(), nil, `("")`)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "empty index name")
+}
+
+func TestMongoCommentedInsertOneWithNewDate(t *testing.T) {
+	raw, err := os.ReadFile("../test/migrations-mongodb/tenants/002_add_tenant_data.js")
+	require.NoError(t, err)
+
+	cmds := splitMongoCommands(string(raw))
+	require.Len(t, cmds, 3)
+	assert.True(t, strings.HasPrefix(cmds[2], "db.products.insertOne("), "commented insertOne must be stripped to db.products.insertOne, got %q", cmds[2])
+
+	mc := &mongoDBConnector{}
+	start := strings.Index(cmds[2], "{")
+	end := strings.LastIndex(cmds[2], "}")
+	require.NotEqual(t, -1, start)
+	require.Greater(t, end, start)
+
+	jsonDoc := replaceNewDateExtJSON(mc.jsToJSON(cmds[2][start : end+1]))
+	var doc bson.M
+	require.NoError(t, bson.UnmarshalExtJSON([]byte(jsonDoc), false, &doc))
+	assert.Equal(t, "PROD-001", doc["sku"])
+	assert.NotNil(t, doc["created"])
 }

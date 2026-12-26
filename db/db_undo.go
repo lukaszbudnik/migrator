@@ -350,7 +350,7 @@ func splitMongoCommands(contents string) []string {
 	flush := func() {
 		s := strings.TrimSpace(buf.String())
 		buf.Reset()
-		if s != "" && hasExecutableCode(s, "//") {
+		if s != "" {
 			cmds = append(cmds, s)
 		}
 	}
@@ -424,23 +424,27 @@ func (bc *baseConnector) insertMigrationStandaloneWithStatus(ctx context.Context
 	return err
 }
 
-func (bc *baseConnector) executeUndoSchemaTaskContinueOnError(ctx context.Context, sqlDB *sql.DB, versionID int32, task schemaTask, isTenant bool) schemaRunOutcome {
+type continueOnErrorRunner struct {
+	driverLabel  string
+	targetLabel  string
+	itemLabel    string
+	placeholder  string
+	split        func(rendered string) []string
+	execItem     func(stmt string) error
+	recordFailed func(m types.Migration, errMsg string)
+	recordUndone func(m types.Migration, errSummary string) error
+}
+
+func runContinueOnErrorTask(ctx context.Context, task schemaTask, isTenant bool, r continueOnErrorRunner) schemaRunOutcome {
 	outcome := schemaRunOutcome{schema: task.schema, isTenant: isTenant}
-	schemaPlaceHolder := bc.getSchemaPlaceHolder()
-	driverLower := ""
-	if bc.dialect != nil {
-		driverLower = strings.ToLower(bc.dialect.GetDriverName())
-	}
-	allowBackslashEscape := strings.Contains(driverLower, "mysql")
-	allowBracketIdent := strings.Contains(driverLower, "mssql") || strings.Contains(driverLower, "sqlserver")
 
 	for _, item := range task.items {
 		if ctx.Err() != nil {
 			return outcome
 		}
 		m := item.migration
-		rendered := strings.ReplaceAll(m.Contents, schemaPlaceHolder, task.schema)
-		stmts := splitSQLStatementsForDialect(rendered, allowBackslashEscape, allowBracketIdent)
+		rendered := strings.ReplaceAll(m.Contents, r.placeholder, task.schema)
+		stmts := r.split(rendered)
 		var warnings []string
 
 		for idx, stmt := range stmts {
@@ -448,25 +452,25 @@ func (bc *baseConnector) executeUndoSchemaTaskContinueOnError(ctx context.Contex
 				mCopy := m
 				outcome.failedMig = &mCopy
 				outcome.failedErr = err
-				bc.insertFailedMigrationStandalone(ctx, sqlDB, versionID, mCopy, task.schema, err.Error())
+				r.recordFailed(mCopy, err.Error())
 				return outcome
 			}
-			if _, err := sqlDB.ExecContext(ctx, stmt); err != nil {
+			if err := r.execItem(stmt); err != nil {
 				if ctx.Err() != nil {
 					mCopy := m
 					outcome.failedMig = &mCopy
 					outcome.failedErr = err
-					bc.insertFailedMigrationStandalone(ctx, sqlDB, versionID, mCopy, task.schema, err.Error())
+					r.recordFailed(mCopy, err.Error())
 					return outcome
 				}
-				msg := fmt.Sprintf("statement %d failed: %v", idx+1, err)
+				msg := fmt.Sprintf("%s %d failed: %v", r.itemLabel, idx+1, err)
 				warnings = append(warnings, msg)
-				common.LogWarn(ctx, "Undo continue-on-error warning for %s on schema %s: %s", m.File, task.schema, msg)
+				common.LogWarn(ctx, "%s undo continue-on-error warning for %s on %s %s: %s", r.driverLabel, m.File, r.targetLabel, task.schema, msg)
 			}
 		}
 
 		errSummary := strings.Join(warnings, "; ")
-		if err := bc.insertMigrationStandaloneWithStatus(ctx, sqlDB, versionID, m, task.schema, types.MigrationStatusUndone, errSummary); err != nil {
+		if err := r.recordUndone(m, errSummary); err != nil {
 			mCopy := m
 			outcome.failedMig = &mCopy
 			outcome.failedErr = fmt.Errorf("failed to record undone migration metadata: %w", err)
@@ -475,6 +479,35 @@ func (bc *baseConnector) executeUndoSchemaTaskContinueOnError(ctx context.Contex
 		outcome.applied = append(outcome.applied, item)
 	}
 	return outcome
+}
+
+func (bc *baseConnector) executeUndoSchemaTaskContinueOnError(ctx context.Context, sqlDB *sql.DB, versionID int32, task schemaTask, isTenant bool) schemaRunOutcome {
+	driverLower := ""
+	if bc.dialect != nil {
+		driverLower = strings.ToLower(bc.dialect.GetDriverName())
+	}
+	allowBackslashEscape := strings.Contains(driverLower, "mysql")
+	allowBracketIdent := strings.Contains(driverLower, "mssql") || strings.Contains(driverLower, "sqlserver")
+
+	return runContinueOnErrorTask(ctx, task, isTenant, continueOnErrorRunner{
+		driverLabel: "SQL",
+		targetLabel: "schema",
+		itemLabel:   "statement",
+		placeholder: bc.getSchemaPlaceHolder(),
+		split: func(rendered string) []string {
+			return splitSQLStatementsForDialect(rendered, allowBackslashEscape, allowBracketIdent)
+		},
+		execItem: func(stmt string) error {
+			_, err := sqlDB.ExecContext(ctx, stmt)
+			return err
+		},
+		recordFailed: func(m types.Migration, errMsg string) {
+			bc.insertFailedMigrationStandalone(ctx, sqlDB, versionID, m, task.schema, errMsg)
+		},
+		recordUndone: func(m types.Migration, errSummary string) error {
+			return bc.insertMigrationStandaloneWithStatus(ctx, sqlDB, versionID, m, task.schema, types.MigrationStatusUndone, errSummary)
+		},
+	})
 }
 
 func (bc *baseConnector) createVersionUndoContinueOnError(ctx context.Context, sqlDB *sql.DB, versionName string, plan []types.PlannedMigration, totalTenants int32) (*types.Summary, *types.Version, error) {
@@ -508,58 +541,28 @@ func (bc *baseConnector) createVersionUndoContinueOnError(ctx context.Context, s
 }
 
 func (mc *mongoDBConnector) executeMongoUndoSchemaTaskContinueOnError(ctx context.Context, client *mongo.Client, mdb *mongo.Database, versionID int32, task schemaTask, isTenant bool) schemaRunOutcome {
-	outcome := schemaRunOutcome{schema: task.schema, isTenant: isTenant}
 	schemaPlaceHolder := mc.config.SchemaPlaceHolder
 	if schemaPlaceHolder == "" {
 		schemaPlaceHolder = defaultSchemaPlaceHolder
 	}
+	targetDB := client.Database(task.schema)
 
-	for _, item := range task.items {
-		if ctx.Err() != nil {
-			return outcome
-		}
-		m := item.migration
-		rendered := strings.ReplaceAll(m.Contents, schemaPlaceHolder, task.schema)
-		cmds := splitMongoCommands(rendered)
-		targetDB := client.Database(task.schema)
-		var warnings []string
-
-		for idx, cmd := range cmds {
-			if err := ctx.Err(); err != nil {
-				mCopy := m
-				outcome.failedMig = &mCopy
-				outcome.failedErr = err
-				auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
-				_ = mc.recordMigration(auditCtx, mdb, versionID, mCopy, task.schema, types.MigrationStatusFailed, err.Error())
-				cancel()
-				return outcome
-			}
-			if err := mc.executeMongoDBCommand(ctx, client, targetDB, cmd); err != nil {
-				if ctx.Err() != nil {
-					mCopy := m
-					outcome.failedMig = &mCopy
-					outcome.failedErr = err
-					auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLockReleaseTimeout)
-					_ = mc.recordMigration(auditCtx, mdb, versionID, mCopy, task.schema, types.MigrationStatusFailed, err.Error())
-					cancel()
-					return outcome
-				}
-				msg := fmt.Sprintf("command %d failed: %v", idx+1, err)
-				warnings = append(warnings, msg)
-				common.LogWarn(ctx, "MongoDB undo continue-on-error warning for %s on database %s: %s", m.File, task.schema, msg)
-			}
-		}
-
-		errSummary := strings.Join(warnings, "; ")
-		if err := mc.recordMigration(ctx, mdb, versionID, m, task.schema, types.MigrationStatusUndone, errSummary); err != nil {
-			mCopy := m
-			outcome.failedMig = &mCopy
-			outcome.failedErr = fmt.Errorf("failed to record undone migration metadata: %w", err)
-			return outcome
-		}
-		outcome.applied = append(outcome.applied, item)
-	}
-	return outcome
+	return runContinueOnErrorTask(ctx, task, isTenant, continueOnErrorRunner{
+		driverLabel: "MongoDB",
+		targetLabel: "database",
+		itemLabel:   "command",
+		placeholder: schemaPlaceHolder,
+		split:       splitMongoCommands,
+		execItem: func(cmd string) error {
+			return mc.executeMongoDBCommand(ctx, client, targetDB, cmd)
+		},
+		recordFailed: func(m types.Migration, errMsg string) {
+			mc.recordFailedMigrationStandalone(ctx, mdb, versionID, m, task.schema, errMsg)
+		},
+		recordUndone: func(m types.Migration, errSummary string) error {
+			return mc.recordMigration(ctx, mdb, versionID, m, task.schema, types.MigrationStatusUndone, errSummary)
+		},
+	})
 }
 
 // extractFirstObject slices the first balanced {...} JSON/JS object starting at or after s[0],
