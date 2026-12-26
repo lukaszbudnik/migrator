@@ -93,12 +93,13 @@ type MigrationStatus string
 const (
 	MigrationStatusApplied MigrationStatus = "applied"
 	MigrationStatusFailed  MigrationStatus = "failed"
+	MigrationStatusUndone  MigrationStatus = "undone"
 )
 
 // NormalizeMigrationStatus maps empty/legacy values to MigrationStatusApplied
 func NormalizeMigrationStatus(s string) MigrationStatus {
 	switch MigrationStatus(s) {
-	case MigrationStatusApplied, MigrationStatusFailed:
+	case MigrationStatusApplied, MigrationStatusFailed, MigrationStatusUndone:
 		return MigrationStatus(s)
 	default:
 		return MigrationStatusApplied
@@ -227,6 +228,8 @@ const (
 	ActionSync
 	// ActionRepair records updated checksums for modified already-applied migrations without executing them
 	ActionRepair
+	// ActionUndo reverts previously applied migrations using paired {name}.undo.{ext} files
+	ActionUndo
 )
 
 // ImplementsGraphQLType maps Action Go type
@@ -244,6 +247,8 @@ func (a Action) String() string {
 		return "Apply"
 	case ActionRepair:
 		return "Repair"
+	case ActionUndo:
+		return "Undo"
 	default:
 		return fmt.Sprintf("Unknown(%d)", int(a))
 	}
@@ -259,6 +264,8 @@ func (a *Action) UnmarshalGraphQL(input interface{}) error {
 			*a = ActionApply
 		case "Repair":
 			*a = ActionRepair
+		case "Undo":
+			*a = ActionUndo
 		default:
 			return fmt.Errorf("unknown Action literal: %v", str)
 		}
@@ -269,9 +276,11 @@ func (a *Action) UnmarshalGraphQL(input interface{}) error {
 
 // VersionInput is used by GraphQL to create new version in DB
 type VersionInput struct {
-	VersionName string
-	Action      Action
-	DryRun      bool
+	VersionName     string
+	Action          Action
+	DryRun          bool
+	TargetVersion   *int32
+	ContinueOnError bool
 }
 
 // TenantInput is used by GraphQL to create a new tenant in DB

@@ -19,6 +19,7 @@ const (
 	ActionApply  Action = types.ActionApply
 	ActionSync   Action = types.ActionSync
 	ActionRepair Action = types.ActionRepair
+	ActionUndo   Action = types.ActionUndo
 )
 
 // MigrationType identifies whether a migration or script targets a single schema or all tenants.
@@ -47,6 +48,7 @@ type MigrationStatus = types.MigrationStatus
 const (
 	MigrationStatusApplied MigrationStatus = types.MigrationStatusApplied
 	MigrationStatusFailed  MigrationStatus = types.MigrationStatusFailed
+	MigrationStatusUndone  MigrationStatus = types.MigrationStatusUndone
 )
 
 // HealthStatus represents the UP/DOWN state of a health check.
@@ -81,14 +83,28 @@ type (
 // ApplyOptions configures Apply and CreateTenant calls.
 // The zero value of Action is ActionApply.
 type ApplyOptions struct {
-	VersionName string
-	Action      Action
-	DryRun      bool
+	VersionName     string
+	Action          Action
+	DryRun          bool
+	TargetVersion   *int32
+	ContinueOnError bool
+}
+
+// UndoOptions configures Undo calls.
+// When TargetVersion is nil, only the most recent active version is reverted.
+// When TargetVersion > 0, active versions down through TargetVersion (inclusive) are reverted.
+// When TargetVersion == 0, all active versions are reverted.
+type UndoOptions struct {
+	VersionName     string
+	TargetVersion   *int32
+	ContinueOnError bool
+	DryRun          bool
 }
 
 // Service defines the public operations exposed by migrator.
 type Service interface {
 	Apply(ctx context.Context, opts ApplyOptions) (*CreateResults, error)
+	Undo(ctx context.Context, opts UndoOptions) (*CreateResults, error)
 	CreateTenant(ctx context.Context, tenant string, opts ApplyOptions) (*CreateResults, error)
 	Status(ctx context.Context, tenant *string) (StatusOverview, error)
 	Pending(ctx context.Context, filters *PendingMigrationFilters) ([]PendingMigration, error)

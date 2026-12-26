@@ -67,7 +67,7 @@ See [examples/embed](../examples/embed) for a complete runnable project (`go tes
 
 ## API highlights
 
-- **Full `Service` interface:** `Apply`, `CreateTenant`, `Status`, `Pending`, `Validate`, `Tenants`, `Versions`, `VersionByID`, `DBMigrationByID`, `SourceMigrations`, `SourceMigrationByFile`, `HealthCheck`, and idempotent `Close`.
+- **Full `Service` interface:** `Apply`, `Undo`, `CreateTenant`, `Status`, `Pending`, `Validate`, `Tenants`, `Versions`, `VersionByID`, `DBMigrationByID`, `SourceMigrations`, `SourceMigrationByFile`, `HealthCheck`, and idempotent `Close`. See [undo.md](undo.md) for `UndoOptions` (`TargetVersion` inclusive semantics and `ContinueOnError` recovery mode).
 - **Concurrency & context safety:** `*Migrator` is safe for concurrent use across goroutines — read-only queries run concurrently while `Apply` and `CreateTenant` serialize up to `Config.LockTimeout`. `New(ctx, ...)` never stores `ctx`; every method propagates its own per-call `ctx`.
 - **Partial results on failure:** Under `onTenantFailure: stop` in granular SQL modes (`tenant` / `migration`) or MongoDB, a mid-run failure returns both partial `*CreateResults` and a non-nil `error` without incrementing success metrics or triggering success webhooks.
 - **Config helpers:** `LoadConfigFile(path)` and `LoadConfigBytes(data)` reuse migrator's YAML schema, validation, and `${ENV}` substitution.
@@ -82,3 +82,4 @@ See [examples/embed](../examples/embed) for a complete runnable project (`go tes
   - `ErrNotFound`
   - `ErrInvalidAction`
   - `ErrClosed`
+  - `ErrMissingUndoMigration`

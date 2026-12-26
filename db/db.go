@@ -29,6 +29,7 @@ type Connector interface {
 	GetAppliedMigrations(ctx context.Context) ([]types.DBMigration, error)
 	CreateVersion(ctx context.Context, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error)
 	CreateVersionWithPlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error)
+	ExecutePlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool, opts PlanOptions) (*types.Summary, *types.Version, error)
 	CreateTenant(ctx context.Context, tenant string, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error)
 	AcquireLock(ctx context.Context) error
 	ReleaseLock(ctx context.Context) error
@@ -757,7 +758,7 @@ func (bc *baseConnector) GetAppliedMigrations(ctx context.Context) ([]types.DBMi
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("error iterating DB migrations: %w", err)
 	}
-	return dbMigrations, nil
+	return collapseActiveAppliedMigrations(dbMigrations), nil
 }
 
 func buildPlanForTenants(migrations []types.Migration, tenants []types.Tenant) []types.PlannedMigration {
@@ -839,6 +840,10 @@ func computeFinalVersionStatus(appliedTotal int32, failedTotal int32) types.Vers
 }
 
 func buildDryRunResults(versionName string, totalTenants int32, plan []types.PlannedMigration) (*types.Summary, *types.Version) {
+	return buildDryRunResultsWithStatus(versionName, totalTenants, plan, types.MigrationStatusApplied)
+}
+
+func buildDryRunResultsWithStatus(versionName string, totalTenants int32, plan []types.PlannedMigration, rowStatus types.MigrationStatus) (*types.Summary, *types.Version) {
 	now := time.Now()
 	summary := &types.Summary{
 		Status:    types.VersionStatusCompleted,
@@ -863,7 +868,7 @@ func buildDryRunResults(versionName string, totalTenants int32, plan []types.Pla
 				Migration: m,
 				ID:        syntheticID,
 				Schema:    s,
-				Status:    types.MigrationStatusApplied,
+				Status:    rowStatus,
 				Created:   graphql.Time{Time: now},
 			})
 			syntheticID++
@@ -914,6 +919,11 @@ func (bc *baseConnector) CreateVersion(ctx context.Context, versionName string, 
 
 // CreateVersionWithPlan creates a new DB version and executes each planned migration against its target schemas
 func (bc *baseConnector) CreateVersionWithPlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error) {
+	return bc.ExecutePlan(ctx, versionName, action, plan, totalTenants, dryRun, PlanOptions{})
+}
+
+// ExecutePlan executes a migration plan with optional recovery settings (e.g., ContinueOnError for ActionUndo).
+func (bc *baseConnector) ExecutePlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool, opts PlanOptions) (*types.Summary, *types.Version, error) {
 	ctx = normalizeCtx(ctx)
 	if !hasPlannedWork(plan) {
 		return &types.Summary{
@@ -930,17 +940,21 @@ func (bc *baseConnector) CreateVersionWithPlan(ctx context.Context, versionName 
 	}
 
 	mode := bc.config.GetTransactionMode()
+	if dryRun && (action == types.ActionUndo || mode != config.TransactionModeVersion) {
+		common.LogInfo(ctx, "Running in dry-run mode (action=%v, transactionMode=%s), skipping DB execution", action, mode)
+		summary, version := buildDryRunResultsWithStatus(versionName, totalTenants, plan, recordedStatusForAction(action))
+		return summary, version, nil
+	}
+
+	if action == types.ActionUndo && opts.ContinueOnError {
+		return bc.createVersionUndoContinueOnError(ctx, sqlDB, versionName, plan, totalTenants)
+	}
+
 	if mode == config.TransactionModeVersion {
 		if bc.config.GetTenantConcurrency() > 1 {
 			common.LogWarn(ctx, "tenantConcurrency=%d is ignored when transactionMode=version; use transactionMode=tenant or migration for parallel tenant execution", bc.config.GetTenantConcurrency())
 		}
 		return bc.createVersionSingleTx(ctx, sqlDB, versionName, action, plan, totalTenants, dryRun)
-	}
-
-	if dryRun {
-		common.LogInfo(ctx, "Running in dry-run mode (transactionMode=%s), skipping DB execution", mode)
-		summary, version := buildDryRunResults(versionName, totalTenants, plan)
-		return summary, version, nil
 	}
 
 	return bc.createVersionGranular(ctx, sqlDB, versionName, action, plan, totalTenants, mode)
@@ -1053,7 +1067,7 @@ func (bc *baseConnector) execMigrationStepInTx(
 	m types.Migration,
 	outcome *schemaRunOutcome,
 ) bool {
-	if action == types.ActionApply {
+	if action == types.ActionApply || action == types.ActionUndo {
 		contents := strings.ReplaceAll(m.Contents, schemaPlaceHolder, schema)
 		if _, err := tx.ExecContext(ctx, contents); err != nil {
 			_ = tx.Rollback()
@@ -1064,7 +1078,8 @@ func (bc *baseConnector) execMigrationStepInTx(
 			return false
 		}
 	}
-	if _, err := tx.ExecContext(ctx, insertMigrationSQL, m.Name, m.SourceDir, m.File, m.MigrationType, schema, m.Contents, m.CheckSum, versionID, string(types.MigrationStatusApplied), ""); err != nil {
+	recordedStatus := recordedStatusForAction(action)
+	if _, err := tx.ExecContext(ctx, insertMigrationSQL, m.Name, m.SourceDir, m.File, m.MigrationType, schema, m.Contents, m.CheckSum, versionID, string(recordedStatus), ""); err != nil {
 		_ = tx.Rollback()
 		mCopy := m
 		outcome.failedMig = &mCopy
@@ -1360,11 +1375,11 @@ func (bc *baseConnector) createVersionGranular(ctx context.Context, sqlDB *sql.D
 		return nil, nil, err
 	}
 
-	singleTasks, tenantTasks := splitPlanIntoSchemaTasks(plan)
 	stopOnFailure := bc.config.GetOnTenantFailure() == config.OnTenantFailureStop
-	allOutcomes, singleFailed, ctxErr := runSchemaTasks(ctx, singleTasks, tenantTasks, stopOnFailure, bc.config.GetTenantConcurrency(), func(task schemaTask, isTenant bool) schemaRunOutcome {
+	execTask := func(task schemaTask, isTenant bool) schemaRunOutcome {
 		return bc.executeSchemaTask(ctx, sqlDB, versionID, action, mode, task, isTenant)
-	})
+	}
+	allOutcomes, singleFailed, ctxErr := dispatchPlanExecution(ctx, action, plan, stopOnFailure, bc.config.GetTenantConcurrency(), execTask)
 	if ctxErr == nil {
 		ctxErr = ctx.Err()
 	}
@@ -1571,14 +1586,14 @@ func (bc *baseConnector) applyPlanInTx(ctx context.Context, sqlDB *sql.DB, tx *s
 		for _, s := range pm.Schemas {
 			common.LogDebug(ctx, "Applying migration type: %d, schema: %s, file: %s ", m.MigrationType, s, m.File)
 
-			if action == types.ActionApply {
+			if action == types.ActionApply || action == types.ActionUndo {
 				contents := strings.Replace(m.Contents, schemaPlaceHolder, s, -1)
 				if _, err = tx.ExecContext(ctx, contents); err != nil {
 					return nil, &migrationExecFailure{migration: m, schema: s, err: err}, nil
 				}
 			}
 
-			if _, err = txInsert.ExecContext(ctx, m.Name, m.SourceDir, m.File, m.MigrationType, s, m.Contents, m.CheckSum, versionID, string(types.MigrationStatusApplied), ""); err != nil {
+			if _, err = txInsert.ExecContext(ctx, m.Name, m.SourceDir, m.File, m.MigrationType, s, m.Contents, m.CheckSum, versionID, string(recordedStatusForAction(action)), ""); err != nil {
 				return nil, nil, fmt.Errorf("failed to add migration entry: %w", err)
 			}
 		}

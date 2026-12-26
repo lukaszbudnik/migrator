@@ -13,6 +13,7 @@ migrator serve                                    # Default: start HTTP/GraphQL 
 migrator apply --version-name "$SHA" [--dry-run]  # Apply pending migrations & scripts
 migrator sync --version-name "$SHA" [--dry-run]   # Mark migrations applied without executing
 migrator repair --version-name "$SHA" [--dry-run] # Update stored checksums for modified files
+migrator undo --version-name "$SHA" [--target-version <id>] [--continue-on-error] [--dry-run]
 migrator create-tenant acme [--version-name v1] [--sync] [--dry-run]
 migrator status [--tenant acme] [--strict]        # Fleet overview (--strict exits 1 on drift/failure)
 migrator pending [--tenant acme] [--source-dir ref] [--type TenantMigration]
@@ -41,8 +42,10 @@ Subcommand flags are passed after the subcommand:
 
 | Subcommand(s) | Flag | Env var | Description |
 | --- | --- | --- | --- |
-| `apply`, `sync`, `repair`, `create-tenant` | `--version-name` | `MIGRATOR_VERSION_NAME` | Audit version name (required for `apply`/`sync`/`repair`; defaults to `create-tenant-<name>` for `create-tenant`) |
-| `apply`, `sync`, `repair`, `create-tenant` | `--dry-run` | — | Preview planned changes without committing |
+| `apply`, `sync`, `repair`, `undo`, `create-tenant` | `--version-name` | `MIGRATOR_VERSION_NAME` | Audit version name (required for `apply`/`sync`/`repair`/`undo`; defaults to `create-tenant-<name>` for `create-tenant`) |
+| `apply`, `sync`, `repair`, `undo`, `create-tenant` | `--dry-run` | — | Preview planned changes without committing (safe on all DBs) |
+| `undo` | `--target-version` | — | Optional inclusive version ID to revert down through (`0` reverts all active versions; omitted reverts only the latest active version). See [undo.md](undo.md). |
+| `undo` | `--continue-on-error` | — | Recovery mode: executes undo statements individually past errors and includes unresolved `failed` migrations (e.g. MySQL/MongoDB partial failures) |
 | `create-tenant` | `--tenant` | — | Tenant name (alternative to the positional `<name>` argument) |
 | `create-tenant` | `--sync` | — | Record tenant migrations as applied without executing SQL/JS |
 | `status` | `--tenant` | — | Filter reported tenant list and scope `--strict` checks to that tenant |
@@ -58,7 +61,7 @@ Subcommand flags are passed after the subcommand:
 | Code | Error Code (`--output json`) | Meaning |
 | --- | --- | --- |
 | `0` | — | Success (or idempotent 0-migration no-op) |
-| `1` | `migration_failed` / `status_not_ready` / `health_down` | Runtime error, partial/failed tenant summary (even under `onTenantFailure=continue`), health check `DOWN`, or `status --strict` drift |
+| `1` | `migration_failed` / `status_not_ready` / `health_down` / `missing_undo` / `not_found` | Runtime error, missing `.undo` file, unknown target version, partial/failed tenant summary (even under `onTenantFailure=continue`), health check `DOWN`, or `status --strict` drift |
 | `2` | `usage_or_config` | Invalid CLI flags, arguments, schema name, or YAML configuration error |
 | `3` | `checksum_mismatch` | Checksum validation failed (`validate` or `ErrChecksumMismatch` during `apply`/`sync`/`create-tenant`) |
 | `4` | `lock_conflict` | Database concurrency lock timeout or lock already held |

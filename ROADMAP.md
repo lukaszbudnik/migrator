@@ -261,7 +261,7 @@ These two are tightly connected and should be designed together.
 
 ## Phase 5 — Rollback & migration authoring
 
-### 5.1 Undo / down migrations ⬜
+### 5.1 Undo / down migrations ✅ (2026-12-26)
 
 *(Promoted from backlog `B3`.)*
 
@@ -281,11 +281,11 @@ These two are tightly connected and should be designed together.
 - Keep `README.md` concise and add `docs/undo.md` documenting inclusive `--target-version`, PG/SQL Server transactional DDL vs. MySQL/MongoDB defensive `IF EXISTS` DDL, and the 4-step partial-migration recovery walkthrough.
 
 **Acceptance criteria:**
-- [ ] `{name}.undo.{ext}` files are excluded from forward `apply`/`pending`/`status`/`validate` across disk, `fs.FS`, S3, and Azure Blob loaders, and pre-flight validation fails with `ErrMissingUndoMigration` before any DB change when a targeted migration lacks an `.undo` file.
-- [ ] Default `undo` reverts the latest active version in reverse dependency order (`tenantMigrations` then `singleMigrations`), `--target-version <id>` reverts inclusively down through `<id>` (`0` reverts all active versions), and `--dry-run` previews without executing destructive DDL on any driver.
-- [ ] Undone migrations are recorded with `status = 'undone'` in an immutable audit `Version`, become pending again, clear unresolved failure status, and can be edited and re-applied without checksum mismatch errors.
-- [ ] Default fail-fast mode and `--continue-on-error` statement-by-statement recovery mode (including half-applied `failed` migrations and MongoDB `deleteOne`/`deleteMany`/`dropIndex`/`drop`) are verified by unit and 4-DB integration tests across PostgreSQL, MySQL, MS SQL Server, and MongoDB.
-- [ ] Documented in `docs/undo.md` (plus `docs/cli.md`, `docs/server-api.md`, `docs/go-library.md`, `docs/configuration.md`) while keeping `README.md` concise.
+- [x] `{name}.undo.{ext}` files are excluded from forward `apply`/`pending`/`status`/`validate` across disk, `fs.FS`, S3, and Azure Blob loaders, and pre-flight validation fails with `ErrMissingUndoMigration` before any DB change when a targeted migration lacks an `.undo` file.
+- [x] Default `undo` reverts the latest active version in reverse dependency order (`tenantMigrations` then `singleMigrations`), `--target-version <id>` reverts inclusively down through `<id>` (`0` reverts all active versions), and `--dry-run` previews without executing destructive DDL on any driver.
+- [x] Undone migrations are recorded with `status = 'undone'` in an immutable audit `Version`, become pending again, clear unresolved failure status, and can be edited and re-applied without checksum mismatch errors.
+- [x] Default fail-fast mode and `--continue-on-error` statement-by-statement recovery mode (including half-applied `failed` migrations and MongoDB `deleteOne`/`deleteMany`/`dropIndex`/`drop`) are verified by unit and 4-DB integration tests across PostgreSQL, MySQL, MS SQL Server, and MongoDB.
+- [x] Documented in `docs/undo.md` (plus `docs/cli.md`, `docs/server-api.md`, `docs/go-library.md`, `docs/configuration.md`) while keeping `README.md` concise.
 
 ### 5.2 Richer placeholders & tenant metadata templating ⬜
 

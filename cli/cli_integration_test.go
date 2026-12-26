@@ -210,6 +210,45 @@ func TestCLIAllFourDatabasesIntegration(t *testing.T) {
 			code, out = runJSON("validate")
 			assert.Equal(t, cli.ExitOK, code, "validate after repair output: %v", out)
 			assert.Equal(t, true, out["ok"])
+
+			// 10. undo lifecycle: missing .undo fails upfront, dry-run is non-destructive, undo makes migration pending again
+			var undoablePath, undoableContents, undoPath, undoContents string
+			if database == "mongodb" {
+				undoablePath = filepath.Join(publicDir, fmt.Sprintf("%d_undoable.js", ts+2))
+				undoableContents = fmt.Sprintf("db.cli_undo_%d.insertOne({k: 1})", ts)
+				undoPath = filepath.Join(publicDir, fmt.Sprintf("%d_undoable.undo.js", ts+2))
+				undoContents = fmt.Sprintf("db.cli_undo_%d.drop()", ts)
+			} else {
+				undoablePath = filepath.Join(publicDir, fmt.Sprintf("%d_undoable.sql", ts+2))
+				undoableContents = fmt.Sprintf("create table cli_undo_%d (id int)", ts)
+				undoPath = filepath.Join(publicDir, fmt.Sprintf("%d_undoable.undo.sql", ts+2))
+				undoContents = fmt.Sprintf("drop table cli_undo_%d", ts)
+			}
+			require.NoError(t, os.WriteFile(undoablePath, []byte(undoableContents), 0644))
+
+			code, out = runJSON("apply", "--version-name", fmt.Sprintf("cli-pre-undo-%d", ts))
+			assert.Equal(t, cli.ExitOK, code, "pre-undo apply output: %v", out)
+			assert.Equal(t, true, out["ok"])
+
+			code, out = runJSON("undo", "--version-name", fmt.Sprintf("cli-undo-missing-%d", ts))
+			assert.Equal(t, cli.ExitFailure, code, "undo without .undo file must fail: %v", out)
+			assert.Equal(t, cli.ErrorCodeMissingUndo, out["errorCode"])
+
+			require.NoError(t, os.WriteFile(undoPath, []byte(undoContents), 0644))
+
+			code, out = runJSON("undo", "--version-name", fmt.Sprintf("cli-undo-dry-%d", ts), "--dry-run")
+			assert.Equal(t, cli.ExitOK, code, "undo --dry-run output: %v", out)
+			assert.Equal(t, true, out["ok"])
+			code, out = runJSON("pending")
+			assert.Equal(t, cli.ExitOK, code)
+			assert.Empty(t, out["pending"], "undo --dry-run must not revert applied migration")
+
+			code, out = runJSON("undo", "--version-name", fmt.Sprintf("cli-undo-%d", ts))
+			assert.Equal(t, cli.ExitOK, code, "undo output: %v", out)
+			assert.Equal(t, true, out["ok"])
+			code, out = runJSON("pending")
+			assert.Equal(t, cli.ExitOK, code)
+			assert.Len(t, out["pending"], 1, "undone migration must become pending again")
 		})
 	}
 }

@@ -42,7 +42,7 @@ type baseDialect struct {
 
 const (
 	selectVersionsSQL        = "select mv.id as vid, mv.name as vname, mv.status as vstatus, mv.created as vcreated, mm.id as mid, mm.name, mm.source_dir, mm.filename, mm.type, mm.db_schema, mm.created, mm.contents, mm.checksum, mm.status as mstatus, mm.error from %v.%v mv left join %v.%v mm on mv.id = mm.version_id order by vid desc, mid asc"
-	selectMigrationsSQL      = "select id, version_id, name, source_dir as sd, filename, type, db_schema, created, contents, checksum, status, error from %v.%v where status = 'applied' order by name, source_dir, id asc"
+	selectMigrationsSQL      = "select id, version_id, name, source_dir as sd, filename, type, db_schema, created, contents, checksum, status, error from %v.%v where status in ('applied', 'undone') order by name, source_dir, id asc"
 	selectTenantsSQL         = "select name from %v.%v"
 	createMigrationsTableSQL = `
 create table if not exists %v.%v (

@@ -324,6 +324,10 @@ enum Action {
   // Repair updates stored checksums and contents for already-applied migrations whose source files changed,
   // recording an audit version without executing any migration statements or applying pending migrations
   Repair
+  // Undo reverts active forward versions using paired {name}.undo.{ext} files, recording an audit version
+  // with status 'undone'. When targetVersion is omitted, only the latest active version is undone; when set,
+  // active versions down through targetVersion (inclusive) are undone (0 undoes all active versions).
+  Undo
 }
 enum VersionStatus {
   in_progress
@@ -334,6 +338,7 @@ enum VersionStatus {
 enum MigrationStatus {
   applied
   failed
+  undone
 }
 scalar Time
 interface Migration {
@@ -427,6 +432,10 @@ input VersionInput {
   versionName: String!
   action: Action = Apply
   dryRun: Boolean = false
+  // optional inclusive lower bound version ID for action Undo (0 reverts all active versions)
+  targetVersion: Int
+  // optional recovery mode for action Undo: executes statements individually and includes failed migrations
+  continueOnError: Boolean = false
 }
 input TenantInput {
   tenantName: String!

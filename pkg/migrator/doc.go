@@ -46,7 +46,7 @@
 // intentional breaking major release (v6.0.0). Stability guarantees within a
 // major version cover only exported symbols in pkg/migrator (New, Migrator,
 // Service, Option, WithFS, WithMetrics, Config, LoadConfigFile,
-// LoadConfigBytes, ApplyOptions, constants, Err* sentinels, and domain types).
+// LoadConfigBytes, ApplyOptions, UndoOptions, constants, Err* sentinels, and domain types).
 // Internal packages (db, coordinator, loader, data, server, notifications,
 // common, types) are excluded from stability guarantees.
 //
@@ -55,7 +55,7 @@
 // A *Migrator is safe for concurrent use by multiple goroutines. Read-only
 // methods (Status, Pending, Validate, Tenants, Versions, VersionByID,
 // DBMigrationByID, SourceMigrations, SourceMigrationByFile, HealthCheck) run
-// concurrently. Mutating calls (Apply, CreateTenant) serialize cleanly within
+// concurrently. Mutating calls (Apply, Undo, CreateTenant) serialize cleanly within
 // the same *Migrator, waiting up to Config.LockTimeout and honoring per-call
 // context cancellation. Close drains in-flight calls, releases held locks and
 // connection pools, and is idempotent; calls after Close return ErrClosed.

@@ -25,6 +25,10 @@ func (l *staticLoader) GetSourceMigrations(context.Context) ([]types.Migration, 
 	return l.migrations, nil
 }
 
+func (l *staticLoader) GetUndoMigrations(context.Context) ([]types.Migration, error) {
+	return nil, nil
+}
+
 func (l *staticLoader) HealthCheck(context.Context) error {
 	return nil
 }
@@ -32,6 +36,10 @@ func (l *staticLoader) HealthCheck(context.Context) error {
 type panickingLoader struct{}
 
 func (l *panickingLoader) GetSourceMigrations(context.Context) ([]types.Migration, error) {
+	panic("simulated loader panic while holding lock")
+}
+
+func (l *panickingLoader) GetUndoMigrations(context.Context) ([]types.Migration, error) {
 	panic("simulated loader panic while holding lock")
 }
 

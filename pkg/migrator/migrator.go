@@ -232,7 +232,25 @@ func (m *Migrator) Apply(ctx context.Context, opts ApplyOptions) (*CreateResults
 	}
 	defer release()
 
-	return m.coord.CreateVersion(ctx, opts.VersionName, opts.Action, opts.DryRun)
+	return m.coord.CreateVersionWithOptions(ctx, opts.VersionName, opts.Action, opts.DryRun, coordinator.VersionOptions{
+		TargetVersion:   opts.TargetVersion,
+		ContinueOnError: opts.ContinueOnError,
+	})
+}
+
+// Undo reverts the latest active forward version (or active versions down through TargetVersion inclusive;
+// TargetVersion 0 reverts all active versions) using paired {name}.undo.{ext} files.
+func (m *Migrator) Undo(ctx context.Context, opts UndoOptions) (*CreateResults, error) {
+	ctx, release, err := m.beginWrite(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	return m.coord.CreateVersionWithOptions(ctx, opts.VersionName, ActionUndo, opts.DryRun, coordinator.VersionOptions{
+		TargetVersion:   opts.TargetVersion,
+		ContinueOnError: opts.ContinueOnError,
+	})
 }
 
 // CreateTenant provisions a new tenant schema/database, registers it, and applies tenant migrations and scripts.
@@ -240,6 +258,9 @@ func (m *Migrator) Apply(ctx context.Context, opts ApplyOptions) (*CreateResults
 // Under onTenantFailure=stop in granular SQL modes (tenant/migration) or MongoDB, a mid-run failure
 // returns both partial *CreateResults and a non-nil error without recording success metrics or webhooks.
 func (m *Migrator) CreateTenant(ctx context.Context, tenant string, opts ApplyOptions) (*CreateResults, error) {
+	if opts.TargetVersion != nil || opts.ContinueOnError {
+		return nil, fmt.Errorf("%w: targetVersion and continueOnError are not supported on CreateTenant", ErrInvalidAction)
+	}
 	ctx, release, err := m.beginWrite(ctx)
 	if err != nil {
 		return nil, err
