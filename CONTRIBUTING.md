@@ -28,7 +28,7 @@ docker compose -f test/docker-compose-it.yaml up -d --build --wait migrator-dev
 ./test/http-integration-tests.sh
 
 # Optional: run GCS loader tests against local Firebase Storage emulator (requires firebase CLI + Java)
-go test -v ./loader -run TestGCSFirebaseEmulatorIntegration
+FIREBASE_EMULATOR_IT=1 go test -v ./loader -run TestGCSFirebaseEmulatorIntegration
 # Or inside firebase emulators:exec:
 # firebase emulators:exec --only storage --project demo-migrator 'GCS_BUCKET=demo-migrator.appspot.com go test -v ./loader -run TestGCS'
 ```

@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -37,13 +40,21 @@ func (it *mockGCSObjectIterator) Next() (string, error) {
 type mockGCSClient struct {
 	mu              sync.Mutex
 	objectsByPrefix map[string][]string
+	lastBucket      string
+	lastPrefix      string
+	lastPageSize    int
 	listErr         error
 	openErr         error
 	openBody        io.ReadCloser
 	closed          int
 }
 
-func (m *mockGCSClient) ListObjects(_ context.Context, _, prefix string) GCSObjectIterator {
+func (m *mockGCSClient) ListObjects(_ context.Context, bucket, prefix string, pageSize int) GCSObjectIterator {
+	m.mu.Lock()
+	m.lastBucket = bucket
+	m.lastPrefix = prefix
+	m.lastPageSize = pageSize
+	m.mu.Unlock()
 	if m.listErr != nil {
 		return &mockGCSObjectIterator{err: m.listErr}
 	}
@@ -169,7 +180,9 @@ func TestGCSGetSourceMigrationsWithOptionalPrefix(t *testing.T) {
 
 func TestGCSHealthCheck(t *testing.T) {
 	t.Run("non-empty prefix", func(t *testing.T) {
-		mock := &mockGCSClient{objectsByPrefix: sampleGCSObjects("prod/artefacts")}
+		mock := &mockGCSClient{objectsByPrefix: map[string][]string{
+			"prod/artefacts/": {"prod/artefacts/migrations/config/201602160001.sql"},
+		}}
 		ldr := &gcsLoader{
 			baseLoader: baseLoader{config: &config.Config{
 				BaseLocation:     "gs://your-bucket-migrator/prod/artefacts/",
@@ -178,6 +191,9 @@ func TestGCSHealthCheck(t *testing.T) {
 			clientFactory: &mockGCSClientFactory{client: mock},
 		}
 		assert.NoError(t, ldr.HealthCheck(context.Background()))
+		assert.Equal(t, "your-bucket-migrator", mock.lastBucket)
+		assert.Equal(t, "prod/artefacts/", mock.lastPrefix)
+		assert.Equal(t, 1, mock.lastPageSize)
 	})
 
 	t.Run("empty bucket returns nil on iterator.Done", func(t *testing.T) {
@@ -190,6 +206,9 @@ func TestGCSHealthCheck(t *testing.T) {
 			clientFactory: &mockGCSClientFactory{client: mock},
 		}
 		assert.NoError(t, ldr.HealthCheck(context.Background()))
+		assert.Equal(t, "empty-bucket", mock.lastBucket)
+		assert.Equal(t, "", mock.lastPrefix)
+		assert.Equal(t, 1, mock.lastPageSize)
 	})
 }
 
@@ -339,4 +358,82 @@ func TestGCSLoaderCachesClientRetriesTransientErrorAndCloses(t *testing.T) {
 	require.NoError(t, ldr.Close())
 	require.NoError(t, ldr.Close())
 	assert.Equal(t, 1, mock.closed)
+}
+
+func TestGCSRealClientWrapperWithHTTPEmulator(t *testing.T) {
+	var seenMaxResults string
+	objects := map[string]string{
+		"ref/001.sql":      "CREATE TABLE ref.t1 (id int);",
+		"ref/001.undo.sql": "DROP TABLE ref.t1;",
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/storage/v1/b/test-bucket/o":
+			if mr := r.URL.Query().Get("maxResults"); mr != "" {
+				seenMaxResults = mr
+			}
+			prefix := r.URL.Query().Get("prefix")
+			type objItem struct {
+				Kind string `json:"kind"`
+				Name string `json:"name"`
+			}
+			var items []objItem
+			for name := range objects {
+				if strings.HasPrefix(name, prefix) {
+					items = append(items, objItem{Kind: "storage#object", Name: name})
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"kind": "storage#objects", "items": items})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/storage/v1/b/test-bucket/o/"):
+			name := strings.TrimPrefix(r.URL.Path, "/storage/v1/b/test-bucket/o/")
+			body, ok := objects[name]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte(body))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/test-bucket/"):
+			name := strings.TrimPrefix(r.URL.Path, "/test-bucket/")
+			body, ok := objects[name]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte(body))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Exercise native STORAGE_EMULATOR_HOST handling with http:// scheme (matching Firebase emulator).
+	t.Setenv("STORAGE_EMULATOR_HOST", srv.URL)
+
+	ctx := context.Background()
+	ldr := New(ctx, &config.Config{
+		BaseLocation:     "gs://test-bucket",
+		SingleMigrations: []string{"ref"},
+	})
+	require.IsType(t, &gcsLoader{}, ldr)
+	closer, ok := ldr.(io.Closer)
+	require.True(t, ok)
+	defer func() { assert.NoError(t, closer.Close()) }()
+
+	require.NoError(t, ldr.HealthCheck(ctx))
+	assert.Equal(t, "1", seenMaxResults, "HealthCheck must cap GCS ListObjects page size to 1")
+
+	fwd, err := ldr.GetSourceMigrations(ctx)
+	require.NoError(t, err)
+	require.Len(t, fwd, 1)
+	assert.Equal(t, "gs://test-bucket/ref/001.sql", fwd[0].File)
+	assert.Equal(t, objects["ref/001.sql"], fwd[0].Contents)
+
+	undos, err := ldr.GetUndoMigrations(ctx)
+	require.NoError(t, err)
+	require.Len(t, undos, 1)
+	assert.Equal(t, "gs://test-bucket/ref/001.undo.sql", undos[0].File)
 }

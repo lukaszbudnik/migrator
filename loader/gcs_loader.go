@@ -5,14 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"sync"
 
 	"cloud.google.com/go/storage"
 	"github.com/lukaszbudnik/migrator/v5/types"
 	"google.golang.org/api/iterator"
-	"google.golang.org/api/option"
 )
 
 // GCSObjectIterator iterates over object names returned by a GCS prefix query.
@@ -23,7 +21,7 @@ type GCSObjectIterator interface {
 
 // GCSClient abstracts Google Cloud Storage operations for listing and reading migration objects.
 type GCSClient interface {
-	ListObjects(ctx context.Context, bucket, prefix string) GCSObjectIterator
+	ListObjects(ctx context.Context, bucket, prefix string, pageSize int) GCSObjectIterator
 	OpenObject(ctx context.Context, bucket, name string) (io.ReadCloser, error)
 	Close() error
 }
@@ -47,18 +45,9 @@ func (f *defaultGCSClientFactory) NewClient(ctx context.Context) (GCSClient, err
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var opts []option.ClientOption
-	if emulatorHost := strings.TrimSpace(os.Getenv("STORAGE_EMULATOR_HOST")); emulatorHost != "" {
-		// Firebase Storage emulator exports STORAGE_EMULATOR_HOST with an http:// scheme,
-		// whereas cloud.google.com/go/storage expects host:port or an explicit endpoint.
-		if !strings.HasPrefix(emulatorHost, "http://") && !strings.HasPrefix(emulatorHost, "https://") {
-			emulatorHost = "http://" + emulatorHost
-		}
-		endpoint := strings.TrimRight(emulatorHost, "/") + "/storage/v1/"
-		opts = append(opts, option.WithEndpoint(endpoint), option.WithoutAuthentication())
-	}
 	// Use WithoutCancel so a short deadline on the first call never poisons cached token refreshes.
-	client, err := storage.NewClient(context.WithoutCancel(ctx), opts...)
+	// cloud.google.com/go/storage natively supports ADC and STORAGE_EMULATOR_HOST (host:port or http(s):// URL).
+	client, err := storage.NewClient(context.WithoutCancel(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create GCS client: %w", err)
 	}
@@ -69,10 +58,14 @@ type gcsClientWrapper struct {
 	client *storage.Client
 }
 
-func (w *gcsClientWrapper) ListObjects(ctx context.Context, bucket, prefix string) GCSObjectIterator {
+func (w *gcsClientWrapper) ListObjects(ctx context.Context, bucket, prefix string, pageSize int) GCSObjectIterator {
 	q := &storage.Query{Prefix: prefix}
 	_ = q.SetAttrSelection([]string{"Name"})
-	return &gcsObjectIteratorWrapper{it: w.client.Bucket(bucket).Objects(ctx, q)}
+	it := w.client.Bucket(bucket).Objects(ctx, q)
+	if pageSize > 0 {
+		it.PageInfo().MaxSize = pageSize
+	}
+	return &gcsObjectIteratorWrapper{it: it}
 }
 
 func (w *gcsClientWrapper) OpenObject(ctx context.Context, bucket, name string) (io.ReadCloser, error) {
@@ -184,7 +177,7 @@ func (gl *gcsLoader) getObjectList(ctx context.Context, client GCSClient, bucket
 			fullPrefix = trimmedDir + "/"
 		}
 
-		it := client.ListObjects(ctx, bucket, fullPrefix)
+		it := client.ListObjects(ctx, bucket, fullPrefix, 0)
 		for {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -271,7 +264,7 @@ func (gl *gcsLoader) HealthCheck(ctx context.Context) error {
 	if optionalPrefixes != "" {
 		prefix = optionalPrefixes + "/"
 	}
-	it := client.ListObjects(ctx, bucket, prefix)
+	it := client.ListObjects(ctx, bucket, prefix, 1)
 	_, err = it.Next()
 	if errors.Is(err, iterator.Done) {
 		return nil
@@ -281,30 +274,16 @@ func (gl *gcsLoader) HealthCheck(ctx context.Context) error {
 
 func (gl *gcsLoader) parseBaseLocation() (string, string, error) {
 	baseLocation := strings.TrimSpace(gl.config.BaseLocation)
-	if !strings.HasPrefix(baseLocation, "gs://") {
+	withoutScheme, ok := strings.CutPrefix(baseLocation, "gs://")
+	if !ok {
 		return "", "", fmt.Errorf("invalid GCS baseLocation %q: must start with gs://", baseLocation)
 	}
 	if strings.ContainsAny(baseLocation, "?#") {
 		return "", "", fmt.Errorf("invalid GCS baseLocation %q: query strings and fragments are not supported", baseLocation)
 	}
-	withoutScheme := strings.TrimPrefix(baseLocation, "gs://")
 	if withoutScheme == "" || strings.HasPrefix(withoutScheme, "/") {
 		return "", "", fmt.Errorf("invalid GCS baseLocation %q: bucket name is required", baseLocation)
 	}
-	rest := strings.Trim(withoutScheme, "/")
-	if rest == "" {
-		return "", "", fmt.Errorf("invalid GCS baseLocation %q: bucket name is required", baseLocation)
-	}
-	parts := strings.Split(rest, "/")
-	bucket := parts[0]
-	if bucket == "" {
-		return "", "", fmt.Errorf("invalid GCS baseLocation %q: bucket name is required", baseLocation)
-	}
-	var prefixParts []string
-	for _, p := range parts[1:] {
-		if p != "" {
-			prefixParts = append(prefixParts, p)
-		}
-	}
-	return bucket, strings.Join(prefixParts, "/"), nil
+	parts := strings.FieldsFunc(withoutScheme, func(r rune) bool { return r == '/' })
+	return parts[0], strings.Join(parts[1:], "/"), nil
 }

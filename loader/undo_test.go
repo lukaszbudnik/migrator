@@ -21,7 +21,6 @@ import (
 	"github.com/lukaszbudnik/migrator/v5/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/api/iterator"
 )
 
 func TestUndoFilenameHelpers(t *testing.T) {
@@ -262,28 +261,14 @@ func TestAzureBlobLoaderExcludesUndoFromForwardAndLoadsUndo(t *testing.T) {
 	assert.Equal(t, []string{"ref/001.undo.sql"}, client.downloadedBlobs, "Azure undo load must download only undo blobs")
 }
 
-type undoGCSIterator struct {
-	names []string
-	idx   int
-}
-
-func (it *undoGCSIterator) Next() (string, error) {
-	if it.idx >= len(it.names) {
-		return "", iterator.Done
-	}
-	name := it.names[it.idx]
-	it.idx++
-	return name, nil
-}
-
 type undoGCSClient struct {
 	objectsByPrefix map[string][]string
 	contents        map[string]string
 	openedObjects   []string
 }
 
-func (c *undoGCSClient) ListObjects(_ context.Context, _, prefix string) GCSObjectIterator {
-	return &undoGCSIterator{names: c.objectsByPrefix[prefix]}
+func (c *undoGCSClient) ListObjects(_ context.Context, _, prefix string, _ int) GCSObjectIterator {
+	return &mockGCSObjectIterator{names: c.objectsByPrefix[prefix]}
 }
 
 func (c *undoGCSClient) OpenObject(_ context.Context, _, name string) (io.ReadCloser, error) {
@@ -292,12 +277,6 @@ func (c *undoGCSClient) OpenObject(_ context.Context, _, name string) (io.ReadCl
 }
 
 func (c *undoGCSClient) Close() error { return nil }
-
-type undoGCSClientFactory struct{ client GCSClient }
-
-func (f *undoGCSClientFactory) NewClient(context.Context) (GCSClient, error) {
-	return f.client, nil
-}
 
 func TestGCSLoaderExcludesUndoFromForwardAndLoadsUndo(t *testing.T) {
 	client := &undoGCSClient{
@@ -315,7 +294,7 @@ func TestGCSLoaderExcludesUndoFromForwardAndLoadsUndo(t *testing.T) {
 			BaseLocation:     "gs://test-bucket",
 			SingleMigrations: []string{"ref"},
 		}},
-		clientFactory: &undoGCSClientFactory{client: client},
+		clientFactory: &mockGCSClientFactory{client: client},
 	}
 
 	fwd, err := ldr.GetSourceMigrations(context.Background())
