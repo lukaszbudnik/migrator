@@ -56,25 +56,15 @@ func (fl *fsLoader) getDirs(baseDir string, dirs []string) []string {
 
 // GetSourceMigrations returns all forward migrations and scripts from the configured fs.FS (excluding *.undo.* files).
 func (fl *fsLoader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
-	ctx = normalizeCtx(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if fl.fsys == nil {
-		return nil, fmt.Errorf("%w: migration fs.FS must not be nil", types.ErrInvalidConfig)
-	}
-	if fl.config == nil {
-		return nil, fmt.Errorf("%w: config must not be nil", types.ErrInvalidConfig)
-	}
-
-	baseDir := fl.normalizeBaseLocation()
-	return fl.loadAllPhases(func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
-		return fl.readFromDirs(ctx, target, fl.getDirs(baseDir, dirs), migrationType, false)
-	})
+	return fl.getMigrations(ctx, false)
 }
 
 // GetUndoMigrations returns all {name}.undo.{ext} files from singleMigrations and tenantMigrations directories in fs.FS.
 func (fl *fsLoader) GetUndoMigrations(ctx context.Context) ([]types.Migration, error) {
+	return fl.getMigrations(ctx, true)
+}
+
+func (fl *fsLoader) getMigrations(ctx context.Context, wantUndo bool) ([]types.Migration, error) {
 	ctx = normalizeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -87,9 +77,13 @@ func (fl *fsLoader) GetUndoMigrations(ctx context.Context) ([]types.Migration, e
 	}
 
 	baseDir := fl.normalizeBaseLocation()
-	return fl.loadUndoPhases(func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
-		return fl.readFromDirs(ctx, target, fl.getDirs(baseDir, dirs), migrationType, true)
-	})
+	loadFn := func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+		return fl.readFromDirs(ctx, target, fl.getDirs(baseDir, dirs), migrationType, wantUndo)
+	}
+	if wantUndo {
+		return fl.loadUndoPhases(loadFn)
+	}
+	return fl.loadAllPhases(loadFn)
 }
 
 // HealthCheck verifies that the root baseLocation and all configured migration directories exist in the fs.FS.

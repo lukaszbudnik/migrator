@@ -67,13 +67,16 @@ func collapseActiveAppliedMigrations(rows []types.DBMigration) []types.DBMigrati
 }
 
 type phaseGroup struct {
-	isTenant bool
-	tasks    []schemaTask
+	isTenant     bool
+	singleSchema string
+	tasks        []schemaTask
 }
 
-// splitPlanIntoPhaseGroups partitions plan items into contiguous single-schema or tenant groups
-// while preserving the caller's exact phase order (e.g., for undo: V_n tenants, V_n singles, V_{n-1} tenants, ...).
-// Original planIdx values are retained so summary counters stay accurate across groups.
+// splitPlanIntoPhaseGroups partitions plan items into contiguous tenant or single-schema groups
+// while preserving the caller's exact reverse dependency order (e.g., for undo: V_n tenants,
+// V_n singles, V_{n-1} tenants, ...). Non-adjacent single-schema tasks across different schemas
+// are never coalesced or reordered. Original planIdx values are retained so summary counters
+// stay accurate across groups.
 func splitPlanIntoPhaseGroups(plan []types.PlannedMigration) []phaseGroup {
 	var groups []phaseGroup
 	var cur *phaseGroup
@@ -85,8 +88,13 @@ func splitPlanIntoPhaseGroups(plan []types.PlannedMigration) []phaseGroup {
 		}
 		m := pm.Migration
 		isTenant := m.MigrationType == types.MigrationTypeTenantMigration || m.MigrationType == types.MigrationTypeTenantScript
-		if cur == nil || cur.isTenant != isTenant {
-			groups = append(groups, phaseGroup{isTenant: isTenant})
+		singleSchema := ""
+		if !isTenant && len(pm.Schemas) == 1 {
+			singleSchema = pm.Schemas[0]
+		}
+		newGroup := cur == nil || cur.isTenant != isTenant || (!isTenant && (cur.singleSchema == "" || cur.singleSchema != singleSchema))
+		if newGroup {
+			groups = append(groups, phaseGroup{isTenant: isTenant, singleSchema: singleSchema})
 			cur = &groups[len(groups)-1]
 			idxBySchema = make(map[string]int)
 		}
@@ -102,6 +110,22 @@ func splitPlanIntoPhaseGroups(plan []types.PlannedMigration) []phaseGroup {
 		}
 	}
 	return groups
+}
+
+func dispatchPlanExecution(
+	ctx context.Context,
+	action types.Action,
+	plan []types.PlannedMigration,
+	stopOnFailure bool,
+	concurrency int,
+	execTask func(task schemaTask, isTenant bool) schemaRunOutcome,
+) ([]schemaRunOutcome, bool, error) {
+	if action == types.ActionUndo {
+		groups := splitPlanIntoPhaseGroups(plan)
+		return runPhaseGroups(ctx, groups, stopOnFailure, concurrency, execTask)
+	}
+	singleTasks, tenantTasks := splitPlanIntoSchemaTasks(plan)
+	return runSchemaTasks(ctx, singleTasks, tenantTasks, stopOnFailure, concurrency, execTask)
 }
 
 func runPhaseGroups(
@@ -157,25 +181,26 @@ func matchDollarQuote(s string, pos int) (string, bool) {
 	return "", false
 }
 
-func hasExecutableSQL(stmt string) bool {
+func hasExecutableCode(src string, lineCommentPrefix string) bool {
 	i := 0
-	n := len(stmt)
+	n := len(src)
+	lp := len(lineCommentPrefix)
 	for i < n {
-		c := stmt[i]
+		c := src[i]
 		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
 			i++
 			continue
 		}
-		if c == '-' && i+1 < n && stmt[i+1] == '-' {
-			i += 2
-			for i < n && stmt[i] != '\n' {
+		if lp > 0 && i+lp <= n && src[i:i+lp] == lineCommentPrefix {
+			i += lp
+			for i < n && src[i] != '\n' {
 				i++
 			}
 			continue
 		}
-		if c == '/' && i+1 < n && stmt[i+1] == '*' {
+		if c == '/' && i+1 < n && src[i+1] == '*' {
 			i += 2
-			for i+1 < n && !(stmt[i] == '*' && stmt[i+1] == '/') {
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
 				i++
 			}
 			i += 2
@@ -188,7 +213,12 @@ func hasExecutableSQL(stmt string) bool {
 
 // splitSQLStatements splits a SQL script on top-level semicolons while respecting strings,
 // double-quoted/backtick/bracket identifiers, line/block comments, and PostgreSQL dollar quotes.
+// Backslash escapes inside single-quoted literals are disabled by default (ANSI SQL / PostgreSQL / MSSQL).
 func splitSQLStatements(contents string) []string {
+	return splitSQLStatementsForDialect(contents, false, true)
+}
+
+func splitSQLStatementsForDialect(contents string, allowBackslashEscape, allowBracketIdent bool) []string {
 	var stmts []string
 	var buf strings.Builder
 	n := len(contents)
@@ -196,7 +226,7 @@ func splitSQLStatements(contents string) []string {
 	flush := func() {
 		s := strings.TrimSpace(buf.String())
 		buf.Reset()
-		if s != "" && hasExecutableSQL(s) {
+		if s != "" && hasExecutableCode(s, "--") {
 			stmts = append(stmts, s)
 		}
 	}
@@ -233,7 +263,7 @@ func splitSQLStatements(contents string) []string {
 				ch := contents[i]
 				buf.WriteByte(ch)
 				i++
-				if ch == '\\' && i < n {
+				if allowBackslashEscape && ch == '\\' && i < n {
 					buf.WriteByte(contents[i])
 					i++
 					continue
@@ -264,7 +294,7 @@ func splitSQLStatements(contents string) []string {
 					break
 				}
 			}
-		case c == '[':
+		case c == '[' && allowBracketIdent:
 			buf.WriteByte(c)
 			i++
 			for i < n {
@@ -308,37 +338,9 @@ func splitSQLStatements(contents string) []string {
 	return stmts
 }
 
-func hasExecutableJS(cmd string) bool {
-	i := 0
-	n := len(cmd)
-	for i < n {
-		c := cmd[i]
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-			i++
-			continue
-		}
-		if c == '/' && i+1 < n && cmd[i+1] == '/' {
-			i += 2
-			for i < n && cmd[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if c == '/' && i+1 < n && cmd[i+1] == '*' {
-			i += 2
-			for i+1 < n && !(cmd[i] == '*' && cmd[i+1] == '/') {
-				i++
-			}
-			i += 2
-			continue
-		}
-		return true
-	}
-	return false
-}
-
 // splitMongoCommands splits a MongoDB migration script on top-level semicolons outside
-// quotes, brackets/braces/parens, and JS line/block comments.
+// quotes, brackets/braces/parens, and JS line/block comments. JS comments outside strings
+// are stripped so executeMongoDBCommand never silently skips a commented db.* statement.
 func splitMongoCommands(contents string) []string {
 	var cmds []string
 	var buf strings.Builder
@@ -348,7 +350,7 @@ func splitMongoCommands(contents string) []string {
 	flush := func() {
 		s := strings.TrimSpace(buf.String())
 		buf.Reset()
-		if s != "" && hasExecutableJS(s) {
+		if s != "" && hasExecutableCode(s, "//") {
 			cmds = append(cmds, s)
 		}
 	}
@@ -358,25 +360,24 @@ func splitMongoCommands(contents string) []string {
 		c := contents[i]
 		switch {
 		case c == '/' && i+1 < n && contents[i+1] == '/':
-			buf.WriteByte(c)
-			buf.WriteByte(contents[i+1])
 			i += 2
 			for i < n && contents[i] != '\n' {
-				buf.WriteByte(contents[i])
 				i++
 			}
+			if buf.Len() > 0 {
+				buf.WriteByte(' ')
+			}
 		case c == '/' && i+1 < n && contents[i+1] == '*':
-			buf.WriteByte(c)
-			buf.WriteByte(contents[i+1])
 			i += 2
 			for i < n {
-				buf.WriteByte(contents[i])
 				if i+1 < n && contents[i] == '*' && contents[i+1] == '/' {
-					buf.WriteByte(contents[i+1])
 					i += 2
 					break
 				}
 				i++
+			}
+			if buf.Len() > 0 {
+				buf.WriteByte(' ')
 			}
 		case c == '\'', c == '"':
 			quote := c
@@ -426,6 +427,12 @@ func (bc *baseConnector) insertMigrationStandaloneWithStatus(ctx context.Context
 func (bc *baseConnector) executeUndoSchemaTaskContinueOnError(ctx context.Context, sqlDB *sql.DB, versionID int32, task schemaTask, isTenant bool) schemaRunOutcome {
 	outcome := schemaRunOutcome{schema: task.schema, isTenant: isTenant}
 	schemaPlaceHolder := bc.getSchemaPlaceHolder()
+	driverLower := ""
+	if bc.dialect != nil {
+		driverLower = strings.ToLower(bc.dialect.GetDriverName())
+	}
+	allowBackslashEscape := strings.Contains(driverLower, "mysql")
+	allowBracketIdent := strings.Contains(driverLower, "mssql") || strings.Contains(driverLower, "sqlserver")
 
 	for _, item := range task.items {
 		if ctx.Err() != nil {
@@ -433,7 +440,7 @@ func (bc *baseConnector) executeUndoSchemaTaskContinueOnError(ctx context.Contex
 		}
 		m := item.migration
 		rendered := strings.ReplaceAll(m.Contents, schemaPlaceHolder, task.schema)
-		stmts := splitSQLStatements(rendered)
+		stmts := splitSQLStatementsForDialect(rendered, allowBackslashEscape, allowBracketIdent)
 		var warnings []string
 
 		for idx, stmt := range stmts {
@@ -463,7 +470,6 @@ func (bc *baseConnector) executeUndoSchemaTaskContinueOnError(ctx context.Contex
 			mCopy := m
 			outcome.failedMig = &mCopy
 			outcome.failedErr = fmt.Errorf("failed to record undone migration metadata: %w", err)
-			bc.insertFailedMigrationStandalone(ctx, sqlDB, versionID, mCopy, task.schema, outcome.failedErr.Error())
 			return outcome
 		}
 		outcome.applied = append(outcome.applied, item)
@@ -556,14 +562,50 @@ func (mc *mongoDBConnector) executeMongoUndoSchemaTaskContinueOnError(ctx contex
 	return outcome
 }
 
+// extractFirstObject slices the first balanced {...} JSON/JS object starting at or after s[0],
+// ignoring braces inside single- or double-quoted strings.
+func extractFirstObject(s string) (string, bool) {
+	start := strings.Index(s, "{")
+	if start == -1 {
+		return "", false
+	}
+	depth := 0
+	var quote byte
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == '{' {
+			depth++
+		} else if c == '}' {
+			depth--
+			if depth == 0 {
+				return s[start : i+1], true
+			}
+		}
+	}
+	return "", false
+}
+
 // handleDelete executes deleteOne or deleteMany on a MongoDB collection.
 func (mc *mongoDBConnector) handleDelete(ctx context.Context, col *mongo.Collection, args string, many bool) error {
-	start := strings.Index(args, "{")
-	end := strings.LastIndex(args, "}")
-	if start == -1 || end == -1 || end < start {
+	obj, ok := extractFirstObject(args)
+	if !ok {
 		return fmt.Errorf("invalid delete syntax")
 	}
-	filterJSON := mc.jsToJSON(args[start : end+1])
+	filterJSON := mc.jsToJSON(obj)
 	var filter bson.M
 	if err := bson.UnmarshalExtJSON([]byte(filterJSON), false, &filter); err != nil {
 		return fmt.Errorf("failed to parse delete filter: %w", err)
@@ -579,47 +621,31 @@ func (mc *mongoDBConnector) handleDelete(ctx context.Context, col *mongo.Collect
 // handleDropIndex executes dropIndex('indexName') or dropIndex({field: 1}) on a MongoDB collection.
 func (mc *mongoDBConnector) handleDropIndex(ctx context.Context, col *mongo.Collection, args string) error {
 	trimmed := strings.TrimSpace(args)
-	if strings.HasPrefix(trimmed, "(") && strings.HasSuffix(trimmed, ")") {
+	if strings.HasPrefix(trimmed, "(") && strings.HasSuffix(trimmed, ")") && len(trimmed) >= 2 {
 		trimmed = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
 	}
 	if trimmed == "" {
 		return fmt.Errorf("invalid dropIndex syntax: missing index name or key spec")
 	}
 	if strings.HasPrefix(trimmed, "{") {
-		end := strings.LastIndex(trimmed, "}")
-		if end == -1 {
+		obj, ok := extractFirstObject(trimmed)
+		if !ok {
 			return fmt.Errorf("invalid dropIndex syntax")
 		}
-		keyJSON := mc.jsToJSON(trimmed[:end+1])
+		keyJSON := mc.jsToJSON(obj)
 		var keys bson.D
 		if err := bson.UnmarshalExtJSON([]byte(keyJSON), false, &keys); err != nil {
 			return fmt.Errorf("failed to parse dropIndex key spec: %w", err)
 		}
-		cursor, err := col.Indexes().List(ctx)
-		if err != nil {
-			return fmt.Errorf("failed to list indexes: %w", err)
+		cmd := bson.D{
+			{Key: "dropIndexes", Value: col.Name()},
+			{Key: "index", Value: keys},
 		}
-		defer func() { _ = cursor.Close(context.WithoutCancel(ctx)) }()
-		for cursor.Next(ctx) {
-			var doc struct {
-				Name string `bson:"name"`
-				Key  bson.D `bson:"key"`
-			}
-			if err := cursor.Decode(&doc); err != nil {
-				return fmt.Errorf("failed to decode index metadata: %w", err)
-			}
-			if bsonIndexKeysEqual(doc.Key, keys) {
-				_, err := col.Indexes().DropOne(ctx, doc.Name)
-				return err
-			}
-		}
-		if err := cursor.Err(); err != nil {
-			return fmt.Errorf("failed to iterate indexes: %w", err)
-		}
-		return fmt.Errorf("index with key %s not found", keyJSON)
+		return col.Database().RunCommand(ctx, cmd).Err()
 	}
-	if (strings.HasPrefix(trimmed, "'") && strings.HasSuffix(trimmed, "'")) ||
-		(strings.HasPrefix(trimmed, "\"") && strings.HasSuffix(trimmed, "\"")) {
+	if len(trimmed) >= 2 &&
+		((trimmed[0] == '\'' && trimmed[len(trimmed)-1] == '\'') ||
+			(trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"')) {
 		name := trimmed[1 : len(trimmed)-1]
 		if name == "" {
 			return fmt.Errorf("invalid dropIndex syntax: empty index name")
@@ -628,44 +654,4 @@ func (mc *mongoDBConnector) handleDropIndex(ctx context.Context, col *mongo.Coll
 		return err
 	}
 	return fmt.Errorf("invalid dropIndex syntax: %s", args)
-}
-
-func bsonIndexKeysEqual(a, b bson.D) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].Key != b[i].Key {
-			return false
-		}
-		va, oka := numericValue(a[i].Value)
-		vb, okb := numericValue(b[i].Value)
-		if oka && okb {
-			if va != vb {
-				return false
-			}
-			continue
-		}
-		if a[i].Value != b[i].Value {
-			return false
-		}
-	}
-	return true
-}
-
-func numericValue(v any) (float64, bool) {
-	switch n := v.(type) {
-	case int:
-		return float64(n), true
-	case int32:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	case float32:
-		return float64(n), true
-	case float64:
-		return n, true
-	default:
-		return 0, false
-	}
 }

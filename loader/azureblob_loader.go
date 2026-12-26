@@ -91,6 +91,15 @@ func (abl *azureBlobLoader) getOrCreateClient(ctx context.Context, serviceURL, c
 
 // GetSourceMigrations returns all forward migrations and scripts from Azure Blob (excluding *.undo.* files).
 func (abl *azureBlobLoader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
+	return abl.getMigrations(ctx, false)
+}
+
+// GetUndoMigrations returns all {name}.undo.{ext} files from singleMigrations and tenantMigrations in Azure Blob.
+func (abl *azureBlobLoader) GetUndoMigrations(ctx context.Context) ([]types.Migration, error) {
+	return abl.getMigrations(ctx, true)
+}
+
+func (abl *azureBlobLoader) getMigrations(ctx context.Context, wantUndo bool) ([]types.Migration, error) {
 	ctx = normalizeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -100,7 +109,6 @@ func (abl *azureBlobLoader) GetSourceMigrations(ctx context.Context) ([]types.Mi
 	// for example:
 	// https://lukaszbudniktest.blob.core.windows.net/mycontainer/
 	// https://lukaszbudniktest.blob.core.windows.net/mycontainer/prod/artefacts/
-
 	serviceURL, containerName, optionalPrefixes, err := abl.parseBaseLocation()
 	if err != nil {
 		return nil, err
@@ -111,26 +119,7 @@ func (abl *azureBlobLoader) GetSourceMigrations(ctx context.Context) ([]types.Mi
 		return nil, err
 	}
 
-	return abl.doGetSourceMigrations(ctx, client, containerName, optionalPrefixes, false)
-}
-
-// GetUndoMigrations returns all {name}.undo.{ext} files from singleMigrations and tenantMigrations in Azure Blob.
-func (abl *azureBlobLoader) GetUndoMigrations(ctx context.Context) ([]types.Migration, error) {
-	ctx = normalizeCtx(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	serviceURL, containerName, optionalPrefixes, err := abl.parseBaseLocation()
-	if err != nil {
-		return nil, err
-	}
-
-	client, err := abl.getOrCreateClient(ctx, serviceURL, containerName)
-	if err != nil {
-		return nil, err
-	}
-
-	return abl.doGetSourceMigrations(ctx, client, containerName, optionalPrefixes, true)
+	return abl.doGetSourceMigrations(ctx, client, containerName, optionalPrefixes, wantUndo)
 }
 
 func (abl *azureBlobLoader) doGetSourceMigrations(ctx context.Context, client AzureBlobClient, containerName, optionalPrefixes string, wantUndo bool) ([]types.Migration, error) {

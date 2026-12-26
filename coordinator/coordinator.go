@@ -513,9 +513,8 @@ func (c *coordinator) CreateVersionWithOptions(ctx context.Context, versionName 
 		if c.metrics != nil {
 			c.metrics.IncrementGaugeValue("versions_created", []string{})
 			if !dryRun {
-				if st, stErr := c.GetStatus(ctx, nil); stErr == nil {
-					c.updateStatusMetrics(st)
-				}
+				// GetStatus refreshes status gauges internally via updateStatusMetrics.
+				_, _ = c.GetStatus(ctx, nil)
 			}
 		}
 	} else {
@@ -555,17 +554,25 @@ func (c *coordinator) createVersionLocked(ctx context.Context, versionName strin
 	}()
 
 	if action == types.ActionUndo {
-		undoMigrations, err := c.loader.GetUndoMigrations(ctx)
-		if err != nil {
-			return nil, nil, 0, err
-		}
 		versions, err := c.GetVersions(ctx)
 		if err != nil {
 			return nil, nil, 0, err
 		}
-		undoPlan, err := computeUndoPlan(versions, undoMigrations, opts)
+		st := reconstructUndoState(versions)
+		selected, err := selectUndoVersions(st, opts)
 		if err != nil {
 			return nil, nil, 0, err
+		}
+		var undoPlan []types.PlannedMigration
+		if len(selected) > 0 {
+			undoMigrations, err := c.loader.GetUndoMigrations(ctx)
+			if err != nil {
+				return nil, nil, 0, err
+			}
+			undoPlan, err = buildUndoPlan(st, selected, undoMigrations, opts)
+			if err != nil {
+				return nil, nil, 0, err
+			}
 		}
 		tenants, err := c.GetTenants(ctx)
 		if err != nil {

@@ -46,10 +46,33 @@ db.users.drop();
 `
 	cmds := splitMongoCommands(script)
 	require.Len(t, cmds, 4)
-	assert.Contains(t, cmds[0], `insertOne({ note: "hello;world" })`)
-	assert.Contains(t, cmds[1], `db.users.deleteMany({ role: 'temp' })`)
+	assert.Equal(t, `db.users.insertOne({ note: "hello;world" })`, cmds[0])
+	assert.Equal(t, `db.users.deleteMany({ role: 'temp' })`, cmds[1])
 	assert.Equal(t, `db.users.dropIndex("idx_email")`, cmds[2])
 	assert.Equal(t, `db.users.drop()`, cmds[3])
+}
+
+func TestSplitSQLStatementsBackslashEscapingByDialect(t *testing.T) {
+	// Standard SQL / PostgreSQL / MSSQL: trailing backslash does NOT escape closing quote.
+	ansi := `INSERT INTO t VALUES ('C:\dir\'); SELECT 1;`
+	stmtsANSI := splitSQLStatementsForDialect(ansi, false, false)
+	require.Len(t, stmtsANSI, 2)
+	assert.Equal(t, `INSERT INTO t VALUES ('C:\dir\')`, stmtsANSI[0])
+	assert.Equal(t, `SELECT 1`, stmtsANSI[1])
+
+	// MySQL: backslash escapes single quote inside literal.
+	mysql := `INSERT INTO t VALUES ('it\'s;ok'); SELECT 1;`
+	stmtsMySQL := splitSQLStatementsForDialect(mysql, true, false)
+	require.Len(t, stmtsMySQL, 2)
+	assert.Equal(t, `INSERT INTO t VALUES ('it\'s;ok')`, stmtsMySQL[0])
+	assert.Equal(t, `SELECT 1`, stmtsMySQL[1])
+
+	// PostgreSQL: '[' must NOT start a bracket identifier when allowBracketIdent is false.
+	pgArr := `SELECT ARRAY['a];b']; SELECT 1;`
+	stmtsPG := splitSQLStatementsForDialect(pgArr, false, false)
+	require.Len(t, stmtsPG, 2)
+	assert.Equal(t, `SELECT ARRAY['a];b']`, stmtsPG[0])
+	assert.Equal(t, `SELECT 1`, stmtsPG[1])
 }
 
 func TestCollapseActiveAppliedMigrations(t *testing.T) {
@@ -120,4 +143,38 @@ func TestRunPhaseGroupsHaltsNextPhaseWhenTenantFailsEvenUnderContinue(t *testing
 	assert.False(t, singleFailed)
 	assert.Equal(t, []string{"acme", "globex"}, executed, "both tenants in Phase 1 should run under continue, but Phase 2 must not execute")
 	assert.Len(t, outcomes, 2)
+}
+
+func TestSplitPlanIntoPhaseGroupsDoesNotReorderSingleSchemas(t *testing.T) {
+	plan := []types.PlannedMigration{
+		{Migration: types.Migration{File: "core/002.sql", MigrationType: types.MigrationTypeSingleMigration}, Schemas: []string{"core"}},
+		{Migration: types.Migration{File: "billing/001.sql", MigrationType: types.MigrationTypeSingleMigration}, Schemas: []string{"billing"}},
+		{Migration: types.Migration{File: "core/001.sql", MigrationType: types.MigrationTypeSingleMigration}, Schemas: []string{"core"}},
+	}
+	groups := splitPlanIntoPhaseGroups(plan)
+	require.Len(t, groups, 3)
+	assert.Equal(t, "core", groups[0].tasks[0].schema)
+	assert.Equal(t, "core/002.sql", groups[0].tasks[0].items[0].migration.File)
+	assert.Equal(t, "billing", groups[1].tasks[0].schema)
+	assert.Equal(t, "billing/001.sql", groups[1].tasks[0].items[0].migration.File)
+	assert.Equal(t, "core", groups[2].tasks[0].schema)
+	assert.Equal(t, "core/001.sql", groups[2].tasks[0].items[0].migration.File)
+}
+
+func TestExtractFirstObjectAndMalformedDropIndex(t *testing.T) {
+	obj, ok := extractFirstObject(`({k: 1, nested: {b: "}"}}, {writeConcern: {w: 1}})`)
+	require.True(t, ok)
+	assert.Equal(t, `{k: 1, nested: {b: "}"}}`, obj)
+
+	_, ok = extractFirstObject(`(no object here)`)
+	assert.False(t, ok)
+
+	mc := &mongoDBConnector{}
+	err := mc.handleDropIndex(context.Background(), nil, `(')`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid dropIndex syntax")
+
+	err = mc.handleDropIndex(context.Background(), nil, `("")`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty index name")
 }

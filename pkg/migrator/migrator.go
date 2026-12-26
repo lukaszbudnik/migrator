@@ -258,6 +258,9 @@ func (m *Migrator) Undo(ctx context.Context, opts UndoOptions) (*CreateResults, 
 // Under onTenantFailure=stop in granular SQL modes (tenant/migration) or MongoDB, a mid-run failure
 // returns both partial *CreateResults and a non-nil error without recording success metrics or webhooks.
 func (m *Migrator) CreateTenant(ctx context.Context, tenant string, opts ApplyOptions) (*CreateResults, error) {
+	if opts.TargetVersion != nil || opts.ContinueOnError {
+		return nil, fmt.Errorf("%w: targetVersion and continueOnError are not supported on CreateTenant", ErrInvalidAction)
+	}
 	ctx, release, err := m.beginWrite(ctx)
 	if err != nil {
 		return nil, err

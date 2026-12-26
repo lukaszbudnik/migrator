@@ -17,23 +17,15 @@ type diskLoader struct {
 
 // GetSourceMigrations returns all forward migrations and scripts from disk (excluding *.undo.* files).
 func (dl *diskLoader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
-	ctx = normalizeCtx(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	absBaseDir, err := filepath.Abs(dl.config.BaseLocation)
-	if err != nil {
-		return nil, fmt.Errorf("could not convert baseLocation to absolute path: %w", err)
-	}
-
-	return dl.loadAllPhases(func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
-		return dl.readFromDirs(ctx, target, dl.getDirs(absBaseDir, dirs), migrationType, false)
-	})
+	return dl.getMigrations(ctx, false)
 }
 
 // GetUndoMigrations returns all {name}.undo.{ext} files from singleMigrations and tenantMigrations directories.
 func (dl *diskLoader) GetUndoMigrations(ctx context.Context) ([]types.Migration, error) {
+	return dl.getMigrations(ctx, true)
+}
+
+func (dl *diskLoader) getMigrations(ctx context.Context, wantUndo bool) ([]types.Migration, error) {
 	ctx = normalizeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -44,9 +36,13 @@ func (dl *diskLoader) GetUndoMigrations(ctx context.Context) ([]types.Migration,
 		return nil, fmt.Errorf("could not convert baseLocation to absolute path: %w", err)
 	}
 
-	return dl.loadUndoPhases(func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
-		return dl.readFromDirs(ctx, target, dl.getDirs(absBaseDir, dirs), migrationType, true)
-	})
+	loadFn := func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+		return dl.readFromDirs(ctx, target, dl.getDirs(absBaseDir, dirs), migrationType, wantUndo)
+	}
+	if wantUndo {
+		return dl.loadUndoPhases(loadFn)
+	}
+	return dl.loadAllPhases(loadFn)
 }
 
 func (dl *diskLoader) HealthCheck(ctx context.Context) error {

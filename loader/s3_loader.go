@@ -92,19 +92,15 @@ func (s3l *s3Loader) getOrCreateClient(ctx context.Context) (S3APIClient, error)
 
 // GetSourceMigrations returns all forward migrations and scripts from AWS S3 (excluding *.undo.* files).
 func (s3l *s3Loader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
-	ctx = normalizeCtx(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	client, err := s3l.getOrCreateClient(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return s3l.doGetSourceMigrations(ctx, client, false)
+	return s3l.getMigrations(ctx, false)
 }
 
 // GetUndoMigrations returns all {name}.undo.{ext} files from singleMigrations and tenantMigrations in AWS S3.
 func (s3l *s3Loader) GetUndoMigrations(ctx context.Context) ([]types.Migration, error) {
+	return s3l.getMigrations(ctx, true)
+}
+
+func (s3l *s3Loader) getMigrations(ctx context.Context, wantUndo bool) ([]types.Migration, error) {
 	ctx = normalizeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -113,7 +109,7 @@ func (s3l *s3Loader) GetUndoMigrations(ctx context.Context) ([]types.Migration, 
 	if err != nil {
 		return nil, err
 	}
-	return s3l.doGetSourceMigrations(ctx, client, true)
+	return s3l.doGetSourceMigrations(ctx, client, wantUndo)
 }
 
 func (s3l *s3Loader) HealthCheck(ctx context.Context) error {

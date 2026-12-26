@@ -12,6 +12,8 @@ import (
 
 type mockedService struct {
 	lastAction          types.Action
+	lastApplyOpts       migrator.ApplyOptions
+	lastUndoOpts        migrator.UndoOptions
 	validateValid       bool
 	validateConfigured  bool
 	offendingMigrations []types.Migration
@@ -37,14 +39,24 @@ func (m *mockedService) CreateTenant(ctx context.Context, _ string, _ migrator.A
 
 func (m *mockedService) Apply(ctx context.Context, opts migrator.ApplyOptions) (*types.CreateResults, error) {
 	m.lastAction = opts.Action
+	m.lastApplyOpts = opts
 	// re-use mocked version from VersionByID...
 	version, _ := m.VersionByID(ctx, 0)
+	if opts.Action == types.ActionUndo {
+		for i := range version.DBMigrations {
+			version.DBMigrations[i].Status = types.MigrationStatusUndone
+		}
+	}
 	return &types.CreateResults{Summary: &types.Summary{Status: types.VersionStatusCompleted}, Version: version}, nil
 }
 
-func (m *mockedService) Undo(ctx context.Context, _ migrator.UndoOptions) (*types.CreateResults, error) {
+func (m *mockedService) Undo(ctx context.Context, opts migrator.UndoOptions) (*types.CreateResults, error) {
 	m.lastAction = types.ActionUndo
+	m.lastUndoOpts = opts
 	version, _ := m.VersionByID(ctx, 0)
+	for i := range version.DBMigrations {
+		version.DBMigrations[i].Status = types.MigrationStatusUndone
+	}
 	return &types.CreateResults{Summary: &types.Summary{Status: types.VersionStatusCompleted}, Version: version}, nil
 }
 

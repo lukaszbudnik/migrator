@@ -137,3 +137,85 @@ func TestCoordinatorUndoValidationGuards(t *testing.T) {
 	_, err = c.CreateVersionWithOptions(context.Background(), "v-apply", types.ActionApply, false, VersionOptions{ContinueOnError: true})
 	assert.ErrorIs(t, err, types.ErrInvalidAction)
 }
+
+func TestComputeUndoPlanPortableLookupAndSiblingDirIsolation(t *testing.T) {
+	// Applied under /old-base/{a,b}/001.sql, now loaded from /new-base/{a,b}/001.undo.sql.
+	versions := []types.Version{
+		{
+			ID: 1, Name: "v1", Status: types.VersionStatusCompleted,
+			DBMigrations: []types.DBMigration{
+				{ID: 1, VersionID: 1, Schema: "a", Status: types.MigrationStatusApplied, Migration: types.Migration{Name: "001.sql", SourceDir: "/old-base/a", File: "/old-base/a/001.sql", MigrationType: types.MigrationTypeSingleMigration}},
+				{ID: 2, VersionID: 1, Schema: "b", Status: types.MigrationStatusApplied, Migration: types.Migration{Name: "001.sql", SourceDir: "/old-base/b", File: "/old-base/b/001.sql", MigrationType: types.MigrationTypeSingleMigration}},
+			},
+		},
+	}
+	undoFiles := []types.Migration{
+		{Name: "001.undo.sql", SourceDir: "/new-base/a", File: "/new-base/a/001.undo.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "DROP TABLE a.t", CheckSum: "ua"},
+		{Name: "001.undo.sql", SourceDir: "/new-base/b", File: "/new-base/b/001.undo.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "DROP TABLE b.t", CheckSum: "ub"},
+	}
+
+	plan, err := computeUndoPlan(versions, undoFiles, VersionOptions{})
+	require.NoError(t, err)
+	require.Len(t, plan, 2)
+
+	bySchema := map[string]string{}
+	for _, pm := range plan {
+		require.Len(t, pm.Schemas, 1)
+		bySchema[pm.Schemas[0]] = pm.Migration.Contents
+	}
+	assert.Equal(t, "DROP TABLE a.t", bySchema["a"])
+	assert.Equal(t, "DROP TABLE b.t", bySchema["b"])
+
+	// Verify sibling dir isolation: if only 'a' has an undo file, 'b' must report ErrMissingUndoMigration
+	// rather than colliding onto 'a'.
+	_, err = computeUndoPlan(versions, undoFiles[:1], VersionOptions{})
+	require.ErrorIs(t, err, types.ErrMissingUndoMigration)
+	assert.Contains(t, err.Error(), "/old-base/b/001.undo.sql")
+}
+
+func TestComputeUndoPlanConcurrentTenantIDInversion(t *testing.T) {
+	// Simulate concurrent forward execution where tenant A finished 001.sql (ID=20)
+	// after tenant B finished 001.sql (ID=10) and 002.sql (ID=12).
+	versions := []types.Version{
+		{
+			ID: 5, Name: "v-concurrent", Status: types.VersionStatusCompleted,
+			DBMigrations: []types.DBMigration{
+				{ID: 10, VersionID: 5, Schema: "tenant_b", Status: types.MigrationStatusApplied, Migration: types.Migration{Name: "001.sql", SourceDir: "/m/tenants", File: "/m/tenants/001.sql", MigrationType: types.MigrationTypeTenantMigration}},
+				{ID: 12, VersionID: 5, Schema: "tenant_b", Status: types.MigrationStatusApplied, Migration: types.Migration{Name: "002.sql", SourceDir: "/m/tenants", File: "/m/tenants/002.sql", MigrationType: types.MigrationTypeTenantMigration}},
+				{ID: 20, VersionID: 5, Schema: "tenant_a", Status: types.MigrationStatusApplied, Migration: types.Migration{Name: "001.sql", SourceDir: "/m/tenants", File: "/m/tenants/001.sql", MigrationType: types.MigrationTypeTenantMigration}},
+			},
+		},
+	}
+
+	plan, err := computeUndoPlan(versions, sampleUndoFiles(), VersionOptions{})
+	require.NoError(t, err)
+	require.Len(t, plan, 2)
+	// Reverse canonical order: 002.sql MUST precede 001.sql regardless of cross-tenant row IDs.
+	assert.Equal(t, "/m/tenants/002.sql", plan[0].Migration.File)
+	assert.Equal(t, []string{"tenant_b"}, plan[0].Schemas)
+	assert.Equal(t, "/m/tenants/001.sql", plan[1].Migration.File)
+	assert.ElementsMatch(t, []string{"tenant_a", "tenant_b"}, plan[1].Schemas)
+}
+
+func TestComputeUndoPlanPreservesNonAlphabeticalSingleOrder(t *testing.T) {
+	// Single-schema migrations run sequentially: core/001.sql (ID=1) ran before billing/001.sql (ID=2).
+	versions := []types.Version{
+		{
+			ID: 1, Name: "v1", Status: types.VersionStatusCompleted,
+			DBMigrations: []types.DBMigration{
+				{ID: 1, VersionID: 1, Schema: "core", Status: types.MigrationStatusApplied, Migration: types.Migration{Name: "001.sql", SourceDir: "/m/core", File: "/m/core/001.sql", MigrationType: types.MigrationTypeSingleMigration}},
+				{ID: 2, VersionID: 1, Schema: "billing", Status: types.MigrationStatusApplied, Migration: types.Migration{Name: "001.sql", SourceDir: "/m/billing", File: "/m/billing/001.sql", MigrationType: types.MigrationTypeSingleMigration}},
+			},
+		},
+	}
+	undoFiles := []types.Migration{
+		{Name: "001.undo.sql", SourceDir: "/m/core", File: "/m/core/001.undo.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "DROP TABLE core.t"},
+		{Name: "001.undo.sql", SourceDir: "/m/billing", File: "/m/billing/001.undo.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "DROP TABLE billing.t"},
+	}
+
+	plan, err := computeUndoPlan(versions, undoFiles, VersionOptions{})
+	require.NoError(t, err)
+	require.Len(t, plan, 2)
+	assert.Equal(t, "/m/billing/001.sql", plan[0].Migration.File)
+	assert.Equal(t, "/m/core/001.sql", plan[1].Migration.File)
+}

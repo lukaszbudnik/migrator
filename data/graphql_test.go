@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/graph-gophers/graphql-go"
 	"github.com/lukaszbudnik/migrator/v5/types"
@@ -919,7 +920,7 @@ func TestCreateVersionUndoActionAndInputs(t *testing.T) {
 
 	mutation := `mutation UndoVersion($input: VersionInput!) {
 	  createVersion(input: $input) {
-	    version { id name status }
+	    version { id name status dbMigrations { status } }
 	    summary { status }
 	  }
 	}`
@@ -935,4 +936,11 @@ func TestCreateVersionUndoActionAndInputs(t *testing.T) {
 	resp := schema.Exec(ctx, mutation, "UndoVersion", vars)
 	assert.Empty(t, resp.Errors)
 	assert.Equal(t, types.ActionUndo, mc.lastAction)
+	assert.Equal(t, "undo-to-10", mc.lastApplyOpts.VersionName)
+	assert.Equal(t, types.ActionUndo, mc.lastApplyOpts.Action)
+	require.NotNil(t, mc.lastApplyOpts.TargetVersion)
+	assert.Equal(t, int32(10), *mc.lastApplyOpts.TargetVersion)
+	assert.True(t, mc.lastApplyOpts.ContinueOnError)
+	assert.True(t, mc.lastApplyOpts.DryRun)
+	assert.Contains(t, string(resp.Data), `"status":"undone"`)
 }

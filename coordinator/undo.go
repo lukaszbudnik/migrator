@@ -2,7 +2,6 @@ package coordinator
 
 import (
 	"fmt"
-	"path"
 	"sort"
 	"strings"
 
@@ -30,19 +29,22 @@ func baseNameAnySep(p string) string {
 	return p
 }
 
-func dirBaseAnySep(p string) string {
-	idx := strings.LastIndexAny(p, "/\\")
-	if idx >= 0 {
-		return baseNameAnySep(strings.TrimRight(p[:idx], "/\\"))
+func dirBaseName(p string) string {
+	trimmed := strings.TrimRight(p, "/\\")
+	if trimmed == "" {
+		return ""
 	}
-	return path.Base(p)
+	return baseNameAnySep(trimmed)
 }
 
-func computeUndoPlan(versions []types.Version, undoMigrations []types.Migration, opts VersionOptions) ([]types.PlannedMigration, error) {
-	if opts.TargetVersion != nil && *opts.TargetVersion < 0 {
-		return nil, fmt.Errorf("%w: targetVersion must be >= 0, got %d", types.ErrInvalidAction, *opts.TargetVersion)
-	}
+type undoState struct {
+	versionByID  map[int32]types.Version
+	versionIDs   []int32
+	appliedByVer map[int32][]types.DBMigration
+	failedByVer  map[int32][]types.DBMigration
+}
 
+func reconstructUndoState(versions []types.Version) undoState {
 	versionByID := make(map[int32]types.Version, len(versions))
 	var versionIDs []int32
 	var allRows []types.DBMigration
@@ -117,15 +119,28 @@ func computeUndoPlan(versions []types.Version, undoMigrations []types.Migration,
 		return versionIDs[i] > versionIDs[j]
 	})
 
+	return undoState{
+		versionByID:  versionByID,
+		versionIDs:   versionIDs,
+		appliedByVer: appliedByVer,
+		failedByVer:  failedByVer,
+	}
+}
+
+func selectUndoVersions(st undoState, opts VersionOptions) ([]int32, error) {
+	if opts.TargetVersion != nil && *opts.TargetVersion < 0 {
+		return nil, fmt.Errorf("%w: targetVersion must be >= 0, got %d", types.ErrInvalidAction, *opts.TargetVersion)
+	}
+
 	// Safety guard: when targetVersion is omitted and !ContinueOnError, do not silently skip
 	// a newer failed-only version and accidentally roll back an older healthy version.
 	if opts.TargetVersion == nil && !opts.ContinueOnError {
-		for _, vid := range versionIDs {
-			hasApplied := len(appliedByVer[vid]) > 0
-			hasFailed := len(failedByVer[vid]) > 0
+		for _, vid := range st.versionIDs {
+			hasApplied := len(st.appliedByVer[vid]) > 0
+			hasFailed := len(st.failedByVer[vid]) > 0
 			if hasApplied || hasFailed {
 				if !hasApplied && hasFailed {
-					v := versionByID[vid]
+					v := st.versionByID[vid]
 					return nil, fmt.Errorf("%w: latest version %d (%q) has failed migrations and no applied migrations; re-run undo with --continue-on-error (or --target-version %d with continueOnError) to clean up partially applied changes", types.ErrInvalidAction, v.ID, v.Name, v.ID)
 				}
 				break
@@ -134,32 +149,32 @@ func computeUndoPlan(versions []types.Version, undoMigrations []types.Migration,
 	}
 
 	if opts.TargetVersion != nil && *opts.TargetVersion > 0 {
-		if _, ok := versionByID[*opts.TargetVersion]; !ok {
+		if _, ok := st.versionByID[*opts.TargetVersion]; !ok {
 			return nil, fmt.Errorf("%w: target version %d not found", types.ErrNotFound, *opts.TargetVersion)
 		}
 	}
 
 	var eligible []int32
-	for _, vid := range versionIDs {
-		if len(appliedByVer[vid]) > 0 || (opts.ContinueOnError && len(failedByVer[vid]) > 0) {
+	for _, vid := range st.versionIDs {
+		if len(st.appliedByVer[vid]) > 0 || (opts.ContinueOnError && len(st.failedByVer[vid]) > 0) {
 			eligible = append(eligible, vid)
 		}
 	}
 
-	var selected []int32
 	switch {
 	case opts.TargetVersion == nil:
 		if len(eligible) == 0 {
 			return nil, nil
 		}
-		selected = eligible[:1]
+		return eligible[:1], nil
 	case *opts.TargetVersion == 0:
 		if len(eligible) == 0 {
 			return nil, nil
 		}
-		selected = eligible
+		return eligible, nil
 	default:
 		tv := *opts.TargetVersion
+		var selected []int32
 		foundTarget := false
 		for _, vid := range eligible {
 			if vid >= tv {
@@ -172,9 +187,11 @@ func computeUndoPlan(versions []types.Version, undoMigrations []types.Migration,
 		if !foundTarget {
 			return nil, fmt.Errorf("%w: target version %d has no undoable migrations (already undone, metadata-only, or failed-only without continueOnError)", types.ErrInvalidAction, tv)
 		}
+		return selected, nil
 	}
+}
 
-	// Build exact and portable undo file lookup maps.
+func buildUndoLookup(undoMigrations []types.Migration) func(types.DBMigration) (types.Migration, bool) {
 	undoByExact := make(map[string]types.Migration, len(undoMigrations))
 	undoByPortable := make(map[portableUndoKey]types.Migration, len(undoMigrations))
 	for _, u := range undoMigrations {
@@ -184,35 +201,52 @@ func computeUndoPlan(versions []types.Version, undoMigrations []types.Migration,
 		if fwdName, ok := loader.ForwardNameForUndo(baseNameAnySep(u.Name)); ok {
 			pk := portableUndoKey{
 				migrationType: u.MigrationType,
-				dirBase:       dirBaseAnySep(u.SourceDir),
+				dirBase:       dirBaseName(u.SourceDir),
 				forwardName:   fwdName,
 			}
 			undoByPortable[pk] = u
 		}
 	}
 
-	lookupUndo := func(dbm types.DBMigration) (types.Migration, bool) {
+	return func(dbm types.DBMigration) (types.Migration, bool) {
 		if u, ok := undoByExact[dbm.File]; ok {
 			return u, true
 		}
 		pk := portableUndoKey{
 			migrationType: dbm.MigrationType,
-			dirBase:       dirBaseAnySep(dbm.SourceDir),
+			dirBase:       dirBaseName(dbm.SourceDir),
 			forwardName:   baseNameAnySep(dbm.Name),
 		}
 		u, ok := undoByPortable[pk]
 		return u, ok
 	}
+}
+
+func sortFilesReverseCanonical(files []string, samples map[string]types.DBMigration) {
+	sort.Slice(files, func(i, j int) bool {
+		a := samples[files[i]]
+		b := samples[files[j]]
+		an := baseNameAnySep(a.Name)
+		bn := baseNameAnySep(b.Name)
+		if an != bn {
+			return an > bn
+		}
+		return a.File > b.File
+	})
+}
+
+func buildUndoPlan(st undoState, selected []int32, undoMigrations []types.Migration, opts VersionOptions) ([]types.PlannedMigration, error) {
+	lookupUndo := buildUndoLookup(undoMigrations)
 
 	var plan []types.PlannedMigration
 	var missingFiles []string
 	seenMissing := make(map[string]bool)
 
 	for _, vid := range selected {
-		items := make([]types.DBMigration, 0, len(appliedByVer[vid])+len(failedByVer[vid]))
-		items = append(items, appliedByVer[vid]...)
+		items := make([]types.DBMigration, 0, len(st.appliedByVer[vid])+len(st.failedByVer[vid]))
+		items = append(items, st.appliedByVer[vid]...)
 		if opts.ContinueOnError {
-			items = append(items, failedByVer[vid]...)
+			items = append(items, st.failedByVer[vid]...)
 		}
 		sort.Slice(items, func(i, j int) bool {
 			return items[i].ID > items[j].ID
@@ -251,6 +285,25 @@ func computeUndoPlan(versions []types.Version, undoMigrations []types.Migration,
 			}
 		}
 
+		// Sort tenant files by reverse canonical forward order (Name desc, File desc)
+		// rather than cross-tenant auto-increment ID, which can invert under concurrent workers.
+		// Single-schema migrations always execute sequentially on 1 thread, so non-zero DBMigration.ID
+		// reflects exact config.SingleMigrations order even when dir names are non-alphabetical.
+		sortFilesReverseCanonical(tenantOrder, tenantSample)
+		sort.Slice(singleOrder, func(i, j int) bool {
+			a := singleSample[singleOrder[i]]
+			b := singleSample[singleOrder[j]]
+			if a.ID != b.ID && a.ID > 0 && b.ID > 0 {
+				return a.ID > b.ID
+			}
+			an := baseNameAnySep(a.Name)
+			bn := baseNameAnySep(b.Name)
+			if an != bn {
+				return an > bn
+			}
+			return a.File > b.File
+		})
+
 		appendGroup := func(order []string, samples map[string]types.DBMigration, schemas map[string][]string) {
 			for _, f := range order {
 				dbm := samples[f]
@@ -287,4 +340,16 @@ func computeUndoPlan(versions []types.Version, undoMigrations []types.Migration,
 	}
 
 	return plan, nil
+}
+
+func computeUndoPlan(versions []types.Version, undoMigrations []types.Migration, opts VersionOptions) ([]types.PlannedMigration, error) {
+	st := reconstructUndoState(versions)
+	selected, err := selectUndoVersions(st, opts)
+	if err != nil {
+		return nil, err
+	}
+	if len(selected) == 0 {
+		return nil, nil
+	}
+	return buildUndoPlan(st, selected, undoMigrations, opts)
 }

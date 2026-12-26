@@ -1379,18 +1379,7 @@ func (bc *baseConnector) createVersionGranular(ctx context.Context, sqlDB *sql.D
 	execTask := func(task schemaTask, isTenant bool) schemaRunOutcome {
 		return bc.executeSchemaTask(ctx, sqlDB, versionID, action, mode, task, isTenant)
 	}
-	var (
-		allOutcomes  []schemaRunOutcome
-		singleFailed bool
-		ctxErr       error
-	)
-	if action == types.ActionUndo {
-		groups := splitPlanIntoPhaseGroups(plan)
-		allOutcomes, singleFailed, ctxErr = runPhaseGroups(ctx, groups, stopOnFailure, bc.config.GetTenantConcurrency(), execTask)
-	} else {
-		singleTasks, tenantTasks := splitPlanIntoSchemaTasks(plan)
-		allOutcomes, singleFailed, ctxErr = runSchemaTasks(ctx, singleTasks, tenantTasks, stopOnFailure, bc.config.GetTenantConcurrency(), execTask)
-	}
+	allOutcomes, singleFailed, ctxErr := dispatchPlanExecution(ctx, action, plan, stopOnFailure, bc.config.GetTenantConcurrency(), execTask)
 	if ctxErr == nil {
 		ctxErr = ctx.Err()
 	}

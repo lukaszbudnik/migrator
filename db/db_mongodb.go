@@ -583,18 +583,7 @@ func (mc *mongoDBConnector) ExecutePlan(ctx context.Context, versionName string,
 		}
 		return mc.executeMongoSchemaTask(ctx, client, mdb, versionID, action, task, isTenant)
 	}
-	var (
-		allOutcomes  []schemaRunOutcome
-		singleFailed bool
-		ctxErr       error
-	)
-	if action == types.ActionUndo {
-		groups := splitPlanIntoPhaseGroups(plan)
-		allOutcomes, singleFailed, ctxErr = runPhaseGroups(ctx, groups, stopOnFailure, mc.config.GetTenantConcurrency(), execTask)
-	} else {
-		singleTasks, tenantTasks := splitPlanIntoSchemaTasks(plan)
-		allOutcomes, singleFailed, ctxErr = runSchemaTasks(ctx, singleTasks, tenantTasks, stopOnFailure, mc.config.GetTenantConcurrency(), execTask)
-	}
+	allOutcomes, singleFailed, ctxErr := dispatchPlanExecution(ctx, action, plan, stopOnFailure, mc.config.GetTenantConcurrency(), execTask)
 	if ctxErr == nil {
 		ctxErr = ctx.Err()
 	}
@@ -1144,6 +1133,9 @@ func (mc *mongoDBConnector) handleCreateIndex(ctx context.Context, col *mongo.Co
 			if err := bson.UnmarshalExtJSON([]byte(optJSON), false, &optDoc); err == nil {
 				if unique, ok := optDoc["unique"].(bool); ok {
 					opts.SetUnique(unique)
+				}
+				if name, ok := optDoc["name"].(string); ok && name != "" {
+					opts.SetName(name)
 				}
 			}
 		}
