@@ -25,7 +25,7 @@ migrations/
     └── 202601010002_orders.undo.sql
 ```
 
-- Forward operations (`apply`, `sync`, `pending`, `status`, `validate`) automatically ignore all `*.undo.*` files across disk, `fs.FS`, AWS S3, and Azure Blob Storage.
+- Forward operations (`apply`, `sync`, `pending`, `status`, `validate`) automatically ignore all `*.undo.*` files across disk, `fs.FS`, AWS S3, Google Cloud Storage (GCS), and Azure Blob Storage.
 - MongoDB uses the exact same convention with `.js` / `.undo.js`.
 - Repeatable scripts (`singleScripts`, `tenantScripts`) are skipped during `undo`.
 - **Pre-flight safety check:** Before modifying any database, `migrator` verifies every migration in the undo plan has a matching `{name}.undo.{ext}` file. If any file is missing, it aborts with `ErrMissingUndoMigration` (listing the missing files) so no version is left half-reverted.

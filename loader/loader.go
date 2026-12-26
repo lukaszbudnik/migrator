@@ -83,6 +83,12 @@ func New(_ context.Context, config *config.Config) Loader {
 			paginatorFactory: &defaultS3PaginatorFactory{},
 		}
 	}
+	if strings.HasPrefix(config.BaseLocation, "gs://") {
+		return &gcsLoader{
+			baseLoader:    baseLoader{config: config},
+			clientFactory: &defaultGCSClientFactory{},
+		}
+	}
 	if matched, _ := regexp.Match(`^https://.*\.blob\.core\.windows\.net/.*`, []byte(config.BaseLocation)); matched {
 		return &azureBlobLoader{
 			baseLoader:    baseLoader{config: config},

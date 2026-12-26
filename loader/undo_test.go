@@ -21,6 +21,7 @@ import (
 	"github.com/lukaszbudnik/migrator/v5/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/api/iterator"
 )
 
 func TestUndoFilenameHelpers(t *testing.T) {
@@ -259,4 +260,74 @@ func TestAzureBlobLoaderExcludesUndoFromForwardAndLoadsUndo(t *testing.T) {
 	assert.Len(t, undos, 1)
 	assert.Equal(t, "001.undo.sql", undos[0].Name)
 	assert.Equal(t, []string{"ref/001.undo.sql"}, client.downloadedBlobs, "Azure undo load must download only undo blobs")
+}
+
+type undoGCSIterator struct {
+	names []string
+	idx   int
+}
+
+func (it *undoGCSIterator) Next() (string, error) {
+	if it.idx >= len(it.names) {
+		return "", iterator.Done
+	}
+	name := it.names[it.idx]
+	it.idx++
+	return name, nil
+}
+
+type undoGCSClient struct {
+	objectsByPrefix map[string][]string
+	contents        map[string]string
+	openedObjects   []string
+}
+
+func (c *undoGCSClient) ListObjects(_ context.Context, _, prefix string) GCSObjectIterator {
+	return &undoGCSIterator{names: c.objectsByPrefix[prefix]}
+}
+
+func (c *undoGCSClient) OpenObject(_ context.Context, _, name string) (io.ReadCloser, error) {
+	c.openedObjects = append(c.openedObjects, name)
+	return io.NopCloser(strings.NewReader(c.contents[name])), nil
+}
+
+func (c *undoGCSClient) Close() error { return nil }
+
+type undoGCSClientFactory struct{ client GCSClient }
+
+func (f *undoGCSClientFactory) NewClient(context.Context) (GCSClient, error) {
+	return f.client, nil
+}
+
+func TestGCSLoaderExcludesUndoFromForwardAndLoadsUndo(t *testing.T) {
+	client := &undoGCSClient{
+		objectsByPrefix: map[string][]string{
+			"ref/": {"ref/001.sql", "ref/001.undo.sql"},
+		},
+		contents: map[string]string{
+			"ref/001.sql":      "CREATE TABLE t(id int)",
+			"ref/001.undo.sql": "DROP TABLE t",
+		},
+	}
+
+	ldr := &gcsLoader{
+		baseLoader: baseLoader{config: &config.Config{
+			BaseLocation:     "gs://test-bucket",
+			SingleMigrations: []string{"ref"},
+		}},
+		clientFactory: &undoGCSClientFactory{client: client},
+	}
+
+	fwd, err := ldr.GetSourceMigrations(context.Background())
+	require.NoError(t, err)
+	assert.Len(t, fwd, 1)
+	assert.Equal(t, "001.sql", fwd[0].Name)
+	assert.Equal(t, []string{"ref/001.sql"}, client.openedObjects, "GCS forward load must skip opening undo objects")
+
+	client.openedObjects = nil
+	undos, err := ldr.GetUndoMigrations(context.Background())
+	require.NoError(t, err)
+	assert.Len(t, undos, 1)
+	assert.Equal(t, "001.undo.sql", undos[0].Name)
+	assert.Equal(t, []string{"ref/001.undo.sql"}, client.openedObjects, "GCS undo load must open only undo objects")
 }

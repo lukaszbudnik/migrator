@@ -191,7 +191,7 @@ These two are tightly connected and should be designed together.
 
 ## Phase 4 — Multi-cloud, multi-arch & GitOps distribution
 
-### 4.1 Google Cloud Storage (GCS) loader ⬜
+### 4.1 Google Cloud Storage (GCS) loader ✅ (2026-12-26)
 
 **Problem:** migrator supports AWS S3 (`s3://`) and Azure Blob Storage, plus Google Cloud SQL for PostgreSQL/MySQL, but cannot yet load source migrations from Google Cloud Storage (`gs://`), leaving GCP users without native bucket support.
 
@@ -204,10 +204,10 @@ These two are tightly connected and should be designed together.
 - Document `gs://` in `README.md` (Source migrations + Key Features) and optionally add a GKE / Cloud SQL deployment tutorial.
 
 **Acceptance criteria:**
-- [ ] `baseLocation: gs://<bucket>[/<prefix>]` loads single/tenant migrations and scripts identically to disk, S3, and Azure Blob.
-- [ ] `HealthCheck()` verifies bucket access.
-- [ ] Unit tests + env-gated integration test pass.
-- [ ] Documented in `README.md`.
+- [x] `baseLocation: gs://<bucket>[/<prefix>]` loads single/tenant migrations and scripts identically to disk, S3, and Azure Blob.
+- [x] `HealthCheck()` verifies bucket access.
+- [x] Unit tests + env-gated integration test pass.
+- [x] Documented in `README.md`.
 
 ### 4.2 Multi-arch Docker images & supply chain security ✅ (2026-12-23)
 
