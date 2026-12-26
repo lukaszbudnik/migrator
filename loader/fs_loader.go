@@ -54,8 +54,17 @@ func (fl *fsLoader) getDirs(baseDir string, dirs []string) []string {
 	return resolved
 }
 
-// GetSourceMigrations returns all migrations from the configured fs.FS.
+// GetSourceMigrations returns all forward migrations and scripts from the configured fs.FS (excluding *.undo.* files).
 func (fl *fsLoader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
+	return fl.getMigrations(ctx, false)
+}
+
+// GetUndoMigrations returns all {name}.undo.{ext} files from singleMigrations and tenantMigrations directories in fs.FS.
+func (fl *fsLoader) GetUndoMigrations(ctx context.Context) ([]types.Migration, error) {
+	return fl.getMigrations(ctx, true)
+}
+
+func (fl *fsLoader) getMigrations(ctx context.Context, wantUndo bool) ([]types.Migration, error) {
 	ctx = normalizeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -68,9 +77,13 @@ func (fl *fsLoader) GetSourceMigrations(ctx context.Context) ([]types.Migration,
 	}
 
 	baseDir := fl.normalizeBaseLocation()
-	return fl.loadAllPhases(func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
-		return fl.readFromDirs(ctx, target, fl.getDirs(baseDir, dirs), migrationType)
-	})
+	loadFn := func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+		return fl.readFromDirs(ctx, target, fl.getDirs(baseDir, dirs), migrationType, wantUndo)
+	}
+	if wantUndo {
+		return fl.loadUndoPhases(loadFn)
+	}
+	return fl.loadAllPhases(loadFn)
 }
 
 // HealthCheck verifies that the root baseLocation and all configured migration directories exist in the fs.FS.
@@ -116,7 +129,7 @@ func (fl *fsLoader) HealthCheck(ctx context.Context) error {
 	return nil
 }
 
-func (fl *fsLoader) readFromDirs(ctx context.Context, migrations map[string][]types.Migration, sourceDirs []string, migrationType types.MigrationType) error {
+func (fl *fsLoader) readFromDirs(ctx context.Context, migrations map[string][]types.Migration, sourceDirs []string, migrationType types.MigrationType, wantUndo bool) error {
 	for _, sourceDir := range sourceDirs {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -129,7 +142,7 @@ func (fl *fsLoader) readFromDirs(ctx context.Context, migrations map[string][]ty
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if entry.IsDir() {
+			if entry.IsDir() || IsUndoFile(entry.Name()) != wantUndo {
 				continue
 			}
 			fullPath := path.Join(sourceDir, entry.Name())

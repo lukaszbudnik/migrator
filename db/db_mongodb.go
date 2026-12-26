@@ -461,7 +461,7 @@ func (mc *mongoDBConnector) GetAppliedMigrations(ctx context.Context) ([]types.D
 		return nil, fmt.Errorf("failed to iterate applied migrations cursor: %w", err)
 	}
 
-	return migrations, nil
+	return collapseActiveAppliedMigrations(migrations), nil
 }
 
 func (mc *mongoDBConnector) CreateVersion(ctx context.Context, versionName string, action types.Action, migrations []types.Migration, dryRun bool) (*types.Summary, *types.Version, error) {
@@ -502,7 +502,7 @@ func (mc *mongoDBConnector) executeMongoSchemaTask(ctx context.Context, client *
 			return outcome
 		}
 		m := item.migration
-		if action == types.ActionApply {
+		if action == types.ActionApply || action == types.ActionUndo {
 			if err := mc.executeMigration(ctx, client, m, task.schema); err != nil {
 				mCopy := m
 				outcome.failedMig = &mCopy
@@ -516,7 +516,7 @@ func (mc *mongoDBConnector) executeMongoSchemaTask(ctx context.Context, client *
 				return outcome
 			}
 		}
-		if err := mc.recordMigration(ctx, mdb, versionID, m, task.schema, types.MigrationStatusApplied, ""); err != nil {
+		if err := mc.recordMigration(ctx, mdb, versionID, m, task.schema, recordedStatusForAction(action), ""); err != nil {
 			mCopy := m
 			outcome.failedMig = &mCopy
 			outcome.failedErr = fmt.Errorf("failed to record migration metadata: %w", err)
@@ -528,6 +528,10 @@ func (mc *mongoDBConnector) executeMongoSchemaTask(ctx context.Context, client *
 }
 
 func (mc *mongoDBConnector) CreateVersionWithPlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error) {
+	return mc.ExecutePlan(ctx, versionName, action, plan, totalTenants, dryRun, PlanOptions{})
+}
+
+func (mc *mongoDBConnector) ExecutePlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool, opts PlanOptions) (*types.Summary, *types.Version, error) {
 	ctx = normalizeCtx(ctx)
 	if !hasPlannedWork(plan) {
 		return &types.Summary{
@@ -544,7 +548,7 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(ctx context.Context, versionNa
 	}
 
 	if dryRun {
-		summary, version := buildDryRunResults(versionName, totalTenants, plan)
+		summary, version := buildDryRunResultsWithStatus(versionName, totalTenants, plan, recordedStatusForAction(action))
 		return summary, version, nil
 	}
 
@@ -571,11 +575,15 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(ctx context.Context, versionNa
 		return nil, nil, fmt.Errorf("failed to create version: %w", err)
 	}
 
-	singleTasks, tenantTasks := splitPlanIntoSchemaTasks(plan)
-	stopOnFailure := mc.config.GetOnTenantFailure() == config.OnTenantFailureStop
-	allOutcomes, singleFailed, ctxErr := runSchemaTasks(ctx, singleTasks, tenantTasks, stopOnFailure, mc.config.GetTenantConcurrency(), func(task schemaTask, isTenant bool) schemaRunOutcome {
+	continueOnError := action == types.ActionUndo && opts.ContinueOnError
+	stopOnFailure := !continueOnError && mc.config.GetOnTenantFailure() == config.OnTenantFailureStop
+	execTask := func(task schemaTask, isTenant bool) schemaRunOutcome {
+		if continueOnError {
+			return mc.executeMongoUndoSchemaTaskContinueOnError(ctx, client, mdb, versionID, task, isTenant)
+		}
 		return mc.executeMongoSchemaTask(ctx, client, mdb, versionID, action, task, isTenant)
-	})
+	}
+	allOutcomes, singleFailed, ctxErr := dispatchPlanExecution(ctx, action, plan, stopOnFailure, mc.config.GetTenantConcurrency(), execTask)
 	if ctxErr == nil {
 		ctxErr = ctx.Err()
 	}
@@ -587,7 +595,7 @@ func (mc *mongoDBConnector) CreateVersionWithPlan(ctx context.Context, versionNa
 		totalTenants:  totalTenants,
 		outcomes:      allOutcomes,
 		ctxErr:        ctxErr,
-		returnFailErr: singleFailed || stopOnFailure,
+		returnFailErr: singleFailed || stopOnFailure || continueOnError,
 		driverLabel:   "MongoDB",
 		targetLabel:   "database",
 		updateStatus:  func(status types.VersionStatus) { mc.updateVersionStatus(ctx, mdb, versionID, status) },
@@ -957,14 +965,9 @@ func (mc *mongoDBConnector) executeMigration(ctx context.Context, client *mongo.
 	contents := strings.ReplaceAll(migration.Contents, schemaPlaceHolder, dbName)
 
 	// Parse and execute JavaScript-like MongoDB commands
-	// This handles common patterns like db.collection.insertOne(), db.collection.createIndex(), etc.
-	lines := strings.Split(contents, ";")
+	// This handles common patterns like db.collection.insertOne(), createIndex(), deleteMany(), dropIndex(), drop(), etc.
+	lines := splitMongoCommands(contents)
 	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "//") {
-			continue
-		}
-
 		if err := mc.executeMongoDBCommand(ctx, client, targetDB, line); err != nil {
 			common.LogError(ctx, "Failed to execute command in migration %s (database %s): %v", migration.File, dbName, err)
 			return err
@@ -1040,6 +1043,14 @@ func (mc *mongoDBConnector) executeMongoDBCommand(ctx context.Context, client *m
 		return mc.handleUpdateMany(ctx, col, rest[opEnd:])
 	case "updateOne":
 		return mc.handleUpdateOne(ctx, col, rest[opEnd:])
+	case "deleteOne":
+		return mc.handleDelete(ctx, col, rest[opEnd:], false)
+	case "deleteMany":
+		return mc.handleDelete(ctx, col, rest[opEnd:], true)
+	case "dropIndex":
+		return mc.handleDropIndex(ctx, col, rest[opEnd:])
+	case "drop":
+		return col.Drop(ctx)
 	default:
 		common.LogWarn(ctx, "Unsupported operation: %s", operation)
 		return nil
@@ -1122,6 +1133,9 @@ func (mc *mongoDBConnector) handleCreateIndex(ctx context.Context, col *mongo.Co
 			if err := bson.UnmarshalExtJSON([]byte(optJSON), false, &optDoc); err == nil {
 				if unique, ok := optDoc["unique"].(bool); ok {
 					opts.SetUnique(unique)
+				}
+				if name, ok := optDoc["name"].(string); ok && name != "" {
+					opts.SetName(name)
 				}
 			}
 		}

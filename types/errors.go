@@ -21,4 +21,6 @@ var (
 	ErrInvalidAction = errors.New("invalid action")
 	// ErrClosed is returned when a method is invoked on a closed Migrator instance.
 	ErrClosed = errors.New("migrator closed")
+	// ErrMissingUndoMigration is returned when one or more migrations targeted for undo lack a paired {name}.undo.{ext} file.
+	ErrMissingUndoMigration = errors.New("missing undo migration")
 )

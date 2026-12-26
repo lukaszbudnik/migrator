@@ -89,8 +89,17 @@ func (abl *azureBlobLoader) getOrCreateClient(ctx context.Context, serviceURL, c
 	return client, nil
 }
 
-// GetSourceMigrations returns all migrations from Azure Blob location
+// GetSourceMigrations returns all forward migrations and scripts from Azure Blob (excluding *.undo.* files).
 func (abl *azureBlobLoader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
+	return abl.getMigrations(ctx, false)
+}
+
+// GetUndoMigrations returns all {name}.undo.{ext} files from singleMigrations and tenantMigrations in Azure Blob.
+func (abl *azureBlobLoader) GetUndoMigrations(ctx context.Context) ([]types.Migration, error) {
+	return abl.getMigrations(ctx, true)
+}
+
+func (abl *azureBlobLoader) getMigrations(ctx context.Context, wantUndo bool) ([]types.Migration, error) {
 	ctx = normalizeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -100,7 +109,6 @@ func (abl *azureBlobLoader) GetSourceMigrations(ctx context.Context) ([]types.Mi
 	// for example:
 	// https://lukaszbudniktest.blob.core.windows.net/mycontainer/
 	// https://lukaszbudniktest.blob.core.windows.net/mycontainer/prod/artefacts/
-
 	serviceURL, containerName, optionalPrefixes, err := abl.parseBaseLocation()
 	if err != nil {
 		return nil, err
@@ -111,17 +119,21 @@ func (abl *azureBlobLoader) GetSourceMigrations(ctx context.Context) ([]types.Mi
 		return nil, err
 	}
 
-	return abl.doGetSourceMigrations(ctx, client, containerName, optionalPrefixes)
+	return abl.doGetSourceMigrations(ctx, client, containerName, optionalPrefixes, wantUndo)
 }
 
-func (abl *azureBlobLoader) doGetSourceMigrations(ctx context.Context, client AzureBlobClient, containerName, optionalPrefixes string) ([]types.Migration, error) {
-	return abl.loadAllPhases(func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+func (abl *azureBlobLoader) doGetSourceMigrations(ctx context.Context, client AzureBlobClient, containerName, optionalPrefixes string, wantUndo bool) ([]types.Migration, error) {
+	loaderFn := func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
 		objects, err := abl.getObjectList(ctx, client, containerName, optionalPrefixes, dirs)
 		if err != nil {
 			return err
 		}
-		return abl.getObjects(ctx, client, containerName, target, objects, migrationType)
-	})
+		return abl.getObjects(ctx, client, containerName, target, objects, migrationType, wantUndo)
+	}
+	if wantUndo {
+		return abl.loadUndoPhases(loaderFn)
+	}
+	return abl.loadAllPhases(loaderFn)
 }
 
 func (abl *azureBlobLoader) getObjectList(ctx context.Context, client AzureBlobClient, containerName, optionalPrefixes string, prefixes []string) ([]string, error) {
@@ -173,20 +185,23 @@ func (abl *azureBlobLoader) readBlob(ctx context.Context, client AzureBlobClient
 	return contents, nil
 }
 
-func (abl *azureBlobLoader) getObjects(ctx context.Context, client AzureBlobClient, containerName string, migrationsMap map[string][]types.Migration, objects []string, migrationType types.MigrationType) error {
+func (abl *azureBlobLoader) getObjects(ctx context.Context, client AzureBlobClient, containerName string, migrationsMap map[string][]types.Migration, objects []string, migrationType types.MigrationType, wantUndo bool) error {
 	for _, o := range objects {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		file := fmt.Sprintf("%s/%s", abl.config.BaseLocation, o)
+		from := strings.LastIndex(file, "/")
+		sourceDir := file[0:from]
+		name := file[from+1:]
+		if IsUndoFile(name) != wantUndo {
+			continue
 		}
 		contents, err := abl.readBlob(ctx, client, containerName, o)
 		if err != nil {
 			return err
 		}
 
-		file := fmt.Sprintf("%s/%s", abl.config.BaseLocation, o)
-		from := strings.LastIndex(file, "/")
-		sourceDir := file[0:from]
-		name := file[from+1:]
 		m := types.Migration{
 			Name:          name,
 			SourceDir:     sourceDir,

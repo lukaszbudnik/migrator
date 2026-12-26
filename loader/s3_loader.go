@@ -90,8 +90,17 @@ func (s3l *s3Loader) getOrCreateClient(ctx context.Context) (S3APIClient, error)
 	return client, nil
 }
 
-// GetSourceMigrations returns all migrations from AWS S3 location
+// GetSourceMigrations returns all forward migrations and scripts from AWS S3 (excluding *.undo.* files).
 func (s3l *s3Loader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
+	return s3l.getMigrations(ctx, false)
+}
+
+// GetUndoMigrations returns all {name}.undo.{ext} files from singleMigrations and tenantMigrations in AWS S3.
+func (s3l *s3Loader) GetUndoMigrations(ctx context.Context) ([]types.Migration, error) {
+	return s3l.getMigrations(ctx, true)
+}
+
+func (s3l *s3Loader) getMigrations(ctx context.Context, wantUndo bool) ([]types.Migration, error) {
 	ctx = normalizeCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -100,7 +109,7 @@ func (s3l *s3Loader) GetSourceMigrations(ctx context.Context) ([]types.Migration
 	if err != nil {
 		return nil, err
 	}
-	return s3l.doGetSourceMigrations(ctx, client)
+	return s3l.doGetSourceMigrations(ctx, client, wantUndo)
 }
 
 func (s3l *s3Loader) HealthCheck(ctx context.Context) error {
@@ -134,7 +143,7 @@ func (s3l *s3Loader) doHealthCheck(ctx context.Context, client S3APIClient) erro
 	return err
 }
 
-func (s3l *s3Loader) doGetSourceMigrations(ctx context.Context, client S3APIClient) ([]types.Migration, error) {
+func (s3l *s3Loader) doGetSourceMigrations(ctx context.Context, client S3APIClient, wantUndo bool) ([]types.Migration, error) {
 	bucketWithPrefixes := strings.Split(strings.Replace(strings.TrimRight(s3l.config.BaseLocation, "/"), "s3://", "", 1), "/")
 
 	bucket := bucketWithPrefixes[0]
@@ -143,13 +152,17 @@ func (s3l *s3Loader) doGetSourceMigrations(ctx context.Context, client S3APIClie
 		optionalPrefixes = strings.Join(bucketWithPrefixes[1:], "/")
 	}
 
-	return s3l.loadAllPhases(func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+	loaderFn := func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
 		objects, err := s3l.getObjectList(ctx, client, bucket, optionalPrefixes, dirs)
 		if err != nil {
 			return err
 		}
-		return s3l.getObjects(ctx, client, bucket, target, objects, migrationType)
-	})
+		return s3l.getObjects(ctx, client, bucket, target, objects, migrationType, wantUndo)
+	}
+	if wantUndo {
+		return s3l.loadUndoPhases(loaderFn)
+	}
+	return s3l.loadAllPhases(loaderFn)
 }
 
 func (s3l *s3Loader) getObjectList(ctx context.Context, client S3APIClient, bucket, optionalPrefixes string, prefixes []string) ([]*string, error) {
@@ -205,7 +218,7 @@ func (s3l *s3Loader) readObject(ctx context.Context, client S3APIClient, bucket,
 	return contents, nil
 }
 
-func (s3l *s3Loader) getObjects(ctx context.Context, client S3APIClient, bucket string, migrationsMap map[string][]types.Migration, objects []*string, migrationType types.MigrationType) error {
+func (s3l *s3Loader) getObjects(ctx context.Context, client S3APIClient, bucket string, migrationsMap map[string][]types.Migration, objects []*string, migrationType types.MigrationType, wantUndo bool) error {
 	for _, o := range objects {
 		if o == nil {
 			continue
@@ -213,15 +226,18 @@ func (s3l *s3Loader) getObjects(ctx context.Context, client S3APIClient, bucket 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		file := fmt.Sprintf("%s/%s", s3l.config.BaseLocation, *o)
+		from := strings.LastIndex(file, "/")
+		sourceDir := file[0:from]
+		name := file[from+1:]
+		if IsUndoFile(name) != wantUndo {
+			continue
+		}
 		contents, err := s3l.readObject(ctx, client, bucket, *o)
 		if err != nil {
 			return err
 		}
 
-		file := fmt.Sprintf("%s/%s", s3l.config.BaseLocation, *o)
-		from := strings.LastIndex(file, "/")
-		sourceDir := file[0:from]
-		name := file[from+1:]
 		m := types.Migration{
 			Name:          name,
 			SourceDir:     sourceDir,

@@ -616,6 +616,10 @@ func (c *sharedInMemoryConnector) GetAppliedMigrations(context.Context) ([]types
 	return out, nil
 }
 
+func (c *sharedInMemoryConnector) ExecutePlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool, _ db.PlanOptions) (*types.Summary, *types.Version, error) {
+	return c.CreateVersionWithPlan(ctx, versionName, action, plan, totalTenants, dryRun)
+}
+
 func (c *sharedInMemoryConnector) CreateVersionWithPlan(_ context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error) {
 	if len(plan) == 0 {
 		return &types.Summary{Tenants: totalTenants}, nil, nil
@@ -686,6 +690,10 @@ func (l *dynamicLoader) GetSourceMigrations(context.Context) ([]types.Migration,
 	return l.migrations, nil
 }
 
+func (l *dynamicLoader) GetUndoMigrations(context.Context) ([]types.Migration, error) {
+	return []types.Migration{}, nil
+}
+
 func (l *dynamicLoader) HealthCheck(context.Context) error {
 	return nil
 }
@@ -726,6 +734,10 @@ func (c *recordingInMemoryConnector) GetAppliedMigrations(context.Context) ([]ty
 	out := make([]types.DBMigration, len(c.applied))
 	copy(out, c.applied)
 	return out, nil
+}
+
+func (c *recordingInMemoryConnector) ExecutePlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool, _ db.PlanOptions) (*types.Summary, *types.Version, error) {
+	return c.CreateVersionWithPlan(ctx, versionName, action, plan, totalTenants, dryRun)
 }
 
 func (c *recordingInMemoryConnector) CreateVersionWithPlan(_ context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error) {
@@ -1353,6 +1365,10 @@ type partialErrorConnector struct {
 	summary *types.Summary
 	version *types.Version
 	err     error
+}
+
+func (c *partialErrorConnector) ExecutePlan(context.Context, string, types.Action, []types.PlannedMigration, int32, bool, db.PlanOptions) (*types.Summary, *types.Version, error) {
+	return c.summary, c.version, c.err
 }
 
 func (c *partialErrorConnector) CreateVersionWithPlan(context.Context, string, types.Action, []types.PlannedMigration, int32, bool) (*types.Summary, *types.Version, error) {

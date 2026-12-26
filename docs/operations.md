@@ -39,7 +39,7 @@ migrations/
 
 - **Ordering:** Single and tenant migrations sort together by file name across all directories. A timestamp prefix (`YYYYMMDDHHMM.sql`) is the recommended convention. Repeatable scripts always run after migrations.
 - **`{schema}` placeholder:** Use `{schema}` inside SQL files and migrator substitutes the target schema name (either the directory name or each tenant's schema). Override the placeholder string with `schemaPlaceHolder` if migrating from a legacy tool (e.g. `schemaPlaceHolder: ":tenant"`).
-- **Actions:** `Apply` (default) executes pending migrations; `Sync` marks migrations as applied without executing SQL/JS; `Repair` updates stored checksums after intentional edits. All three support `--dry-run` / `dryRun: true`.
+- **Actions:** `Apply` (default) executes pending migrations; `Sync` marks migrations as applied without executing SQL/JS; `Repair` updates stored checksums after intentional edits; `Undo` reverts active versions using paired `{name}.undo.{ext}` files (see [undo.md](undo.md)). All four support `--dry-run` / `dryRun: true`.
 - **Versions:** Every `apply`/`sync`/`repair`/`create-tenant` operation creates a named `Version` with a lifecycle status (`in_progress`, `completed`, `partial`, `failed`) grouping every executed migration (plus per-migration `status` and `error` on failures) for auditing and compliance.
 
 ---

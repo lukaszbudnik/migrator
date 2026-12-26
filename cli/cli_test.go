@@ -32,6 +32,9 @@ type fakeService struct {
 	healthRes     migrator.HealthResponse
 	closed        int
 	lastOpts      migrator.ApplyOptions
+	lastUndoOpts  migrator.UndoOptions
+	undoRes       *migrator.CreateResults
+	undoErr       error
 	lastTenant    string
 	lastTenantPtr *string
 	lastPendingF  *migrator.PendingMigrationFilters
@@ -40,6 +43,10 @@ type fakeService struct {
 func (f *fakeService) Apply(_ context.Context, opts migrator.ApplyOptions) (*migrator.CreateResults, error) {
 	f.lastOpts = opts
 	return f.applyRes, f.applyErr
+}
+func (f *fakeService) Undo(_ context.Context, opts migrator.UndoOptions) (*migrator.CreateResults, error) {
+	f.lastUndoOpts = opts
+	return f.undoRes, f.undoErr
 }
 func (f *fakeService) CreateTenant(_ context.Context, tenant string, opts migrator.ApplyOptions) (*migrator.CreateResults, error) {
 	f.lastTenant = tenant
@@ -624,5 +631,67 @@ func TestCLIHardeningEdgeCasesAndTextOutput(t *testing.T) {
 		assert.Equal(t, ExitOK, code)
 		assert.Equal(t, "-dash-tenant", svc.lastTenant)
 		assert.Equal(t, "create-tenant--dash-tenant", svc.lastOpts.VersionName)
+	})
+}
+
+func TestUndoSubcommandFlagsAndErrors(t *testing.T) {
+	cfgPath := writeTestConfig(t)
+
+	t.Run("undo defaults to nil targetVersion", func(t *testing.T) {
+		svc := &fakeService{undoRes: &migrator.CreateResults{Summary: &migrator.Summary{VersionID: 5, Status: migrator.VersionStatusCompleted, MigrationsGrandTotal: 2}}}
+		var stdout, stderr bytes.Buffer
+		code := Run(context.Background(), []string{"undo", "--version-name", "rb-1", "-c", cfgPath, "--output", "json"}, &stdout, &stderr, Dependencies{
+			NewService: func(context.Context, *migrator.Config) (migrator.Service, error) { return svc, nil },
+		})
+		assert.Equal(t, ExitOK, code)
+		assert.Equal(t, "rb-1", svc.lastUndoOpts.VersionName)
+		assert.Nil(t, svc.lastUndoOpts.TargetVersion)
+		assert.False(t, svc.lastUndoOpts.ContinueOnError)
+		assert.False(t, svc.lastUndoOpts.DryRun)
+		assert.True(t, decodeJSON(t, &stdout).OK)
+	})
+
+	t.Run("undo target-version 0 and continue-on-error and dry-run", func(t *testing.T) {
+		svc := &fakeService{undoRes: &migrator.CreateResults{Summary: &migrator.Summary{Status: migrator.VersionStatusCompleted}}}
+		var stdout, stderr bytes.Buffer
+		code := Run(context.Background(), []string{"undo", "--version-name", "rb-all", "--target-version", "0", "--continue-on-error", "--dry-run", "-c", cfgPath, "--output", "json"}, &stdout, &stderr, Dependencies{
+			NewService: func(context.Context, *migrator.Config) (migrator.Service, error) { return svc, nil },
+		})
+		assert.Equal(t, ExitOK, code)
+		require.NotNil(t, svc.lastUndoOpts.TargetVersion)
+		assert.Equal(t, int32(0), *svc.lastUndoOpts.TargetVersion)
+		assert.True(t, svc.lastUndoOpts.ContinueOnError)
+		assert.True(t, svc.lastUndoOpts.DryRun)
+	})
+
+	t.Run("undo invalid target-version and missing version-name return exit 2", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"undo", "-c", cfgPath, "--output", "json"},
+			{"undo", "--version-name", "rb", "--target-version", "-1", "-c", cfgPath, "--output", "json"},
+			{"undo", "--version-name", "rb", "--target-version", "abc", "-c", cfgPath, "--output", "json"},
+		} {
+			var stdout, stderr bytes.Buffer
+			code := Run(context.Background(), args, &stdout, &stderr, Dependencies{})
+			assert.Equal(t, ExitUsageOrConfig, code, "args=%v stdout=%s", args, stdout.String())
+			assert.Equal(t, ErrorCodeUsageOrConfig, decodeJSON(t, &stdout).ErrorCode)
+		}
+	})
+
+	t.Run("undo maps ErrMissingUndoMigration and ErrNotFound", func(t *testing.T) {
+		for _, tc := range []struct {
+			err     error
+			errCode string
+		}{
+			{migrator.ErrMissingUndoMigration, ErrorCodeMissingUndo},
+			{migrator.ErrNotFound, ErrorCodeNotFound},
+		} {
+			svc := &fakeService{undoErr: tc.err}
+			var stdout, stderr bytes.Buffer
+			code := Run(context.Background(), []string{"undo", "--version-name", "rb", "-c", cfgPath, "--output", "json"}, &stdout, &stderr, Dependencies{
+				NewService: func(context.Context, *migrator.Config) (migrator.Service, error) { return svc, nil },
+			})
+			assert.Equal(t, ExitFailure, code)
+			assert.Equal(t, tc.errCode, decodeJSON(t, &stdout).ErrorCode)
+		}
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -16,7 +17,60 @@ import (
 // Loader interface abstracts all loading operations performed by migrator
 type Loader interface {
 	GetSourceMigrations(ctx context.Context) ([]types.Migration, error)
+	GetUndoMigrations(ctx context.Context) ([]types.Migration, error)
 	HealthCheck(ctx context.Context) error
+}
+
+// ForwardNameForUndo returns the paired forward filename when name follows the {base}.undo.{ext} convention.
+func ForwardNameForUndo(name string) (string, bool) {
+	ext := path.Ext(name)
+	if ext == "" {
+		return "", false
+	}
+	base := strings.TrimSuffix(name, ext)
+	if len(base) <= len(".undo") {
+		return "", false
+	}
+	if strings.HasSuffix(strings.ToLower(base), ".undo") {
+		return base[:len(base)-len(".undo")] + ext, true
+	}
+	return "", false
+}
+
+// IsUndoFile reports whether name matches the {base}.undo.{ext} sidecar naming convention.
+func IsUndoFile(name string) bool {
+	_, ok := ForwardNameForUndo(name)
+	return ok
+}
+
+// ForwardFileForUndo maps a full undo migration file path to its paired forward file path.
+func ForwardFileForUndo(file string) (string, bool) {
+	idx := strings.LastIndexAny(file, "/\\")
+	dir, name := "", file
+	if idx >= 0 {
+		dir = file[:idx+1]
+		name = file[idx+1:]
+	}
+	fwd, ok := ForwardNameForUndo(name)
+	if !ok {
+		return "", false
+	}
+	return dir + fwd, true
+}
+
+// UndoFileFor returns the expected {base}.undo.{ext} sidecar path for a forward migration file path.
+func UndoFileFor(forwardFile string) string {
+	idx := strings.LastIndexAny(forwardFile, "/\\")
+	dir, name := "", forwardFile
+	if idx >= 0 {
+		dir = forwardFile[:idx+1]
+		name = forwardFile[idx+1:]
+	}
+	ext := path.Ext(name)
+	if ext == "" {
+		return dir + name + ".undo"
+	}
+	return dir + strings.TrimSuffix(name, ext) + ".undo" + ext
 }
 
 // Factory is a factory method for creating Loader instance
@@ -74,6 +128,24 @@ func (bl *baseLoader) loadAllPhases(loadFn func(dirs []string, migrationType typ
 
 	migrationsMap = make(map[string][]types.Migration)
 	if err := loadFn(bl.config.TenantScripts, types.MigrationTypeTenantScript, migrationsMap); err != nil {
+		return nil, err
+	}
+	bl.sortMigrations(migrationsMap, &migrations)
+
+	return migrations, nil
+}
+
+func (bl *baseLoader) loadUndoPhases(loadFn func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error) ([]types.Migration, error) {
+	migrations := []types.Migration{}
+
+	migrationsMap := make(map[string][]types.Migration)
+	if err := loadFn(bl.config.SingleMigrations, types.MigrationTypeSingleMigration, migrationsMap); err != nil {
+		return nil, err
+	}
+	bl.sortMigrations(migrationsMap, &migrations)
+
+	migrationsMap = make(map[string][]types.Migration)
+	if err := loadFn(bl.config.TenantMigrations, types.MigrationTypeTenantMigration, migrationsMap); err != nil {
 		return nil, err
 	}
 	bl.sortMigrations(migrationsMap, &migrations)

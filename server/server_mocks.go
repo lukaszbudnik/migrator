@@ -40,6 +40,10 @@ func (m *mockedService) Apply(context.Context, migrator.ApplyOptions) (*types.Cr
 	return &types.CreateResults{Summary: &types.Summary{Status: types.VersionStatusCompleted}, Version: &types.Version{Status: types.VersionStatusCompleted}}, nil
 }
 
+func (m *mockedService) Undo(context.Context, migrator.UndoOptions) (*types.CreateResults, error) {
+	return &types.CreateResults{Summary: &types.Summary{Status: types.VersionStatusCompleted}, Version: &types.Version{Status: types.VersionStatusCompleted}}, nil
+}
+
 func (m *mockedService) SourceMigrations(context.Context, *migrator.SourceMigrationFilters) ([]types.Migration, error) {
 	if m.errorThreshold == m.counter {
 		return nil, fmt.Errorf("mocked service: threshold %v reached", m.errorThreshold)

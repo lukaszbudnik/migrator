@@ -210,6 +210,10 @@ Migrator supports four database engines and their compatible cloud/open-source f
 - `db.collection.createIndex({...}, {...})` — create an index
 - `db.collection.updateOne({filter}, {update})` — update a single document
 - `db.collection.updateMany({filter}, {update})` — update multiple documents
+- `db.collection.deleteOne({filter})` — delete a single document (undo)
+- `db.collection.deleteMany({filter})` — delete multiple documents (undo)
+- `db.collection.dropIndex('name' | {key: 1})` — drop an index by name or key spec (undo)
+- `db.collection.drop()` — drop a collection (undo)
 - `db.getSiblingDB('dbname').collection.operation(...)` — target a different database
 - `new Date()` — automatically evaluated to the current timestamp
 

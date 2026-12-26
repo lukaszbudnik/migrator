@@ -23,6 +23,10 @@ func (l *mutableLoader) GetSourceMigrations(context.Context) ([]types.Migration,
 	return l.migrations, nil
 }
 
+func (l *mutableLoader) GetUndoMigrations(context.Context) ([]types.Migration, error) {
+	return nil, nil
+}
+
 func (l *mutableLoader) HealthCheck(context.Context) error {
 	return nil
 }
