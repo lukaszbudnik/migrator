@@ -43,6 +43,7 @@ type Coordinator interface {
 	GetStatus(ctx context.Context, tenantFilter *string) (types.StatusOverview, error)
 	VerifySourceMigrationsCheckSums(ctx context.Context) (bool, []types.Migration, error)
 	CreateVersion(ctx context.Context, versionName string, action types.Action, dryRun bool) (*types.CreateResults, error)
+	CreateVersionWithOptions(ctx context.Context, versionName string, action types.Action, dryRun bool, opts VersionOptions) (*types.CreateResults, error)
 	CreateTenant(ctx context.Context, versionName string, action types.Action, dryRun bool, tenant string) (*types.CreateResults, error)
 	HealthCheck(ctx context.Context) types.HealthResponse
 	Dispose()
@@ -483,11 +484,21 @@ func (c *coordinator) VerifySourceMigrationsCheckSums(ctx context.Context) (bool
 }
 
 func (c *coordinator) CreateVersion(ctx context.Context, versionName string, action types.Action, dryRun bool) (*types.CreateResults, error) {
+	return c.CreateVersionWithOptions(ctx, versionName, action, dryRun, VersionOptions{})
+}
+
+func (c *coordinator) CreateVersionWithOptions(ctx context.Context, versionName string, action types.Action, dryRun bool, opts VersionOptions) (*types.CreateResults, error) {
 	ctx = normalizeCtx(ctx)
-	if action != types.ActionApply && action != types.ActionSync && action != types.ActionRepair {
+	if action != types.ActionApply && action != types.ActionSync && action != types.ActionRepair && action != types.ActionUndo {
 		return nil, fmt.Errorf("%w: unknown action %d", types.ErrInvalidAction, int(action))
 	}
-	summary, version, plannedNonScript, err := c.createVersionLocked(ctx, versionName, action, dryRun)
+	if action != types.ActionUndo && (opts.TargetVersion != nil || opts.ContinueOnError) {
+		return nil, fmt.Errorf("%w: targetVersion and continueOnError are only supported for action Undo", types.ErrInvalidAction)
+	}
+	if opts.TargetVersion != nil && *opts.TargetVersion < 0 {
+		return nil, fmt.Errorf("%w: targetVersion must be >= 0, got %d", types.ErrInvalidAction, *opts.TargetVersion)
+	}
+	summary, version, plannedNonScript, err := c.createVersionLocked(ctx, versionName, action, dryRun, opts)
 	if err != nil {
 		if summary != nil {
 			return &types.CreateResults{Summary: summary, Version: version}, err
@@ -498,13 +509,24 @@ func (c *coordinator) CreateVersion(ctx context.Context, versionName string, act
 		return nil, nil
 	}
 
-	c.recordVersionMetrics(summary)
-	if !dryRun && action != types.ActionRepair {
-		remainingPending := plannedNonScript - summary.MigrationsGrandTotal
-		if remainingPending < 0 {
-			remainingPending = 0
+	if action == types.ActionUndo {
+		if c.metrics != nil {
+			c.metrics.IncrementGaugeValue("versions_created", []string{})
+			if !dryRun {
+				if st, stErr := c.GetStatus(ctx, nil); stErr == nil {
+					c.updateStatusMetrics(st)
+				}
+			}
 		}
-		c.setStatusGauges(remainingPending, summary.FailedTenants, summary.FailedTenants)
+	} else {
+		c.recordVersionMetrics(summary)
+		if !dryRun && action != types.ActionRepair {
+			remainingPending := plannedNonScript - summary.MigrationsGrandTotal
+			if remainingPending < 0 {
+				remainingPending = 0
+			}
+			c.setStatusGauges(remainingPending, summary.FailedTenants, summary.FailedTenants)
+		}
 	}
 
 	c.sendNotification(ctx, summary)
@@ -522,7 +544,7 @@ func countNonScriptPlanned(plan []types.PlannedMigration) int32 {
 	return total
 }
 
-func (c *coordinator) createVersionLocked(ctx context.Context, versionName string, action types.Action, dryRun bool) (*types.Summary, *types.Version, int32, error) {
+func (c *coordinator) createVersionLocked(ctx context.Context, versionName string, action types.Action, dryRun bool, opts VersionOptions) (*types.Summary, *types.Version, int32, error) {
 	if err := c.connector.AcquireLock(ctx); err != nil {
 		return nil, nil, 0, fmt.Errorf("could not acquire lock: %w", err)
 	}
@@ -531,6 +553,28 @@ func (c *coordinator) createVersionLocked(ctx context.Context, versionName strin
 			common.LogError(ctx, "Failed to release lock: %v", err.Error())
 		}
 	}()
+
+	if action == types.ActionUndo {
+		undoMigrations, err := c.loader.GetUndoMigrations(ctx)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		versions, err := c.GetVersions(ctx)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		undoPlan, err := computeUndoPlan(versions, undoMigrations, opts)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		tenants, err := c.GetTenants(ctx)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		common.LogInfo(ctx, "Found migrations to undo: %d", len(undoPlan))
+		summary, version, err := c.connector.ExecutePlan(ctx, versionName, types.ActionUndo, undoPlan, int32(len(tenants)), dryRun, db.PlanOptions{ContinueOnError: opts.ContinueOnError})
+		return summary, version, 0, err
+	}
 
 	sourceMigrations, err := c.GetSourceMigrations(ctx, nil)
 	if err != nil {
@@ -599,6 +643,9 @@ func (c *coordinator) CreateTenant(ctx context.Context, versionName string, acti
 func (c *coordinator) createTenantLocked(ctx context.Context, versionName string, action types.Action, dryRun bool, tenant string) (*types.Summary, *types.Version, error) {
 	if action == types.ActionRepair {
 		return nil, nil, fmt.Errorf("%w: action Repair is not supported for createTenant; use createVersion with action Repair instead", types.ErrInvalidAction)
+	}
+	if action == types.ActionUndo {
+		return nil, nil, fmt.Errorf("%w: action Undo is not supported for createTenant; use createVersion with action Undo instead", types.ErrInvalidAction)
 	}
 	if action != types.ActionApply && action != types.ActionSync {
 		return nil, nil, fmt.Errorf("%w: unknown action %d", types.ErrInvalidAction, int(action))

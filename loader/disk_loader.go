@@ -15,7 +15,7 @@ type diskLoader struct {
 	baseLoader
 }
 
-// GetSourceMigrations returns all migrations from disk
+// GetSourceMigrations returns all forward migrations and scripts from disk (excluding *.undo.* files).
 func (dl *diskLoader) GetSourceMigrations(ctx context.Context) ([]types.Migration, error) {
 	ctx = normalizeCtx(ctx)
 	if err := ctx.Err(); err != nil {
@@ -28,7 +28,24 @@ func (dl *diskLoader) GetSourceMigrations(ctx context.Context) ([]types.Migratio
 	}
 
 	return dl.loadAllPhases(func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
-		return dl.readFromDirs(ctx, target, dl.getDirs(absBaseDir, dirs), migrationType)
+		return dl.readFromDirs(ctx, target, dl.getDirs(absBaseDir, dirs), migrationType, false)
+	})
+}
+
+// GetUndoMigrations returns all {name}.undo.{ext} files from singleMigrations and tenantMigrations directories.
+func (dl *diskLoader) GetUndoMigrations(ctx context.Context) ([]types.Migration, error) {
+	ctx = normalizeCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	absBaseDir, err := filepath.Abs(dl.config.BaseLocation)
+	if err != nil {
+		return nil, fmt.Errorf("could not convert baseLocation to absolute path: %w", err)
+	}
+
+	return dl.loadUndoPhases(func(dirs []string, migrationType types.MigrationType, target map[string][]types.Migration) error {
+		return dl.readFromDirs(ctx, target, dl.getDirs(absBaseDir, dirs), migrationType, true)
 	})
 }
 
@@ -53,7 +70,7 @@ func (dl *diskLoader) getDirs(baseDir string, migrationsDirs []string) []string 
 	return filteredDirs
 }
 
-func (dl *diskLoader) readFromDirs(ctx context.Context, migrations map[string][]types.Migration, sourceDirs []string, migrationType types.MigrationType) error {
+func (dl *diskLoader) readFromDirs(ctx context.Context, migrations map[string][]types.Migration, sourceDirs []string, migrationType types.MigrationType, wantUndo bool) error {
 	for _, sourceDir := range sourceDirs {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -67,6 +84,9 @@ func (dl *diskLoader) readFromDirs(ctx context.Context, migrations map[string][]
 				return err
 			}
 			if !file.IsDir() {
+				if IsUndoFile(file.Name()) != wantUndo {
+					continue
+				}
 				fullPath := filepath.Join(sourceDir, file.Name())
 				contents, err := os.ReadFile(fullPath)
 				if err != nil {

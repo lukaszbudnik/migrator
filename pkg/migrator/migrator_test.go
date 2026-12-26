@@ -36,6 +36,7 @@ type memConnector struct {
 	lastAction   types.Action
 	lastDryRun   bool
 	lastPlan     []types.PlannedMigration
+	lastPlanOpts db.PlanOptions
 	createCalled int
 	lastCtxVal   any
 	onApply      func(context.Context)
@@ -98,10 +99,40 @@ func (c *memConnector) GetDBMigrationByID(ctx context.Context, id int32) (*types
 func (c *memConnector) GetAppliedMigrations(ctx context.Context) ([]types.DBMigration, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return append([]types.DBMigration(nil), c.applied...), nil
+	type key struct{ file, schema string }
+	lastUndoneID := make(map[key]int32)
+	for _, m := range c.applied {
+		if m.MigrationType == types.MigrationTypeSingleScript || m.MigrationType == types.MigrationTypeTenantScript {
+			continue
+		}
+		if m.Status == migrator.MigrationStatusUndone {
+			k := key{file: m.File, schema: m.Schema}
+			if m.ID > lastUndoneID[k] {
+				lastUndoneID[k] = m.ID
+			}
+		}
+	}
+	var out []types.DBMigration
+	for _, m := range c.applied {
+		if m.MigrationType == types.MigrationTypeSingleScript || m.MigrationType == types.MigrationTypeTenantScript {
+			out = append(out, m)
+			continue
+		}
+		k := key{file: m.File, schema: m.Schema}
+		if m.Status == migrator.MigrationStatusApplied && m.ID > lastUndoneID[k] {
+			out = append(out, m)
+		}
+	}
+	return out, nil
 }
 func (c *memConnector) CreateVersion(context.Context, string, types.Action, []types.Migration, bool) (*types.Summary, *types.Version, error) {
 	return &types.Summary{}, &types.Version{}, nil
+}
+func (c *memConnector) ExecutePlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool, opts db.PlanOptions) (*types.Summary, *types.Version, error) {
+	c.mu.Lock()
+	c.lastPlanOpts = opts
+	c.mu.Unlock()
+	return c.CreateVersionWithPlan(ctx, versionName, action, plan, totalTenants, dryRun)
 }
 func (c *memConnector) CreateVersionWithPlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool) (*types.Summary, *types.Version, error) {
 	c.mu.Lock()
@@ -126,12 +157,16 @@ func (c *memConnector) CreateVersionWithPlan(ctx context.Context, versionName st
 	for _, pm := range plan {
 		for _, schema := range pm.Schemas {
 			c.nextMigID++
+			status := migrator.MigrationStatusApplied
+			if action == migrator.ActionUndo {
+				status = migrator.MigrationStatusUndone
+			}
 			dbm := migrator.DBMigration{
 				Migration: pm.Migration,
 				ID:        c.nextMigID,
 				VersionID: ver.ID,
 				Schema:    schema,
-				Status:    migrator.MigrationStatusApplied,
+				Status:    status,
 			}
 			ver.DBMigrations = append(ver.DBMigrations, dbm)
 			if !dryRun {
@@ -560,6 +595,8 @@ func TestMigratorServiceLifecycleAndErrors(t *testing.T) {
 
 	_, err = m.Apply(ctx, migrator.ApplyOptions{VersionName: "after-close"})
 	assert.ErrorIs(t, err, migrator.ErrClosed)
+	_, err = m.Undo(ctx, migrator.UndoOptions{VersionName: "after-close"})
+	assert.ErrorIs(t, err, migrator.ErrClosed)
 	_, err = m.CreateTenant(ctx, "late", migrator.ApplyOptions{VersionName: "late"})
 	assert.ErrorIs(t, err, migrator.ErrClosed)
 	_, err = m.Status(ctx, nil)
@@ -593,6 +630,9 @@ type staticTestLoader struct{ migrations []migrator.Migration }
 
 func (l *staticTestLoader) GetSourceMigrations(context.Context) ([]migrator.Migration, error) {
 	return l.migrations, nil
+}
+func (l *staticTestLoader) GetUndoMigrations(context.Context) ([]migrator.Migration, error) {
+	return nil, nil
 }
 func (l *staticTestLoader) HealthCheck(context.Context) error { return nil }
 
@@ -747,4 +787,52 @@ func TestPkgMigratorDependencyGraphExcludesGin(t *testing.T) {
 	deps := string(out)
 	assert.False(t, strings.Contains(deps, "github.com/gin-gonic/gin"), "pkg/migrator must not transitively depend on gin")
 	assert.False(t, strings.Contains(deps, "github.com/Depado/ginprom"), "pkg/migrator must not transitively depend on ginprom")
+}
+
+func TestMigratorUndoLifecycle(t *testing.T) {
+	ctx := context.Background()
+	fsys := fstest.MapFS{
+		"ref/001.sql": {Data: []byte("create table ref.t (id int);")},
+	}
+	conn := &memConnector{}
+	m, err := migrator.New(ctx, &migrator.Config{
+		Driver:           "postgres",
+		DataSource:       "postgres://unused",
+		SingleMigrations: []string{"ref"},
+	},
+		migrator.WithFS(fsys),
+		migrator.WithConnectorFactoryForTest(func(context.Context, *config.Config) (db.Connector, error) {
+			return conn, nil
+		}),
+	)
+	require.NoError(t, err)
+	defer func() { _ = m.Close() }()
+
+	_, err = m.Apply(ctx, migrator.ApplyOptions{VersionName: "v1"})
+	require.NoError(t, err)
+
+	// Missing .undo.sql returns ErrMissingUndoMigration
+	_, err = m.Undo(ctx, migrator.UndoOptions{VersionName: "undo-missing"})
+	assert.ErrorIs(t, err, migrator.ErrMissingUndoMigration)
+
+	// Add .undo.sql and verify Undo delegates ActionUndo + ContinueOnError and makes migration pending again
+	fsys["ref/001.undo.sql"] = &fstest.MapFile{Data: []byte("drop table if exists ref.t;")}
+	res, err := m.Undo(ctx, migrator.UndoOptions{VersionName: "undo-v1", ContinueOnError: true})
+	require.NoError(t, err)
+	require.NotNil(t, res.Version)
+	assert.Equal(t, migrator.ActionUndo, conn.lastAction)
+	assert.True(t, conn.lastPlanOpts.ContinueOnError)
+	require.Len(t, res.Version.DBMigrations, 1)
+	assert.Equal(t, migrator.MigrationStatusUndone, res.Version.DBMigrations[0].Status)
+
+	pending, err := m.Pending(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	assert.Equal(t, "ref/001.sql", pending[0].File)
+
+	// Canceled context returns context.Canceled
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = m.Undo(canceled, migrator.UndoOptions{VersionName: "undo-canceled"})
+	assert.ErrorIs(t, err, context.Canceled)
 }

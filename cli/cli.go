@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,6 +63,7 @@ var knownSubcommands = map[string]bool{
 	"apply":         true,
 	"sync":          true,
 	"repair":        true,
+	"undo":          true,
 	"create-tenant": true,
 	"status":        true,
 	"pending":       true,
@@ -184,6 +186,7 @@ Usage:
   migrator apply --version-name <name> [--dry-run]  Apply pending migrations and scripts
   migrator sync --version-name <name> [--dry-run]   Mark migrations applied without executing
   migrator repair --version-name <name> [--dry-run] Update stored checksums for modified files
+  migrator undo --version-name <name> [flags]       Revert latest version (or inclusively down through --target-version)
   migrator create-tenant <name> [flags]             Create tenant schema and apply tenant migrations
   migrator status [--tenant <name>] [--strict]      Show fleet-wide and per-tenant status
   migrator pending [flags]                          List pending migrations (read-only)
@@ -338,6 +341,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 		return r.runServe()
 	case "apply", "sync", "repair":
 		return r.runApplyLike(subcmd, rest)
+	case "undo":
+		return r.runUndo(rest)
 	case "create-tenant":
 		return r.runCreateTenant(rest)
 	case "status":
@@ -479,6 +484,44 @@ func (r *runner) runApplyLike(subcmd string, rest []string) int {
 			DryRun:      dryRun,
 		})
 		return r.finishMutation(subcmd, versionName, dryRun, results, runErr)
+	})
+}
+
+func (r *runner) runUndo(rest []string) int {
+	fs, errBuf := newFlagSet("undo")
+	var versionName, targetVersionRaw string
+	var dryRun, continueOnError bool
+	fs.StringVar(&versionName, "version-name", os.Getenv("MIGRATOR_VERSION_NAME"), "version name for audit trail")
+	fs.StringVar(&targetVersionRaw, "target-version", "", "optional inclusive target version ID to undo down through (0 undoes all)")
+	fs.BoolVar(&continueOnError, "continue-on-error", false, "execute undo statements individually and continue past errors (recovery mode)")
+	fs.BoolVar(&dryRun, "dry-run", false, "preview undo plan without executing SQL/JS")
+	if err := parseFlagSetFlexible(fs, rest); err != nil {
+		return r.emitError("undo", ExitUsageOrConfig, ErrorCodeUsageOrConfig, strings.TrimSpace(errBuf.String()))
+	}
+	if fs.NArg() > 0 {
+		return r.emitError("undo", ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
+	}
+	versionName = strings.TrimSpace(versionName)
+	if versionName == "" {
+		return r.emitError("undo", ExitUsageOrConfig, ErrorCodeUsageOrConfig, "--version-name is required (or set MIGRATOR_VERSION_NAME)")
+	}
+	var targetVersion *int32
+	if strings.TrimSpace(targetVersionRaw) != "" {
+		parsed, err := strconv.ParseInt(strings.TrimSpace(targetVersionRaw), 10, 32)
+		if err != nil || parsed < 0 {
+			return r.emitError("undo", ExitUsageOrConfig, ErrorCodeUsageOrConfig, fmt.Sprintf("invalid --target-version %q: must be a non-negative integer", targetVersionRaw))
+		}
+		tv := int32(parsed)
+		targetVersion = &tv
+	}
+	return r.withService("undo", func(ctx context.Context, svc migrator.Service) int {
+		results, runErr := svc.Undo(ctx, migrator.UndoOptions{
+			VersionName:     versionName,
+			TargetVersion:   targetVersion,
+			ContinueOnError: continueOnError,
+			DryRun:          dryRun,
+		})
+		return r.finishMutation("undo", versionName, dryRun, results, runErr)
 	})
 }
 

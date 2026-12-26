@@ -25,6 +25,8 @@ const (
 	ErrorCodeMigrationFailed  = "migration_failed"
 	ErrorCodeStatusNotReady   = "status_not_ready"
 	ErrorCodeHealthDown       = "health_down"
+	ErrorCodeMissingUndo      = "missing_undo"
+	ErrorCodeNotFound         = "not_found"
 )
 
 func classifyError(err error, signalErr func() error) (int, string) {
@@ -45,6 +47,10 @@ func classifyError(err error, signalErr func() error) (int, string) {
 	case errors.Is(err, migrator.ErrLockTimeout),
 		errors.Is(err, migrator.ErrLockAlreadyHeld):
 		return ExitLockError, ErrorCodeLockConflict
+	case errors.Is(err, migrator.ErrMissingUndoMigration):
+		return ExitFailure, ErrorCodeMissingUndo
+	case errors.Is(err, migrator.ErrNotFound):
+		return ExitFailure, ErrorCodeNotFound
 	default:
 		return ExitFailure, ErrorCodeMigrationFailed
 	}

@@ -76,7 +76,7 @@ Most migration tools manage one schema. With schema-per-tenant SaaS, you end up 
 | Embeddable Go library | ✅ `pkg/migrator` | n/a | n/a | ✅ | ✅ |
 | Runtime | Go (~30 MB) | JVM | JVM | Go | Go |
 | Databases | Postgres, MySQL, MSSQL, MongoDB | SQL | SQL | SQL | SQL |
-| Undo / down migrations | ❌ forward only | 💲 paid | ✅ | ✅ | ✅ |
+| Undo / down migrations | ✅ optional `*.undo.*` ([docs](docs/undo.md)) | 💲 paid | ✅ | ✅ | ✅ |
 | License | Apache 2.0 | Apache 2.0 (OSS) | FSL / Apache 2.0 ≤ 4.x | Apache 2.0 + paid | MIT |
 
 ## ⚡ 60-Second Quick Start
@@ -230,6 +230,7 @@ See **[docs/go-library.md](docs/go-library.md)** for the full Go API and **[exam
 | --- | --- |
 | [Configuration, Storage & Databases](docs/configuration.md) | Full `migrator.yaml` options, `${ENV}` vars, webhooks, Disk/S3/Azure Blob loaders, 4 DB guides, Docker Cosign/SBOM checks |
 | [Multi-Tenant Operations](docs/operations.md) | Folder layout, `{schema}`, locks, custom tenants, `Sync`, checksum `Repair`, lagging-tenant DBA steps, transaction modes & workers |
+| [Undo / Down Migrations](docs/undo.md) | Optional `{name}.undo.{ext}` pairs, inclusive `--target-version`, fail-fast vs. `--continue-on-error` recovery, 4-DB best practices |
 | [CLI Reference (One-Shot Mode)](docs/cli.md) | Subcommands, flags, env vars, exit codes, JSON & `/dev/termination-log` output |
 | [HTTP & GraphQL Server API](docs/server-api.md) | Server startup, endpoints, `curl` examples, full GraphQL v2 schema, `/health` checks, 4-DB `docker compose` playground |
 | [Prometheus Metrics](docs/metrics.md) | `/metrics` counters, tenant drift/failure gauges, and runtime stats |

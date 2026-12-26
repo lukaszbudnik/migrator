@@ -32,6 +32,10 @@ func (m *mockedDiskLoader) GetSourceMigrations(context.Context) ([]types.Migrati
 	return []types.Migration{m1, m2, m3, m4, m5}, nil
 }
 
+func (m *mockedDiskLoader) GetUndoMigrations(context.Context) ([]types.Migration, error) {
+	return []types.Migration{}, nil
+}
+
 func (m *mockedDiskLoader) HealthCheck(context.Context) error {
 	return nil
 }
@@ -81,6 +85,10 @@ func (m *mockedBrokenCheckSumDiskLoader) GetSourceMigrations(context.Context) ([
 	return []types.Migration{m1}, nil
 }
 
+func (m *mockedBrokenCheckSumDiskLoader) GetUndoMigrations(context.Context) ([]types.Migration, error) {
+	return []types.Migration{}, nil
+}
+
 func (m *mockedBrokenCheckSumDiskLoader) HealthCheck(context.Context) error {
 	return nil
 }
@@ -96,6 +104,10 @@ func (m *mockedDifferentScriptCheckSumMockedDiskLoader) GetSourceMigrations(cont
 	m1 := types.Migration{Name: "201602220000.sql", SourceDir: "source", File: "source/201602220000.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "select abc"}
 	m2 := types.Migration{Name: "recreate-indexes.sql", SourceDir: "tenants-scripts", File: "tenants-scripts/recreate-indexes.sql", MigrationType: types.MigrationTypeTenantScript, Contents: "select abc", CheckSum: "sha256-1"}
 	return []types.Migration{m1, m2}, nil
+}
+
+func (m *mockedDifferentScriptCheckSumMockedDiskLoader) GetUndoMigrations(context.Context) ([]types.Migration, error) {
+	return []types.Migration{}, nil
 }
 
 func (m *mockedDifferentScriptCheckSumMockedDiskLoader) HealthCheck(context.Context) error {
@@ -130,6 +142,10 @@ func (m *mockedConnector) CreateVersion(context.Context, string, types.Action, [
 
 func (m *mockedConnector) CreateVersionWithPlan(context.Context, string, types.Action, []types.PlannedMigration, int32, bool) (*types.Summary, *types.Version, error) {
 	return &types.Summary{}, &types.Version{}, nil
+}
+
+func (m *mockedConnector) ExecutePlan(ctx context.Context, versionName string, action types.Action, plan []types.PlannedMigration, totalTenants int32, dryRun bool, _ db.PlanOptions) (*types.Summary, *types.Version, error) {
+	return m.CreateVersionWithPlan(ctx, versionName, action, plan, totalTenants, dryRun)
 }
 
 func (m *mockedConnector) GetTenants(context.Context) ([]types.Tenant, error) {

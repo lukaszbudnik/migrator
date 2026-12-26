@@ -232,7 +232,25 @@ func (m *Migrator) Apply(ctx context.Context, opts ApplyOptions) (*CreateResults
 	}
 	defer release()
 
-	return m.coord.CreateVersion(ctx, opts.VersionName, opts.Action, opts.DryRun)
+	return m.coord.CreateVersionWithOptions(ctx, opts.VersionName, opts.Action, opts.DryRun, coordinator.VersionOptions{
+		TargetVersion:   opts.TargetVersion,
+		ContinueOnError: opts.ContinueOnError,
+	})
+}
+
+// Undo reverts the latest active forward version (or active versions down through TargetVersion inclusive;
+// TargetVersion 0 reverts all active versions) using paired {name}.undo.{ext} files.
+func (m *Migrator) Undo(ctx context.Context, opts UndoOptions) (*CreateResults, error) {
+	ctx, release, err := m.beginWrite(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	return m.coord.CreateVersionWithOptions(ctx, opts.VersionName, ActionUndo, opts.DryRun, coordinator.VersionOptions{
+		TargetVersion:   opts.TargetVersion,
+		ContinueOnError: opts.ContinueOnError,
+	})
 }
 
 // CreateTenant provisions a new tenant schema/database, registers it, and applies tenant migrations and scripts.

@@ -42,6 +42,12 @@ func (m *mockedService) Apply(ctx context.Context, opts migrator.ApplyOptions) (
 	return &types.CreateResults{Summary: &types.Summary{Status: types.VersionStatusCompleted}, Version: version}, nil
 }
 
+func (m *mockedService) Undo(ctx context.Context, _ migrator.UndoOptions) (*types.CreateResults, error) {
+	m.lastAction = types.ActionUndo
+	version, _ := m.VersionByID(ctx, 0)
+	return &types.CreateResults{Summary: &types.Summary{Status: types.VersionStatusCompleted}, Version: version}, nil
+}
+
 func (m *mockedService) SourceMigrations(_ context.Context, filters *migrator.SourceMigrationFilters) ([]types.Migration, error) {
 	if filters == nil {
 		m1 := types.Migration{Name: "201602220000.sql", SourceDir: "source", File: "source/201602220000.sql", MigrationType: types.MigrationTypeSingleMigration, Contents: "select abc"}

@@ -911,3 +911,28 @@ func TestStatusQueryAndVersionStatuses(t *testing.T) {
 	assert.Len(t, versions, 3)
 	assert.Equal(t, "completed", versions[0].(map[string]interface{})["status"])
 }
+
+func TestCreateVersionUndoActionAndInputs(t *testing.T) {
+	ctx := context.Background()
+	mc := &mockedService{}
+	schema := graphql.MustParseSchema(SchemaDefinition, &RootResolver{Service: mc}, graphql.UseFieldResolvers())
+
+	mutation := `mutation UndoVersion($input: VersionInput!) {
+	  createVersion(input: $input) {
+	    version { id name status }
+	    summary { status }
+	  }
+	}`
+	vars := map[string]interface{}{
+		"input": map[string]interface{}{
+			"versionName":     "undo-to-10",
+			"action":          "Undo",
+			"targetVersion":   10,
+			"continueOnError": true,
+			"dryRun":          true,
+		},
+	}
+	resp := schema.Exec(ctx, mutation, "UndoVersion", vars)
+	assert.Empty(t, resp.Errors)
+	assert.Equal(t, types.ActionUndo, mc.lastAction)
+}
