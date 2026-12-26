@@ -8,6 +8,7 @@ Complete reference for configuring `migrator.yaml`, choosing a migration storage
 - [Source migrations (Storage backends)](#source-migrations-storage-backends)
   - [Local disk](#local-disk)
   - [AWS S3](#aws-s3)
+  - [Google Cloud Storage (GCS)](#google-cloud-storage-gcs)
   - [Azure Blob Storage](#azure-blob-storage)
 - [Supported databases](#supported-databases)
   - [PostgreSQL 9.6+](#postgresql-96)
@@ -23,7 +24,7 @@ Complete reference for configuring `migrator.yaml`, choosing a migration storage
 Below is an annotated `migrator.yaml` showing every supported property, default, and sample value:
 
 ```yaml
-# Required: location where migration directories live (local path, s3://..., or Azure Blob URL)
+# Required: location where migration directories live (local path, s3://..., gs://..., or Azure Blob URL)
 baseLocation: test/migrations
 
 # Required: database driver (postgres | mysql | sqlserver | mongodb)
@@ -160,6 +161,21 @@ baseLocation: s3://your-bucket-migrator/appcodename/prod/artefacts
 ```
 
 Authentication uses the official AWS SDK for Go v2 and its [Auth scheme resolution workflow](https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/configure-auth.html#auth-scheme-resolution-workflow).
+
+### Google Cloud Storage (GCS)
+
+Any `baseLocation` starting with `gs://` uses the Google Cloud Storage loader (bucket name with optional object prefix):
+
+```yaml
+# GCS bucket
+baseLocation: gs://your-bucket-migrator
+# GCS bucket with prefix
+baseLocation: gs://your-bucket-migrator/appcodename/prod/artefacts
+```
+
+Authentication uses the official `cloud.google.com/go/storage` SDK with [Google Application Default Credentials (ADC)](https://cloud.google.com/docs/authentication/application-default-credentials) — supporting GKE Workload Identity, Cloud Run / GCE metadata server, and `GOOGLE_APPLICATION_CREDENTIALS` service account keys. Least-privilege IAM `roles/storage.objectViewer` is sufficient because `HealthCheck()` verifies access via prefix listing instead of bucket metadata lookup.
+
+For local testing against the Firebase Storage Emulator or fake-gcs-server, set `STORAGE_EMULATOR_HOST` (both `host:port` and `http://host:port` are supported).
 
 ### Azure Blob Storage
 

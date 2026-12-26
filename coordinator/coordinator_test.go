@@ -394,6 +394,26 @@ func TestHealthCheckLoaderKO(t *testing.T) {
 	assert.Equal(t, types.HealthStatusDown, healthResponse.Checks[1].Status)
 }
 
+type closerMockLoader struct {
+	mockedDiskLoader
+	closed int
+}
+
+func (c *closerMockLoader) Close() error {
+	c.closed++
+	return nil
+}
+
+func TestDisposeClosesLoaderWhenCloser(t *testing.T) {
+	cl := &closerMockLoader{}
+	coord, err := New(context.TODO(), nil, newNoopMetrics(), newMockedConnector, func(context.Context, *config.Config) loader.Loader {
+		return cl
+	}, newErrorMockedNotifier)
+	assert.Nil(t, err)
+	coord.Dispose()
+	assert.Equal(t, 1, cl.closed)
+}
+
 type lockTrackingConnector struct {
 	mockedConnector
 	mu                  sync.Mutex

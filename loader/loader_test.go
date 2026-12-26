@@ -31,3 +31,11 @@ func TestNewS3Loader(t *testing.T) {
 	loader := New(context.TODO(), config)
 	assert.IsType(t, &s3Loader{}, loader)
 }
+
+func TestNewGCSLoader(t *testing.T) {
+	config := &config.Config{
+		BaseLocation: "gs://lukaszbudniktest-bucket",
+	}
+	loader := New(context.TODO(), config)
+	assert.IsType(t, &gcsLoader{}, loader)
+}

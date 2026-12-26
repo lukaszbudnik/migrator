@@ -3,6 +3,7 @@ package coordinator
 import (
 	"context"
 	"fmt"
+	"io"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -718,6 +719,9 @@ func (c *coordinator) HealthCheck(ctx context.Context) types.HealthResponse {
 }
 
 func (c *coordinator) Dispose() {
+	if closer, ok := c.loader.(io.Closer); ok {
+		_ = closer.Close()
+	}
 	c.connector.Dispose()
 }
 
