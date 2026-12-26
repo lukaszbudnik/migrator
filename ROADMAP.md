@@ -189,7 +189,7 @@ These two are tightly connected and should be designed together.
 
 ---
 
-## Phase 4 — Multi-cloud & multi-arch distribution
+## Phase 4 — Multi-cloud, multi-arch & GitOps distribution
 
 ### 4.1 Google Cloud Storage (GCS) loader ⬜
 
@@ -242,22 +242,108 @@ These two are tightly connected and should be designed together.
 - [x] `go list -deps ./pkg/migrator` no longer includes `github.com/gin-gonic/gin` or `github.com/Depado/ginprom`, while `metrics.Metrics` remains 100% backward compatible.
 - [x] `AGENTS.md` and `.github/pull_request_template.md` document the `ai-generated` GitHub label requirement, and all unit, `-race`, 4-DB integration, HTTP integration, and multi-arch Docker checks pass.
 
+### 4.4 GitOps integrations (Helm chart, GitHub Action, Kubernetes Operator) ⬜
+
+*(Promoted from backlog `B10`.)*
+
+**Problem:** Operators using Helm, GitHub Actions, or Kubernetes Operators currently copy example manifests from `tutorials/kubernetes-job/` instead of installing maintained, versioned GitOps artifacts.
+
+**Proposal:**
+- Publish an official Helm chart for running `migrator` as a `pre-install`/`pre-upgrade` Job or long-lived GraphQL service.
+- Publish a reusable GitHub Action wrapping the one-shot CLI (`validate`, `apply`, `undo`, `status --strict`).
+- Explore a Kubernetes Operator/CRD reconciling migrations and tenant onboarding declaratively from pod termination summaries and exit codes.
+
+**Acceptance criteria:**
+- [ ] Reusable GitHub Action and Helm chart are published and documented with pinned release tags.
+- [ ] Operator/CRD design covers migration reconciliation, lock conflict retries, checksum mismatch surfacing, and drift status.
+
 ---
 
-## Phase 5 — Backlog (to be prioritised)
+## Phase 5 — Rollback & migration authoring
+
+### 5.1 Undo / down migrations ⬜
+
+*(Promoted from backlog `B3`.)*
+
+**Problem:** `migrator` is forward-only; operators rolling back a bad deployment across hundreds of tenant schemas or cleaning up half-applied non-transactional failures on MySQL/MongoDB must craft and run manual cleanup scripts.
+
+**Proposal:**
+- Backward-compatible sidecar naming convention: `{name}.{ext}` (forward) paired with optional `{name}.undo.{ext}` (e.g., `.undo.sql`, `.undo.js`) in the same `singleMigrations` / `tenantMigrations` directory. Forward loaders (`disk`, `fs.FS`, `S3`, `Azure Blob`) ignore `*.undo.*` files during forward operations.
+- Whole-version undo granularity: by default (`targetVersion` omitted), `undo` reverts only the single most recent active forward version; `--target-version <id>` reverts active versions down through `<id>` **inclusive** (e.g., with `10 → 11 → 12`, `--target-version 10` reverts `12`, `11`, and `10` inclusive; `--target-version 0` reverts all active versions). Repeatable scripts (`singleScripts`, `tenantScripts`) are skipped.
+- Reverse dependency execution order per undone version: `tenantMigrations` execute in reverse order first, followed by `singleMigrations` in reverse order, preserving cross-schema foreign-key safety.
+- Pre-flight validation: before any DB write, verify every migration in the computed undo plan has a matching `{name}.undo.{ext}` file; fail upfront with `ErrMissingUndoMigration` listing all missing undo files if any is absent.
+- Hybrid failure & partial-migration semantics:
+  - **Default (fail-fast):** reverts `applied` `(file, schema)` records honoring `transactionMode` (`version`, `tenant`, `migration`) and `onTenantFailure` (`stop`, `continue`).
+  - **Recovery mode (`--continue-on-error` / `continueOnError: true`):** splits each undo file into individual statements and executes them one-by-one (continuing past statement errors and logging/recording warnings), and also includes unresolved `failed` `(file, schema)` records in the selected version(s) to clean up half-applied MySQL/MongoDB migrations.
+- Immutable audit trail: records a new `Version` whose `DBMigration` rows use `status = 'undone'` (`MigrationStatusUndone`) with the executed undo contents and checksum (zero `ALTER TABLE` schema changes); `GetAppliedMigrations`, `Pending`, `Status`, and `Validate` treat undone `(file, schema)` pairs as unapplied so fixed migrations can be re-applied cleanly.
+- First-class 4-DB parity: add MongoDB undo commands (`deleteOne`, `deleteMany`, `dropIndex`, `drop`) alongside PostgreSQL, MySQL, and MS SQL Server.
+- Expose across `pkg/migrator` (`Service.Undo` + `ActionUndo`), GraphQL v2 (`Action.Undo`, `MigrationStatus.undone`, `VersionInput.targetVersion`, `VersionInput.continueOnError`), and CLI (`migrator undo --version-name <name> [--target-version <id>] [--continue-on-error] [--dry-run]`).
+- Keep `README.md` concise and add `docs/undo.md` documenting inclusive `--target-version`, PG/SQL Server transactional DDL vs. MySQL/MongoDB defensive `IF EXISTS` DDL, and the 4-step partial-migration recovery walkthrough.
+
+**Acceptance criteria:**
+- [ ] `{name}.undo.{ext}` files are excluded from forward `apply`/`pending`/`status`/`validate` across disk, `fs.FS`, S3, and Azure Blob loaders, and pre-flight validation fails with `ErrMissingUndoMigration` before any DB change when a targeted migration lacks an `.undo` file.
+- [ ] Default `undo` reverts the latest active version in reverse dependency order (`tenantMigrations` then `singleMigrations`), `--target-version <id>` reverts inclusively down through `<id>` (`0` reverts all active versions), and `--dry-run` previews without executing destructive DDL on any driver.
+- [ ] Undone migrations are recorded with `status = 'undone'` in an immutable audit `Version`, become pending again, clear unresolved failure status, and can be edited and re-applied without checksum mismatch errors.
+- [ ] Default fail-fast mode and `--continue-on-error` statement-by-statement recovery mode (including half-applied `failed` migrations and MongoDB `deleteOne`/`deleteMany`/`dropIndex`/`drop`) are verified by unit and 4-DB integration tests across PostgreSQL, MySQL, MS SQL Server, and MongoDB.
+- [ ] Documented in `docs/undo.md` (plus `docs/cli.md`, `docs/server-api.md`, `docs/go-library.md`, `docs/configuration.md`) while keeping `README.md` concise.
+
+### 5.2 Richer placeholders & tenant metadata templating ⬜
+
+*(Promoted from backlog `B6`.)*
+
+**Problem:** Migration files currently support only the `{schema}` placeholder; teams migrating per-tenant configs, roles, or environment-specific seed data must duplicate scripts or run external templating steps.
+
+**Proposal:**
+- Support optional environment variables and per-tenant metadata placeholders in migration/script files alongside `{schema}` (preserving existing `schemaPlaceHolder` defaults).
+- Keep checksum calculation deterministic and clearly documented (source template vs. rendered SQL/JS).
+
+**Acceptance criteria:**
+- [ ] Opt-in placeholder substitution works consistently across all 4 databases without altering existing migrations that use `{schema}` only.
+- [ ] Missing required template variables fail clearly before executing statements.
+
+---
+
+## Phase 6 — Enterprise multi-tenant scale & isolation
+
+### 6.1 Fleet-style canary & wave tenant rollouts ⬜
+
+*(Promoted from backlog `B1`.)*
+
+**Problem:** Rolling out a risky migration to hundreds or thousands of tenants at once maximizes blast radius when a subtle data edge case affects production tenants.
+
+**Proposal:**
+- Support staged tenant rollouts building on per-tenant tracking (`1.3`), granular transactions/concurrency (`1.5`), and fleet status queries (`2.x`): canary on X% (or explicit tenant list), then progressive waves with health/failure gates before advancing.
+- Expose wave progress and pause/abort status via `status`, GraphQL, CLI, and Prometheus metrics.
+
+**Acceptance criteria:**
+- [ ] Operators can roll out a version to a canary subset before advancing to remaining tenant waves.
+- [ ] A failure threshold halts subsequent waves cleanly while preserving accurate per-tenant status across all 4 databases.
+
+### 6.2 Database-per-tenant isolation model ⬜
+
+*(Promoted from backlog `B2`.)*
+
+**Problem:** Some regulated or high-scale SaaS architectures isolate tenants in separate databases or instances rather than schemas within one database, which requires per-tenant DSN/connection routing.
+
+**Proposal:**
+- Design and implement optional per-tenant database/DSN resolution (connection pooling, lock scoping per target DB, health/status reporting, and credential lookup).
+- Preserve existing schema-per-tenant behavior as the default with zero config changes for current operators.
+
+**Acceptance criteria:**
+- [ ] Tenants can be mapped to distinct databases/DSNs with proper locking, checksum tracking, and partial-failure isolation.
+- [ ] Existing schema-per-tenant configs and metadata tables remain 100% backward compatible.
+
+---
+
+## Phase 7 — Backlog (to be prioritised)
 
 | # | Idea | Notes |
 |---|------|-------|
-| B1 | Fleet-style tenant rollouts | Canary on X% of tenants, then waves with configurable concurrency; per-tenant status via API. Strong differentiator; builds on 1.3, 1.5, 2.x. |
-| B2 | Database-per-tenant model | Many SaaS isolate tenants per DB rather than per schema; needs per-tenant DSN/connection management. |
-| B3 | Undo / down migrations | Optional `*.undo.sql` pairs, or documented forward-fix policy. |
 | B4 | Non-transactional migrations & statement splitting | Per-file "no tx" flag (e.g. Postgres `CREATE INDEX CONCURRENTLY`), MSSQL `GO` batches, MySQL `DELIMITER` for procedures. |
 | B5 | Built-in API authentication | API keys / OIDC JWT validation; currently relies on oauth2-proxy. |
-| B6 | Richer placeholders / templating | Env vars and tenant metadata in migration files, not just `{schema}`. |
 | B7 | Panic → error refactor | Done ✅ (2026-12-24) as part of 3.1. |
 | B8 | Metadata storage bloat | Full `contents` stored per tenant per migration and loaded on every run; store contents once (by checksum) and query only `(file, schema, checksum)` for diffs. |
 | B9 | Drift detection / schema diff | Compare actual schema vs expected; flag tenants diverging from each other. |
-| B10 | GitOps integrations | Kubernetes operator/CRD, official GitHub Action, Helm chart. |
 | B11 | More databases | e.g. CockroachDB, YugabyteDB (Postgres-compatible, likely cheap), Oracle, SQLite (great for tests/library use). |
 | B12 | More migration sources | HTTP, Git, `fs.FS` (overlaps with 3.1; GCS promoted to 4.1). |
 | B13 | Baseline action | Explicit "baseline at version X" in addition to `Sync`. |
