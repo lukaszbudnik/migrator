@@ -203,7 +203,7 @@ See **[docs/server-api.md](docs/server-api.md)** for the full GraphQL schema, `c
 Embed SQL or MongoDB files in your Go binary with `//go:embed` and `migrator.WithFS(...)`:
 
 ```bash
-go get github.com/lukaszbudnik/migrator/v5@v5.0.0
+go get github.com/lukaszbudnik/migrator/v5@v5.0.1
 ```
 
 ```go
