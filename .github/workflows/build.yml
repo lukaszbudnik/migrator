@@ -47,4 +47,4 @@ jobs:
     - name: Run HTTP integration tests
       run: ./test/http-integration-tests.sh
 
-    - uses: codecov/codecov-action@v7.1.1
+    - uses: codecov/codecov-action@v7.2.0
