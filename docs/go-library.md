@@ -7,7 +7,7 @@ Embed migrator directly inside any Go application using `github.com/lukaszbudnik
 ## Install
 
 ```bash
-go get github.com/lukaszbudnik/migrator/v5@v5.0.0
+go get github.com/lukaszbudnik/migrator/v5@v5.0.1
 
 # Or track main before a tag is cut:
 # go get github.com/lukaszbudnik/migrator/v5@main

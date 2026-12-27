@@ -79,7 +79,7 @@ jobs:
           )
           ls -lh dist
 
-      - name: Create GitHub Release and upload assets
+      - name: Create Draft GitHub Release and upload assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
@@ -87,21 +87,29 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
-            echo "GitHub Release ${TAG} already exists; uploading release assets with --clobber."
+            is_draft="$(gh release view "${TAG}" --repo "${REPO}" --json isDraft --jq '.isDraft')"
+            if [[ "${is_draft}" != "true" ]]; then
+              echo "ERROR: GitHub Release ${TAG} is already published and immutable; cannot upload assets after publication. Cut a new semver patch tag instead." >&2
+              exit 1
+            fi
+            echo "Draft GitHub Release ${TAG} already exists; uploading release assets with --clobber."
             gh release upload "${TAG}" --repo "${REPO}" --clobber dist/*
             exit 0
           fi
 
-          args=(release create "${TAG}" dist/* --repo "${REPO}" --title "${TAG}" --verify-tag --generate-notes)
+          args=(release create "${TAG}" dist/* --repo "${REPO}" --title "${TAG}" --verify-tag --draft --generate-notes)
           if [[ "${TAG}" == *-* ]]; then
             args+=(--prerelease)
           fi
 
           if ! output=$(gh "${args[@]}" 2>&1); then
             if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
-              echo "GitHub Release ${TAG} was created concurrently; uploading release assets with --clobber."
-              gh release upload "${TAG}" --repo "${REPO}" --clobber dist/*
-              exit 0
+              is_draft="$(gh release view "${TAG}" --repo "${REPO}" --json isDraft --jq '.isDraft')"
+              if [[ "${is_draft}" == "true" ]]; then
+                echo "Draft GitHub Release ${TAG} was created concurrently; uploading release assets with --clobber."
+                gh release upload "${TAG}" --repo "${REPO}" --clobber dist/*
+                exit 0
+              fi
             fi
             echo "${output}" >&2
             exit 1

@@ -58,7 +58,7 @@ Reference `${DATABASE_URL}` directly inside `migrator.yaml` (`dataSource: "${DAT
 | `version` input | How it runs | Best for |
 | --- | --- | --- |
 | `latest` *(default)* | Queries GitHub Releases API, downloads the OS/arch archive + `checksums.txt`, verifies SHA-256, and caches in `RUNNER_TOOL_CACHE`. | Standard CI/CD workflows |
-| `v5.0.0` *(pinned tag)* | Downloads and SHA-256 verifies that exact release tag and caches it in `RUNNER_TOOL_CACHE`. | Reproducible production deployments |
+| `v5.0.1` *(pinned tag)* | Downloads and SHA-256 verifies that exact release tag and caches it in `RUNNER_TOOL_CACHE`. | Reproducible production deployments |
 | `edge` | Runs `ghcr.io/lukaszbudnik/migrator:edge` via Docker (`--network host` on Linux). | Testing unreleased `main` builds |
 | `local` | Executes the binary specified by `binary-path`. | Testing locally built binaries in repo CI |
 

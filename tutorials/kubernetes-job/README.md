@@ -65,7 +65,7 @@ spec:
       containers:
         - name: migrator
           image: ghcr.io/lukaszbudnik/migrator:latest
-          args: ["apply", "--version-name", "v5.0.0", "--output", "json", "--termination-log", "/dev/termination-log"]
+          args: ["apply", "--version-name", "v5.0.1", "--output", "json", "--termination-log", "/dev/termination-log"]
           volumeMounts:
             - name: config
               mountPath: /data
