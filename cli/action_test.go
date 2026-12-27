@@ -56,7 +56,7 @@ func TestGitHubActionMetadataAndSecurityInvariants(t *testing.T) {
 	var meta actionMetadata
 	require.NoError(t, yaml.Unmarshal(raw, &meta))
 
-	assert.Equal(t, "migrator", meta.Name)
+	assert.Equal(t, "Migrator Database Migrations", meta.Name)
 	assert.NotEmpty(t, meta.Author)
 	assert.NotEmpty(t, meta.Description)
 	assert.LessOrEqual(t, len(meta.Description), 125, "GitHub Marketplace requires action description <= 125 chars")

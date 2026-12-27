@@ -62,7 +62,7 @@ Most migration tools manage one schema. With schema-per-tenant SaaS, you end up 
 - **🏢 Built for multi-tenant SaaS:** Put shared (`singleMigrations`) and per-tenant (`tenantMigrations`) files in separate folders. Add new tenants in one call (`create-tenant`). Lagging tenants catch up on the next run.
 - **⚡ Very fast:** Applies **10,000 migrations in 3.1s** and **100 tenants × 10 migrations in 0.21s** on PostgreSQL 17. That is **13–500× faster** than looping single-schema CLIs, sustaining ~5,000 migrations/s at 250k scale. See [PERFORMANCE.md](PERFORMANCE.md).
 - **🪶 Tiny memory footprint:** Ships as one static Go binary in a **~30 MB** `amd64`/`arm64` image. Uses **~65 MiB** peak RAM on 100-tenant runs, with no JVM startup or 165–690 MiB heap overhead.
-- **🚀 Three ways to run:** Use the **One-Shot CLI** (local, CI, Kubernetes Jobs), the **HTTP/GraphQL server**, or the **Go library** (`pkg/migrator`).
+- **🚀 Four ways to run:** Use the **GitHub Action**, the **One-Shot CLI** (local, CI, Kubernetes Jobs), the **HTTP/GraphQL server**, or the **Go library** (`pkg/migrator`).
 - **🛡️ Safe and open source:** Includes DB locks, SHA-256 checksum checks with `repair`, and flexible transaction modes (`version`, `tenant`, `migration`). Reads files from disk, S3, GCS, or Azure Blob under **Apache 2.0** (no paid tier).
 
 ### How it compares
@@ -72,6 +72,7 @@ Most migration tools manage one schema. With schema-per-tenant SaaS, you end up 
 | Native multi-tenant (per schema/DB) | ✅ built in | ❌ loop yourself | ❌ loop yourself | ⚠️ dynamic targets | ❌ loop yourself |
 | Tenant onboarding (CLI / API) | ✅ | ❌ | ❌ | ❌ | ❌ |
 | One-shot CLI (K8s Jobs / CI) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| GitHub Action | ✅ official | ✅ official | ✅ official (`setup-liquibase`) | ✅ official | ⚠️ community only |
 | Long-lived HTTP / GraphQL service | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Embeddable Go library | ✅ `pkg/migrator` | n/a | n/a | ✅ | ✅ |
 | Runtime | Go (~30 MB) | JVM | JVM | Go | Go |
@@ -82,8 +83,6 @@ Most migration tools manage one schema. With schema-per-tenant SaaS, you end up 
 ## ⚡ 60-Second Quick Start
 
 Try `migrator` on your machine with **only Docker**. No repo clone needed. These commands start PostgreSQL, create two tenants (`acme` and `globex`), and roll out a migration to both:
-
-> **Note:** Until `v5.0.0` is tagged, use `:edge` instead of `:latest` to run the `main` build with CLI support.
 
 ```bash
 # 1. Start a local PostgreSQL container
@@ -138,11 +137,26 @@ globex  2        0        true        0                    -
 
 ## 🚀 Choose Your Mode
 
-### 1. One-Shot CLI (Kubernetes Jobs & GitHub Actions)
+### 1. GitHub Action
+
+Run migrations natively in GitHub Actions with checksummed static binaries, caching, structured outputs, and step summaries:
+
+```yaml
+- name: Apply database migrations
+  uses: lukaszbudnik/migrator@v5
+  with:
+    command: apply
+    config: migrator.yaml
+    version-name: ${{ github.sha }}
+```
+
+See **[docs/github-action.md](docs/github-action.md)** for all inputs, outputs, caching, and cloud-auth recipes.
+
+### 2. One-Shot CLI (Kubernetes Jobs & Local)
 
 Run short-lived jobs with clear exit codes (`0` ok, `1` general error, `2` config error, `3` checksum error, `4` lock error, `130` signal error) and JSON output.
 
-**Kubernetes Job** — see [tutorials/kubernetes-job](tutorials/kubernetes-job) for Helm hook and init-container manifests:
+**Kubernetes Job** — see [tutorials/kubernetes-job](tutorials/kubernetes-job) for Helm hook, Argo CD `PreSync`, and init-container manifests:
 
 ```yaml
 apiVersion: batch/v1
@@ -163,20 +177,9 @@ spec:
               mountPath: /data
 ```
 
-**GitHub Actions step** — see [docs/github-action.md](docs/github-action.md) for all inputs, outputs, caching, and cloud-auth recipes:
-
-```yaml
-- name: Apply database migrations
-  uses: lukaszbudnik/migrator@v5
-  with:
-    command: apply
-    config: migrator.yaml
-    version-name: ${{ github.sha }}
-```
-
 See **[docs/cli.md](docs/cli.md)** for all commands, flags, exit codes, and termination logs.
 
-### 2. HTTP / GraphQL Server (Service Mode)
+### 3. HTTP / GraphQL Server (Service Mode)
 
 Start the same image with no arguments (or `serve`). It runs a GraphQL v2 API, health checks, webhooks, and Prometheus metrics:
 
@@ -195,7 +198,7 @@ docker run -d --name migrator -p 8080:8080 \
 
 See **[docs/server-api.md](docs/server-api.md)** for the full GraphQL schema, `curl` calls, and health checks. See **[docs/metrics.md](docs/metrics.md)** for Prometheus metrics.
 
-### 3. Go Library (`pkg/migrator`)
+### 4. Go Library (`pkg/migrator`)
 
 Embed SQL or MongoDB files in your Go binary with `//go:embed` and `migrator.WithFS(...)`:
 

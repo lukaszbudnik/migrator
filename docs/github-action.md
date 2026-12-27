@@ -2,8 +2,6 @@
 
 Run `migrator` natively inside GitHub Actions using the official Composite Action (`lukaszbudnik/migrator`). It downloads checksummed static release binaries on demand, caches them in `RUNNER_TOOL_CACHE`, emits structured outputs and a Markdown step summary, and preserves migrator's deterministic exit codes.
 
-> **Note:** Until `v5.0.0` is tagged, pass `version: edge` (Linux runners; uses `ghcr.io/lukaszbudnik/migrator:edge` with `--network host`). When `version: latest` resolves to an older pre-v5 CalVer release that predates static release binaries, the Action automatically emits a warning and falls back to `:edge` on Linux runners with Docker.
-
 ---
 
 ## Quick start
@@ -59,9 +57,9 @@ Reference `${DATABASE_URL}` directly inside `migrator.yaml` (`dataSource: "${DAT
 
 | `version` input | How it runs | Best for |
 | --- | --- | --- |
-| `latest` *(default)* | Queries GitHub Releases API, downloads the OS/arch archive + `checksums.txt`, verifies SHA-256, caches in `RUNNER_TOOL_CACHE`. Falls back to `edge` on Linux if the latest release is pre-v5. | Standard CI/CD workflows |
+| `latest` *(default)* | Queries GitHub Releases API, downloads the OS/arch archive + `checksums.txt`, verifies SHA-256, and caches in `RUNNER_TOOL_CACHE`. | Standard CI/CD workflows |
 | `v5.0.0` *(pinned tag)* | Downloads and SHA-256 verifies that exact release tag and caches it in `RUNNER_TOOL_CACHE`. | Reproducible production deployments |
-| `edge` | Runs `ghcr.io/lukaszbudnik/migrator:edge` via Docker (`--network host` on Linux). | Testing unreleased `main` builds before `v5.0.0` |
+| `edge` | Runs `ghcr.io/lukaszbudnik/migrator:edge` via Docker (`--network host` on Linux). | Testing unreleased `main` builds |
 | `local` | Executes the binary specified by `binary-path`. | Testing locally built binaries in repo CI |
 
 Supported release binaries published by `.github/workflows/release.yml` on `v*` tags:
