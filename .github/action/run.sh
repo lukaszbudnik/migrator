@@ -27,9 +27,20 @@ binary_path="${INPUT_BINARY_PATH:-}"
 write_summary="$(printf '%s' "${INPUT_SUMMARY:-true}" | tr '[:upper:]' '[:lower:]')"
 work_dir="${INPUT_WORKING_DIRECTORY:-.}"
 
+semver_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+
+escape_annotation() {
+  local s="$1"
+  s="${s//'%'/%25}"
+  s="${s//$'\r'/%0D}"
+  s="${s//$'\n'/%0A}"
+  printf '%s' "${s}"
+}
+
 fail() {
-  echo "::error title=migrator action error::$1"
-  echo "ERROR: $1" >&2
+  local msg="$1"
+  echo "::error title=migrator action error::$(escape_annotation "${msg}")"
+  echo "ERROR: ${msg}" >&2
   exit 2
 }
 
@@ -42,27 +53,10 @@ validate_bool() {
   esac
 }
 
-escape_annotation() {
-  local s="$1"
-  s="${s//'%'/%25}"
-  s="${s//$'\r'/%0D}"
-  s="${s//$'\n'/%0A}"
-  printf '%s' "${s}"
-}
-
-write_gh_output() {
-  local key="$1"
-  local val="$2"
-  if [[ -z "${GITHUB_OUTPUT:-}" ]]; then
-    return 0
-  fi
-  local delim
-  delim="EOF_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
-  {
-    printf '%s<<%s\n' "${key}" "${delim}"
-    printf '%s\n' "${val}"
-    printf '%s\n' "${delim}"
-  } >> "${GITHUB_OUTPUT}"
+is_exact_origin() {
+  local url="$1"
+  local origin="$2"
+  [[ "${url}" == "${origin}" || "${url}" == "${origin}/"* ]]
 }
 
 sha256_file() {
@@ -114,6 +108,12 @@ abs_path() {
   local p="$1"
   if [[ "${p}" = /* ]]; then
     printf '%s' "${p}"
+  elif [[ "${p}" =~ ^[A-Za-z]:[/\\] || "${p}" =~ ^\\\\ ]]; then
+    if command -v cygpath >/dev/null 2>&1; then
+      cygpath -u "${p}"
+    else
+      printf '%s' "${p}"
+    fi
   else
     printf '%s/%s' "${PWD}" "${p}"
   fi
@@ -152,7 +152,7 @@ fi
 case "${version_spec}" in
   local|edge|latest) ;;
   *)
-    if ! [[ "${version_spec}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    if ! [[ "${version_spec}" =~ ${semver_re} ]]; then
       fail "Invalid version '${version_spec}'. Expected 'latest', 'edge', 'local', or a semver tag like 'v5.0.0'."
     fi
     ;;
@@ -168,7 +168,7 @@ if [[ "${version_spec}" == "local" ]]; then
   fi
 fi
 
-# Switch to requested working directory before resolving relative config paths
+# Switch to requested working directory after normalizing host-level paths
 if [[ ! -d "${work_dir}" ]]; then
   fail "Working directory '${work_dir}' does not exist."
 fi
@@ -186,10 +186,18 @@ fi
 cd "${work_dir}"
 
 tmp_dir="$(mktemp -d)"
+staged_cache_tmp=""
+docker_env_file=""
 cleanup() {
+  if [[ -n "${docker_env_file}" ]]; then
+    rm -f "${docker_env_file}"
+  fi
+  if [[ -n "${staged_cache_tmp}" ]]; then
+    rm -f "${staged_cache_tmp}"
+  fi
   rm -rf "${tmp_dir}"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 detect_platform
 
@@ -216,12 +224,11 @@ download_and_verify() {
 
   local curl_args=(-fsSL --retry 3 --retry-delay 2)
   local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
-  if [[ -n "${token}" && "${MIGRATOR_ACTION_DOWNLOAD_URL}" == "https://github.com"* ]]; then
+  if [[ -n "${token}" ]] && is_exact_origin "${MIGRATOR_ACTION_DOWNLOAD_URL}" "https://github.com"; then
     curl_args+=(-H "Authorization: Bearer ${token}")
   fi
 
-  curl "${curl_args[@]}" -o "${archive_path}" "${base_url}/${archive_name}" \
-    || fail "Failed to download ${base_url}/${archive_name}"
+  # Fetch and validate checksums.txt first to fail fast on invalid tags or unsupported artifacts.
   curl "${curl_args[@]}" -o "${checksums_path}" "${base_url}/checksums.txt" \
     || fail "Failed to download ${base_url}/checksums.txt"
 
@@ -240,6 +247,9 @@ download_and_verify() {
   if [[ -z "${expected}" ]]; then
     fail "Checksum entry for '${archive_name}' not found in checksums.txt."
   fi
+
+  curl "${curl_args[@]}" -o "${archive_path}" "${base_url}/${archive_name}" \
+    || fail "Failed to download ${base_url}/${archive_name}"
 
   actual="$(sha256_file "${archive_path}")"
   if [[ "${actual}" != "${expected}" ]]; then
@@ -260,9 +270,17 @@ download_and_verify() {
     fail "Extracted archive '${archive_name}' did not contain '${bin_name}'."
   fi
 
+  # Stage inside cache_dir so mv -f is an atomic same-filesystem rename.
   mkdir -p "${cache_dir}"
-  chmod +x "${extract_dir}/${bin_name}"
-  mv -f "${extract_dir}/${bin_name}" "${cached_bin}"
+  staged_cache_tmp="$(mktemp "${cache_dir}/.migrator.tmp.XXXXXX")"
+  cp "${extract_dir}/${bin_name}" "${staged_cache_tmp}"
+  chmod +x "${staged_cache_tmp}"
+  if ! mv -f "${staged_cache_tmp}" "${cached_bin}"; then
+    rm -f "${staged_cache_tmp}"
+    staged_cache_tmp=""
+    fail "Failed to install verified binary into cache '${cached_bin}'."
+  fi
+  staged_cache_tmp=""
   resolved_bin="${cached_bin}"
 }
 
@@ -274,7 +292,7 @@ resolve_latest_release() {
   local release_json="${tmp_dir}/latest-release.json"
   local curl_args=(-fsSL --retry 3 --retry-delay 2 -H "Accept: application/vnd.github+json")
   local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
-  if [[ -n "${token}" && "${MIGRATOR_ACTION_API_URL}" == "https://api.github.com"* ]]; then
+  if [[ -n "${token}" ]] && is_exact_origin "${MIGRATOR_ACTION_API_URL}" "https://api.github.com"; then
     curl_args+=(-H "Authorization: Bearer ${token}")
   fi
 
@@ -285,6 +303,9 @@ resolve_latest_release() {
   tag="$(jq -r '.tag_name // empty' "${release_json}")"
   if [[ -z "${tag}" ]]; then
     fail "Latest release response from ${api_url} did not contain tag_name."
+  fi
+  if ! [[ "${tag}" =~ ${semver_re} ]]; then
+    fail "Resolved latest release tag '${tag}' is not a valid semver tag."
   fi
 
   has_checksums="$(jq -r '[.assets[]?.name] | index("checksums.txt") != null' "${release_json}")"
@@ -402,9 +423,9 @@ stdout_file="${tmp_dir}/stdout.log"
 stderr_file="${tmp_dir}/stderr.log"
 
 run_docker() {
-  local env_file="${tmp_dir}/docker.env"
-  : > "${env_file}"
-  chmod 600 "${env_file}"
+  docker_env_file="${tmp_dir}/docker.env"
+  : > "${docker_env_file}"
+  chmod 600 "${docker_env_file}"
 
   # Forward non-system single-line environment variables for ${ENV} substitution in migrator.yaml
   while IFS= read -r -d '' entry; do
@@ -417,35 +438,65 @@ run_docker() {
       GITHUB_OUTPUT|GITHUB_STEP_SUMMARY|GITHUB_ENV|GITHUB_PATH|GITHUB_STATE|GITHUB_ACTION_PATH) continue ;;
       INPUT_*|RUNNER_*|MIGRATOR_ACTION_*) continue ;;
     esac
-    printf '%s\n' "${entry}" >> "${env_file}"
-  done < <(env -0)
+    printf '%s\n' "${entry}"
+  done < <(env -0) > "${docker_env_file}"
 
-  local docker_args=(run --rm --env-file "${env_file}")
+  local docker_args=(run --rm --env-file "${docker_env_file}")
   if [[ "${os_name}" == "linux" ]]; then
     docker_args+=(--network host)
   fi
 
+  local -a mounted_dirs=()
+  add_mount() {
+    local dir="$1"
+    if [[ -z "${dir}" || ! -d "${dir}" ]]; then
+      return 0
+    fi
+    dir="${dir%/}"
+    if [[ -z "${dir}" ]]; then
+      dir="/"
+    fi
+    local existing
+    for existing in "${mounted_dirs[@]:-}"; do
+      if [[ -z "${existing}" ]]; then
+        continue
+      fi
+      if [[ "${dir}" == "${existing}" || "${dir}" == "${existing}/"* ]]; then
+        return 0
+      fi
+    done
+    mounted_dirs+=("${dir}")
+    docker_args+=(-v "${dir}:${dir}")
+  }
+
   local ws="${GITHUB_WORKSPACE:-${orig_pwd}}"
-  if [[ -d "${ws}" ]]; then
-    docker_args+=(-v "${ws}:${ws}")
+  add_mount "${ws}"
+  add_mount "${PWD}"
+  if [[ -n "${TMPDIR:-}" ]]; then
+    add_mount "$(abs_path "${TMPDIR}")"
   fi
-  if [[ "${PWD}" != "${ws}" && "${PWD}" != "${ws}/"* ]]; then
-    docker_args+=(-v "${PWD}:${PWD}")
+  if [[ -n "${RUNNER_TEMP:-}" ]]; then
+    add_mount "$(abs_path "${RUNNER_TEMP}")"
   fi
-  if [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" && "${TMPDIR}" != "${ws}" && "${TMPDIR}" != "${ws}/"* ]]; then
-    docker_args+=(-v "${TMPDIR}:${TMPDIR}")
+  if [[ "${cmd}" != "version" ]]; then
+    local abs_cfg cfg_dir
+    abs_cfg="$(abs_path "${config_file}")"
+    cfg_dir="$(dirname "${abs_cfg}")"
+    add_mount "${cfg_dir}"
   fi
   if [[ -n "${termination_log}" ]]; then
     local abs_tlog tlog_dir
     abs_tlog="$(abs_path "${termination_log}")"
     tlog_dir="$(dirname "${abs_tlog}")"
-    if [[ -d "${tlog_dir}" && "${tlog_dir}" != "${ws}" && "${tlog_dir}" != "${ws}/"* && "${tlog_dir}" != "${PWD}" && "${tlog_dir}" != "${PWD}/"* ]]; then
-      docker_args+=(-v "${tlog_dir}:${tlog_dir}")
-    fi
+    add_mount "${tlog_dir}"
   fi
 
   docker_args+=(-w "${PWD}" "${MIGRATOR_ACTION_EDGE_IMAGE}")
-  docker "${docker_args[@]}" "${cli_args[@]}" > "${stdout_file}" 2> "${stderr_file}"
+  local drc=0
+  docker "${docker_args[@]}" "${cli_args[@]}" > "${stdout_file}" 2> "${stderr_file}" || drc=$?
+  rm -f "${docker_env_file}"
+  docker_env_file=""
+  return "${drc}"
 }
 
 set +e
@@ -478,36 +529,68 @@ out_failed_tenants=""
 out_failed_migrations=""
 out_json=""
 
-if [[ "${output_fmt}" == "json" ]] && command -v jq >/dev/null 2>&1 && jq -e '.' "${stdout_file}" >/dev/null 2>&1; then
-  out_ok="$(jq -r 'if .ok == true then "true" else "false" end' "${stdout_file}")"
-  parsed_rc="$(jq -r '.exitCode // empty' "${stdout_file}")"
-  if [[ -n "${parsed_rc}" ]]; then
-    out_exit_code="${parsed_rc}"
+if [[ "${output_fmt}" == "json" ]] && command -v jq >/dev/null 2>&1; then
+  jq_fields_file="${tmp_dir}/jq-fields.bin"
+  if jq -j '
+    if type == "object" then
+      [
+        (if .ok == true then "true" else "false" end),
+        (if .exitCode != null then (.exitCode | tostring) else "" end),
+        (.errorCode // ""),
+        (.error // ""),
+        (if .summary.versionId != null then (.summary.versionId | tostring) elif .status.lastVersionId != null then (.status.lastVersionId | tostring) else "" end),
+        (.summary.status // .status.lastVersionStatus // .health.status // ""),
+        (if .summary.migrationsGrandTotal != null then (.summary.migrationsGrandTotal | tostring) else "" end),
+        (if .summary.scriptsGrandTotal != null then (.summary.scriptsGrandTotal | tostring) else "" end),
+        (if .summary.failedTenants != null then (.summary.failedTenants | tostring) elif .status.failedTenants != null then (.status.failedTenants | tostring) else "" end),
+        (if .summary.failedMigrations != null then (.summary.failedMigrations | tostring) else "" end)
+      ] | map(tostring + "\u0000") | add
+    else
+      error("expected JSON object")
+    end
+  ' "${stdout_file}" > "${jq_fields_file}" 2>/dev/null; then
+    jq_fields=()
+    while IFS= read -r -d '' field; do
+      jq_fields+=("${field}")
+    done < "${jq_fields_file}"
+    if [[ "${#jq_fields[@]}" -eq 10 ]]; then
+      out_ok="${jq_fields[0]}"
+      if [[ -n "${jq_fields[1]}" ]]; then
+        out_exit_code="${jq_fields[1]}"
+      fi
+      out_error_code="${jq_fields[2]}"
+      out_error="${jq_fields[3]}"
+      out_version_id="${jq_fields[4]}"
+      out_version_status="${jq_fields[5]}"
+      out_migrations_applied="${jq_fields[6]}"
+      out_scripts_applied="${jq_fields[7]}"
+      out_failed_tenants="${jq_fields[8]}"
+      out_failed_migrations="${jq_fields[9]}"
+      out_json="$(cat "${stdout_file}")"
+    fi
   fi
-  out_error_code="$(jq -r '.errorCode // empty' "${stdout_file}")"
-  out_error="$(jq -r '.error // empty' "${stdout_file}")"
-  out_version_id="$(jq -r 'if .summary.versionId != null then (.summary.versionId | tostring) elif .status.lastVersionId != null then (.status.lastVersionId | tostring) else "" end' "${stdout_file}")"
-  out_version_status="$(jq -r '.summary.status // .status.lastVersionStatus // .health.status // ""' "${stdout_file}")"
-  out_migrations_applied="$(jq -r 'if .summary.migrationsGrandTotal != null then (.summary.migrationsGrandTotal | tostring) else "" end' "${stdout_file}")"
-  out_scripts_applied="$(jq -r 'if .summary.scriptsGrandTotal != null then (.summary.scriptsGrandTotal | tostring) else "" end' "${stdout_file}")"
-  out_failed_tenants="$(jq -r 'if .summary.failedTenants != null then (.summary.failedTenants | tostring) elif .status.failedTenants != null then (.status.failedTenants | tostring) else "" end' "${stdout_file}")"
-  out_failed_migrations="$(jq -r 'if .summary.failedMigrations != null then (.summary.failedMigrations | tostring) else "" end' "${stdout_file}")"
-  out_json="$(cat "${stdout_file}")"
-elif [[ "${rc}" -ne 0 && -s "${stderr_file}" ]]; then
+fi
+
+if [[ -z "${out_error}" && "${rc}" -ne 0 && -s "${stderr_file}" ]]; then
   out_error="$(head -n 1 "${stderr_file}")"
 fi
 
-write_gh_output "ok" "${out_ok}"
-write_gh_output "exit-code" "${out_exit_code}"
-write_gh_output "error-code" "${out_error_code}"
-write_gh_output "error" "${out_error}"
-write_gh_output "version-id" "${out_version_id}"
-write_gh_output "version-status" "${out_version_status}"
-write_gh_output "migrations-applied" "${out_migrations_applied}"
-write_gh_output "scripts-applied" "${out_scripts_applied}"
-write_gh_output "failed-tenants" "${out_failed_tenants}"
-write_gh_output "failed-migrations" "${out_failed_migrations}"
-write_gh_output "json" "${out_json}"
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  delim="EOF_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  {
+    printf 'ok<<%s\n%s\n%s\n' "${delim}" "${out_ok}" "${delim}"
+    printf 'exit-code<<%s\n%s\n%s\n' "${delim}" "${out_exit_code}" "${delim}"
+    printf 'error-code<<%s\n%s\n%s\n' "${delim}" "${out_error_code}" "${delim}"
+    printf 'error<<%s\n%s\n%s\n' "${delim}" "${out_error}" "${delim}"
+    printf 'version-id<<%s\n%s\n%s\n' "${delim}" "${out_version_id}" "${delim}"
+    printf 'version-status<<%s\n%s\n%s\n' "${delim}" "${out_version_status}" "${delim}"
+    printf 'migrations-applied<<%s\n%s\n%s\n' "${delim}" "${out_migrations_applied}" "${delim}"
+    printf 'scripts-applied<<%s\n%s\n%s\n' "${delim}" "${out_scripts_applied}" "${delim}"
+    printf 'failed-tenants<<%s\n%s\n%s\n' "${delim}" "${out_failed_tenants}" "${delim}"
+    printf 'failed-migrations<<%s\n%s\n%s\n' "${delim}" "${out_failed_migrations}" "${delim}"
+    printf 'json<<%s\n%s\n%s\n' "${delim}" "${out_json}" "${delim}"
+  } >> "${GITHUB_OUTPUT}"
+fi
 
 if [[ "${rc}" -ne 0 ]]; then
   err_msg="${out_error:-migrator ${cmd} exited with code ${rc}}"
