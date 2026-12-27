@@ -1,4 +1,4 @@
-name: migrator
+name: Migrator Database Migrations
 author: Łukasz Budnik
 description: Fast single-schema and multi-tenant database migrations for Postgres, MySQL, SQL Server, and MongoDB.
 
