@@ -163,15 +163,15 @@ spec:
               mountPath: /data
 ```
 
-**GitHub Actions step:**
+**GitHub Actions step** — see [docs/github-action.md](docs/github-action.md) for all inputs, outputs, caching, and cloud-auth recipes:
 
 ```yaml
 - name: Apply database migrations
-  run: |
-    docker run --rm -v "${{ github.workspace }}:/data:ro" \
-      -e MIGRATOR_YAML=/data/migrator.yaml \
-      ghcr.io/lukaszbudnik/migrator:latest \
-      apply --version-name "${{ github.sha }}" --output json
+  uses: lukaszbudnik/migrator@v5
+  with:
+    command: apply
+    config: migrator.yaml
+    version-name: ${{ github.sha }}
 ```
 
 See **[docs/cli.md](docs/cli.md)** for all commands, flags, exit codes, and termination logs.
@@ -232,6 +232,7 @@ See **[docs/go-library.md](docs/go-library.md)** for the full Go API and **[exam
 | [Multi-Tenant Operations](docs/operations.md) | Folder layout, `{schema}`, locks, custom tenants, `Sync`, checksum `Repair`, lagging-tenant DBA steps, transaction modes & workers |
 | [Undo / Down Migrations](docs/undo.md) | Optional `{name}.undo.{ext}` pairs, inclusive `--target-version`, fail-fast vs. `--continue-on-error` recovery, 4-DB best practices |
 | [CLI Reference (One-Shot Mode)](docs/cli.md) | Subcommands, flags, env vars, exit codes, JSON & `/dev/termination-log` output |
+| [Official GitHub Action](docs/github-action.md) | Composite Action inputs/outputs, SHA-256 verified release binaries, caching, and cloud-auth recipes |
 | [HTTP & GraphQL Server API](docs/server-api.md) | Server startup, endpoints, `curl` examples, full GraphQL v2 schema, `/health` checks, 4-DB `docker compose` playground |
 | [Prometheus Metrics](docs/metrics.md) | `/metrics` counters, tenant drift/failure gauges, and runtime stats |
 | [Go Library (`pkg/migrator`)](docs/go-library.md) | Embedding files via `fs.FS`, thread safety, options, and error types |

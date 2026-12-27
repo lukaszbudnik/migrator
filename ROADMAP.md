@@ -242,7 +242,7 @@ These two are tightly connected and should be designed together.
 - [x] `go list -deps ./pkg/migrator` no longer includes `github.com/gin-gonic/gin` or `github.com/Depado/ginprom`, while `metrics.Metrics` remains 100% backward compatible.
 - [x] `AGENTS.md` and `.github/pull_request_template.md` document the `ai-generated` GitHub label requirement, and all unit, `-race`, 4-DB integration, HTTP integration, and multi-arch Docker checks pass.
 
-### 4.4 Official GitHub Action & static release binaries ⬜
+### 4.4 Official GitHub Action & static release binaries ✅ (2026-12-27)
 
 *(Scoped from backlog `B10`; Helm chart and Kubernetes Operator/CRD remain deferred in `B10`.)*
 
@@ -254,10 +254,10 @@ These two are tightly connected and should be designed together.
 - Document GitHub Action usage, cloud-auth examples, and an Argo CD `PreSync` Job hook pattern alongside existing Kubernetes Job manifests.
 
 **Acceptance criteria:**
-- [ ] `.github/workflows/release.yml` builds, checksums (`checksums.txt`), and attaches static `CGO_ENABLED=0` archives for `linux`/`darwin`/`windows` (`amd64`/`arm64`) on `v*` releases.
-- [ ] Root `action.yml` + `.github/action/run.sh` passes all inputs safely via `env:` (zero `${{ inputs.* }}` interpolation in `run:`), rejects `serve`, verifies checksums, caches downloads in `RUNNER_TOOL_CACHE`, supports `local`/`edge`/`latest`/`vX.Y.Z`, emits structured outputs + step summary + `::error::`, and preserves the CLI exit code.
-- [ ] Automated Go tests (`cli/action_test.go`, `cli/action_unix_test.go`) and a live `uses: ./` smoke test in `.github/workflows/build.yml` verify metadata security invariants, checksum verification/tamper rejection, caching, input validation, and PostgreSQL execution.
-- [ ] Documented in `docs/github-action.md`, linked from `README.md` and `docs/cli.md`, and `tutorials/kubernetes-job/README.md` includes an Argo CD `PreSync` hook example alongside updated GitHub Actions guidance.
+- [x] `.github/workflows/release.yml` builds, checksums (`checksums.txt`), and attaches static `CGO_ENABLED=0` archives for `linux`/`darwin`/`windows` (`amd64`/`arm64`) on `v*` releases.
+- [x] Root `action.yml` + `.github/action/run.sh` passes all inputs safely via `env:` (zero `${{ inputs.* }}` interpolation in `run:`), rejects `serve`, verifies checksums, caches downloads in `RUNNER_TOOL_CACHE`, supports `local`/`edge`/`latest`/`vX.Y.Z`, emits structured outputs + step summary + `::error::`, and preserves the CLI exit code.
+- [x] Automated Go tests (`cli/action_test.go`, `cli/action_unix_test.go`) and a live `uses: ./` smoke test in `.github/workflows/build.yml` verify metadata security invariants, checksum verification/tamper rejection, caching, input validation, and PostgreSQL execution.
+- [x] Documented in `docs/github-action.md`, linked from `README.md` and `docs/cli.md`, and `tutorials/kubernetes-job/README.md` includes an Argo CD `PreSync` hook example alongside updated GitHub Actions guidance.
 
 ---
 

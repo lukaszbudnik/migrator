@@ -44,6 +44,31 @@ jobs:
     - name: Build and test migrator
       run: ./coverage.sh
 
+    - name: Build migrator binary for Action smoke test
+      run: go build -o "${RUNNER_TEMP}/migrator-ci" .
+
+    - name: Smoke test GitHub Action (status)
+      id: migrator-action
+      uses: ./
+      with:
+        version: local
+        binary-path: ${{ runner.temp }}/migrator-ci
+        command: status
+        config: test/migrator-postgresql.yaml
+        output: json
+        summary: 'true'
+
+    - name: Verify GitHub Action outputs
+      env:
+        ACTION_OK: ${{ steps.migrator-action.outputs.ok }}
+        ACTION_EXIT_CODE: ${{ steps.migrator-action.outputs.exit-code }}
+        ACTION_JSON: ${{ steps.migrator-action.outputs.json }}
+      run: |
+        set -euo pipefail
+        test "${ACTION_OK}" = "true"
+        test "${ACTION_EXIT_CODE}" = "0"
+        echo "${ACTION_JSON}" | jq -e '.ok == true and .command == "status"' >/dev/null
+
     - name: Run HTTP integration tests
       run: ./test/http-integration-tests.sh
 

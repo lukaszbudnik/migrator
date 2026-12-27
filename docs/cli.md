@@ -85,4 +85,4 @@ kubectl get pod -l job-name=migrator-apply \
   -o jsonpath='{.items[0].status.containerStatuses[0].state.terminated.message}' | jq .
 ```
 
-For full runnable manifests (Kubernetes `batch/v1` Job, Helm `pre-install`/`pre-upgrade` hook, `validate` + `status --strict` init containers, and GitHub Actions workflows), see [tutorials/kubernetes-job](../tutorials/kubernetes-job).
+For the official reusable GitHub Action (`lukaszbudnik/migrator@v5`), see [github-action.md](github-action.md). For full runnable manifests (Kubernetes `batch/v1` Job, Helm `pre-install`/`pre-upgrade` hook, Argo CD `PreSync` hook, and `validate` + `status --strict` init containers), see [tutorials/kubernetes-job](../tutorials/kubernetes-job).

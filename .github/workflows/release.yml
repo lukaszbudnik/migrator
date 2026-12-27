@@ -3,7 +3,7 @@ name: Create Release
 on:
   push:
     tags:
-      - 'v*'
+      - 'v*.*.*'
 
 permissions: {}
 
@@ -13,12 +13,73 @@ concurrency:
 
 jobs:
   release:
-    name: Create GitHub Release
+    name: Build Binaries & Create GitHub Release
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Create GitHub Release
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build static release binaries and checksums
+        env:
+          TAG: ${{ github.ref_name }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          targets=(
+            "linux/amd64"
+            "linux/arm64"
+            "darwin/amd64"
+            "darwin/arm64"
+            "windows/amd64"
+            "windows/arm64"
+          )
+
+          for target in "${targets[@]}"; do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            stage="$(mktemp -d)"
+            bin="migrator"
+            if [[ "${goos}" == "windows" ]]; then
+              bin="migrator.exe"
+            fi
+
+            echo "Building ${goos}/${goarch}..."
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -buildvcs=false -trimpath \
+              -ldflags "-s -w -X main.GitSha=${GIT_SHA} -X main.GitRef=${TAG}" \
+              -o "${stage}/${bin}" .
+
+            cp LICENSE README.md "${stage}/"
+
+            if [[ "${goos}" == "windows" ]]; then
+              archive="${PWD}/dist/migrator_${TAG}_${goos}_${goarch}.zip"
+              (cd "${stage}" && zip -q "${archive}" "${bin}" LICENSE README.md)
+            else
+              archive="${PWD}/dist/migrator_${TAG}_${goos}_${goarch}.tar.gz"
+              tar -C "${stage}" -czf "${archive}" "${bin}" LICENSE README.md
+            fi
+
+            rm -rf "${stage}"
+          done
+
+          (
+            cd dist
+            LC_ALL=C sha256sum migrator_* | sort -k 2 > checksums.txt
+            sha256sum -c checksums.txt
+          )
+          ls -lh dist
+
+      - name: Create GitHub Release and upload assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
@@ -26,18 +87,20 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
-            echo "GitHub Release ${TAG} already exists; skipping creation."
+            echo "GitHub Release ${TAG} already exists; uploading release assets with --clobber."
+            gh release upload "${TAG}" --repo "${REPO}" --clobber dist/*
             exit 0
           fi
 
-          args=(release create "${TAG}" --repo "${REPO}" --title "${TAG}" --verify-tag --generate-notes)
+          args=(release create "${TAG}" dist/* --repo "${REPO}" --title "${TAG}" --verify-tag --generate-notes)
           if [[ "${TAG}" == *-* ]]; then
             args+=(--prerelease)
           fi
 
           if ! output=$(gh "${args[@]}" 2>&1); then
             if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
-              echo "GitHub Release ${TAG} was created concurrently; skipping."
+              echo "GitHub Release ${TAG} was created concurrently; uploading release assets with --clobber."
+              gh release upload "${TAG}" --repo "${REPO}" --clobber dist/*
               exit 0
             fi
             echo "${output}" >&2
