@@ -45,24 +45,55 @@ Copy `helm-pre-upgrade-job.yaml` into your chart's `templates/` directory. Helm 
 
 `app-with-init-container.yaml` uses `validate` + `status --strict` as a read-only readiness gate (safe for multi-replica Deployments). For single-replica setups or when relying on migrator's DB-level concurrency lock (`lockTimeout`), you can run `apply --version-name <tag>` in an init container directly.
 
-## 4. GitHub Actions workflow step
+## 4. Argo CD `PreSync` hook
+
+With GitOps deployments in Argo CD, run `migrator apply` as a `PreSync` hook Job before application manifests roll out:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrator-presync
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrator
+          image: ghcr.io/lukaszbudnik/migrator:latest
+          args: ["apply", "--version-name", "v5.0.0", "--output", "json", "--termination-log", "/dev/termination-log"]
+          volumeMounts:
+            - name: config
+              mountPath: /data
+      volumes:
+        - name: config
+          configMap:
+            name: migrator-config
+```
+
+Argo CD waits for the `PreSync` Job to exit `0` before syncing your Deployment, and automatically replaces the previous Job on the next sync (`BeforeHookCreation`).
+
+## 5. GitHub Actions workflow step
+
+Use the official Composite Action (see [docs/github-action.md](../../docs/github-action.md) for all inputs, outputs, and cloud-auth recipes):
 
 ```yaml
 - name: Validate migration checksums
-  run: |
-    docker run --rm \
-      -v "${{ github.workspace }}:/data:ro" \
-      -e MIGRATOR_YAML=/data/migrator.yaml \
-      ghcr.io/lukaszbudnik/migrator:latest \
-      validate --output json
+  uses: lukaszbudnik/migrator@v5
+  with:
+    command: validate
+    config: migrator.yaml
 
 - name: Apply migrations
-  run: |
-    docker run --rm \
-      -v "${{ github.workspace }}:/data:ro" \
-      -e MIGRATOR_YAML=/data/migrator.yaml \
-      ghcr.io/lukaszbudnik/migrator:latest \
-      apply --version-name "${{ github.sha }}" --output json
+  uses: lukaszbudnik/migrator@v5
+  with:
+    command: apply
+    config: migrator.yaml
+    version-name: ${{ github.sha }}
 ```
 
 ## Exit codes

@@ -1,0 +1,145 @@
+name: migrator
+author: Łukasz Budnik
+description: Fast single-schema and multi-tenant database migrations for Postgres, MySQL, SQL Server, and MongoDB.
+
+branding:
+  icon: database
+  color: blue
+
+inputs:
+  command:
+    description: "One-shot CLI command to run: version, validate, pending, status, apply, sync, repair, undo, create-tenant, or health."
+    required: false
+    default: apply
+  config:
+    description: "Path to migrator.yaml configuration file (ignored when command is version)."
+    required: false
+    default: migrator.yaml
+  version-name:
+    description: "Audit version name for apply, sync, repair, undo, or create-tenant. Defaults to github.sha for apply/sync/repair/undo."
+    required: false
+    default: ""
+  tenant:
+    description: "Tenant name filter (status, pending) or target tenant name (required for create-tenant)."
+    required: false
+    default: ""
+  strict:
+    description: "Exit 1 if any migration is pending, checksums are invalid, or a tenant has unresolved failures (status)."
+    required: false
+    default: "false"
+  dry-run:
+    description: "Preview planned changes without committing (apply, sync, repair, undo, create-tenant)."
+    required: false
+    default: "false"
+  target-version:
+    description: "Inclusive version ID to revert down through for undo (0 reverts all active versions)."
+    required: false
+    default: ""
+  continue-on-error:
+    description: "Recovery mode for undo: execute undo statements individually past errors and include unresolved failed migrations."
+    required: false
+    default: "false"
+  sync:
+    description: "Record tenant migrations as applied without executing SQL/JS (create-tenant)."
+    required: false
+    default: "false"
+  source-dir:
+    description: "Filter pending migrations by source directory (pending)."
+    required: false
+    default: ""
+  migration-type:
+    description: "Filter pending migrations by type: SingleMigration, TenantMigration, SingleScript, or TenantScript (pending)."
+    required: false
+    default: ""
+  timeout:
+    description: "Optional command deadline in Go duration format (for example: 5m, 30s)."
+    required: false
+    default: ""
+  output:
+    description: "CLI output format: json or text."
+    required: false
+    default: json
+  termination-log:
+    description: "Optional path to write a compact (<4 KB) JSON termination summary."
+    required: false
+    default: ""
+  version:
+    description: "migrator version to execute: latest, edge, a pinned release tag (vX.Y.Z), or local (with binary-path)."
+    required: false
+    default: latest
+  binary-path:
+    description: "Path to a pre-built migrator binary when version is set to local."
+    required: false
+    default: ""
+  summary:
+    description: "Write a Markdown execution summary table to GITHUB_STEP_SUMMARY."
+    required: false
+    default: "true"
+  working-directory:
+    description: "Working directory for running migrator and resolving relative config paths."
+    required: false
+    default: "."
+
+outputs:
+  ok:
+    description: "true when the command succeeded, false otherwise."
+    value: ${{ steps.run.outputs.ok }}
+  exit-code:
+    description: "Deterministic CLI exit code (0 ok, 1 error, 2 config, 3 checksum, 4 lock, 130 interrupted)."
+    value: ${{ steps.run.outputs.exit-code }}
+  error-code:
+    description: "Structured error code from JSON output when the command fails."
+    value: ${{ steps.run.outputs.error-code }}
+  error:
+    description: "Error message when the command fails."
+    value: ${{ steps.run.outputs.error }}
+  version-id:
+    description: "Created or latest version ID when available."
+    value: ${{ steps.run.outputs.version-id }}
+  version-status:
+    description: "Version or health status (for example: completed, partial, failed, UP, DOWN)."
+    value: ${{ steps.run.outputs.version-status }}
+  migrations-applied:
+    description: "Total migrations applied (summary.migrationsGrandTotal) when available."
+    value: ${{ steps.run.outputs.migrations-applied }}
+  scripts-applied:
+    description: "Total scripts applied (summary.scriptsGrandTotal) when available."
+    value: ${{ steps.run.outputs.scripts-applied }}
+  failed-tenants:
+    description: "Number of failed tenants when available."
+    value: ${{ steps.run.outputs.failed-tenants }}
+  failed-migrations:
+    description: "Number of failed migrations when available."
+    value: ${{ steps.run.outputs.failed-migrations }}
+  json:
+    description: "Full JSON result emitted by migrator when output is json."
+    value: ${{ steps.run.outputs.json }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      name: Run migrator
+      shell: bash
+      env:
+        GITHUB_ACTION_PATH: ${{ github.action_path }}
+        GITHUB_SHA: ${{ github.sha }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_VERSION_NAME: ${{ inputs.version-name }}
+        INPUT_TENANT: ${{ inputs.tenant }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_TARGET_VERSION: ${{ inputs.target-version }}
+        INPUT_CONTINUE_ON_ERROR: ${{ inputs.continue-on-error }}
+        INPUT_SYNC: ${{ inputs.sync }}
+        INPUT_SOURCE_DIR: ${{ inputs.source-dir }}
+        INPUT_MIGRATION_TYPE: ${{ inputs.migration-type }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_TERMINATION_LOG: ${{ inputs.termination-log }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_BINARY_PATH: ${{ inputs.binary-path }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: bash "${GITHUB_ACTION_PATH}/.github/action/run.sh"
