@@ -143,7 +143,11 @@ EOF
 	var missingChecksumsAsset atomic.Bool
 	var badLatestTag atomic.Bool
 
+	var leakedAuthHeader atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			leakedAuthHeader.Store(true)
+		}
 		if failRequests.Load() {
 			http.Error(w, "unexpected download after cache hit", http.StatusInternalServerError)
 			return
@@ -193,6 +197,7 @@ EOF
 		"GITHUB_OUTPUT":                ghOutput,
 		"GITHUB_STEP_SUMMARY":          ghSummary,
 		"GITHUB_SHA":                   "deadbeef",
+		"GH_TOKEN":                     "should-not-leak-to-non-github-host",
 		"INPUT_COMMAND":                "apply",
 		"INPUT_OUTPUT":                 "json",
 		"INPUT_SUMMARY":                "true",
@@ -202,6 +207,8 @@ EOF
 	// 1. First run resolves latest release, verifies SHA-256 checksum, caches binary, and emits outputs + summary.
 	code, stdout, stderr := runActionScript(t, baseEnv)
 	require.Equal(t, 0, code, "stdout=%s stderr=%s", stdout, stderr)
+
+	assert.False(t, leakedAuthHeader.Load(), "GH_TOKEN must not be sent to non-GitHub origin")
 
 	outputs := parseGitHubOutput(t, ghOutput)
 	assert.Equal(t, "true", outputs["ok"])
@@ -308,6 +315,8 @@ EOF
 
 		env7 := maps.Clone(baseEnv)
 		env7["PATH"] = stubDir
+		env7["TMPDIR"] = ""
+		env7["RUNNER_TEMP"] = ""
 		env7["RUNNER_TOOL_CACHE"] = t.TempDir()
 		env7["INPUT_VERSION"] = "latest"
 		env7["INPUT_CONFIG"] = extCfg
@@ -594,20 +603,28 @@ tenantMigrations:
 	assert.Contains(t, string(sumData), "ci-run-1")
 	assert.Contains(t, string(sumData), "completed")
 
-	// 3. status --strict succeeds when database is clean
+	// 3. status --strict succeeds when database is clean (and omits Version name from summary)
 	statusOut := filepath.Join(tmpDir, "status.out")
+	statusSum := filepath.Join(tmpDir, "status.md")
 	code, stdout, stderr = runActionScript(t, map[string]string{
-		"INPUT_COMMAND":     "status",
-		"INPUT_CONFIG":      cfgPath,
-		"INPUT_STRICT":      "true",
-		"INPUT_VERSION":     "local",
-		"INPUT_BINARY_PATH": binPath,
-		"INPUT_OUTPUT":      "json",
-		"GITHUB_OUTPUT":     statusOut,
+		"INPUT_COMMAND":       "status",
+		"INPUT_CONFIG":        cfgPath,
+		"INPUT_STRICT":        "true",
+		"INPUT_VERSION_NAME":  "should-be-ignored",
+		"INPUT_VERSION":       "local",
+		"INPUT_BINARY_PATH":   binPath,
+		"INPUT_OUTPUT":        "json",
+		"INPUT_SUMMARY":       "true",
+		"GITHUB_OUTPUT":       statusOut,
+		"GITHUB_STEP_SUMMARY": statusSum,
 	})
 	require.Equal(t, 0, code, "stdout=%s stderr=%s", stdout, stderr)
-	assert.Equal(t, "true", parseGitHubOutput(t, statusOut)["ok"])
-	assert.Equal(t, "completed", parseGitHubOutput(t, statusOut)["version-status"])
+	statusMap := parseGitHubOutput(t, statusOut)
+	assert.Equal(t, "true", statusMap["ok"])
+	assert.Equal(t, "completed", statusMap["version-status"])
+	statusSumData, err := os.ReadFile(statusSum)
+	require.NoError(t, err)
+	assert.NotContains(t, string(statusSumData), "Version name")
 
 	// 4. Add a pending migration and verify status --strict exits 1 with structured error outputs + ::error:: annotation
 	require.NoError(t, os.WriteFile(

@@ -45,14 +45,14 @@ jobs:
       run: ./coverage.sh
 
     - name: Build migrator binary for Action smoke test
-      run: go build -o /tmp/migrator-ci .
+      run: go build -o "${RUNNER_TEMP}/migrator-ci" .
 
     - name: Smoke test GitHub Action (status)
       id: migrator-action
       uses: ./
       with:
         version: local
-        binary-path: /tmp/migrator-ci
+        binary-path: ${{ runner.temp }}/migrator-ci
         command: status
         config: test/migrator-postgresql.yaml
         output: json

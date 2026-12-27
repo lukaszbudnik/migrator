@@ -37,6 +37,15 @@ escape_annotation() {
   printf '%s' "${s}"
 }
 
+escape_md_cell() {
+  local s="$1"
+  s="${s//$'\r'/ }"
+  s="${s//$'\n'/ }"
+  s="${s//|/\\|}"
+  s="${s//\`/\\\`}"
+  printf '%s' "${s}"
+}
+
 fail() {
   local msg="$1"
   echo "::error title=migrator action error::$(escape_annotation "${msg}")"
@@ -163,7 +172,7 @@ if [[ "${version_spec}" == "local" ]]; then
     fail "Input 'binary-path' is required when version is 'local'."
   fi
   binary_path="$(abs_path "${binary_path}")"
-  if [[ ! -x "${binary_path}" ]]; then
+  if [[ ! -f "${binary_path}" || ! -x "${binary_path}" ]]; then
     fail "Local binary '${binary_path}' does not exist or is not executable."
   fi
 fi
@@ -197,7 +206,9 @@ cleanup() {
   fi
   rm -rf "${tmp_dir}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 detect_platform
 
@@ -211,7 +222,7 @@ download_and_verify() {
   local cache_dir="${cache_root}/migrator/${tag}/${os_name}-${arch_name}"
   local cached_bin="${cache_dir}/${bin_name}"
 
-  if [[ -x "${cached_bin}" ]]; then
+  if [[ -f "${cached_bin}" && -x "${cached_bin}" ]]; then
     resolved_bin="${cached_bin}"
     return 0
   fi
@@ -222,7 +233,7 @@ download_and_verify() {
   local archive_path="${tmp_dir}/${archive_name}"
   local checksums_path="${tmp_dir}/checksums.txt"
 
-  local curl_args=(-fsSL --retry 3 --retry-delay 2)
+  local curl_args=(-fsSL --connect-timeout 15 --max-time 120 --retry 3 --retry-delay 2)
   local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
   if [[ -n "${token}" ]] && is_exact_origin "${MIGRATOR_ACTION_DOWNLOAD_URL}" "https://github.com"; then
     curl_args+=(-H "Authorization: Bearer ${token}")
@@ -290,7 +301,7 @@ resolve_latest_release() {
 
   local api_url="${MIGRATOR_ACTION_API_URL%/}/repos/${MIGRATOR_ACTION_REPO}/releases/latest"
   local release_json="${tmp_dir}/latest-release.json"
-  local curl_args=(-fsSL --retry 3 --retry-delay 2 -H "Accept: application/vnd.github+json")
+  local curl_args=(-fsSL --connect-timeout 15 --max-time 120 --retry 3 --retry-delay 2 -H "Accept: application/vnd.github+json")
   local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
   if [[ -n "${token}" ]] && is_exact_origin "${MIGRATOR_ACTION_API_URL}" "https://api.github.com"; then
     curl_args+=(-H "Authorization: Bearer ${token}")
@@ -356,37 +367,27 @@ if [[ -n "${termination_log}" ]]; then
   cli_args+=("--termination-log" "${termination_log}")
 fi
 
-effective_version_name="${version_name}"
+effective_version_name=""
 case "${cmd}" in
-  apply|sync|repair)
-    if [[ -z "${effective_version_name}" ]]; then
-      effective_version_name="${GITHUB_SHA:-}"
-    fi
+  apply|sync|repair|undo)
+    effective_version_name="${version_name:-${GITHUB_SHA:-}}"
     if [[ -n "${effective_version_name}" ]]; then
       cli_args+=("--version-name" "${effective_version_name}")
     fi
-    if [[ "${dry_run}" == "true" ]]; then
-      cli_args+=("--dry-run")
-    fi
-    ;;
-  undo)
-    if [[ -z "${effective_version_name}" ]]; then
-      effective_version_name="${GITHUB_SHA:-}"
-    fi
-    if [[ -n "${effective_version_name}" ]]; then
-      cli_args+=("--version-name" "${effective_version_name}")
-    fi
-    if [[ -n "${target_version}" ]]; then
-      cli_args+=("--target-version" "${target_version}")
-    fi
-    if [[ "${continue_on_error}" == "true" ]]; then
-      cli_args+=("--continue-on-error")
+    if [[ "${cmd}" == "undo" ]]; then
+      if [[ -n "${target_version}" ]]; then
+        cli_args+=("--target-version" "${target_version}")
+      fi
+      if [[ "${continue_on_error}" == "true" ]]; then
+        cli_args+=("--continue-on-error")
+      fi
     fi
     if [[ "${dry_run}" == "true" ]]; then
       cli_args+=("--dry-run")
     fi
     ;;
   create-tenant)
+    effective_version_name="${version_name}"
     cli_args+=("${tenant}")
     if [[ -n "${effective_version_name}" ]]; then
       cli_args+=("--version-name" "${effective_version_name}")
@@ -441,10 +442,8 @@ run_docker() {
     printf '%s\n' "${entry}"
   done < <(env -0) > "${docker_env_file}"
 
-  local docker_args=(run --rm --env-file "${docker_env_file}")
-  if [[ "${os_name}" == "linux" ]]; then
-    docker_args+=(--network host)
-  fi
+  # run_mode="docker" is Linux-only (enforced during version resolution).
+  local docker_args=(run --rm --env-file "${docker_env_file}" --network host)
 
   local -a mounted_dirs=()
   add_mount() {
@@ -452,10 +451,10 @@ run_docker() {
     if [[ -z "${dir}" || ! -d "${dir}" ]]; then
       return 0
     fi
-    dir="${dir%/}"
-    if [[ -z "${dir}" ]]; then
-      dir="/"
-    fi
+    dir="$(cd "${dir}" && pwd -P)"
+    case "${dir}" in
+      /|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*) return 0 ;;
+    esac
     local existing
     for existing in "${mounted_dirs[@]:-}"; do
       if [[ -z "${existing}" ]]; then
@@ -610,7 +609,7 @@ if [[ "${write_summary}" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     printf '| Version | `%s` |\n' "${resolved_tag}"
     printf '| Exit code | `%s` |\n' "${out_exit_code}"
     if [[ -n "${effective_version_name}" ]]; then
-      printf '| Version name | `%s` |\n' "${effective_version_name}"
+      printf '| Version name | %s |\n' "$(escape_md_cell "${effective_version_name}")"
     fi
     if [[ -n "${out_version_id}" ]]; then
       printf '| Version ID | `%s` |\n' "${out_version_id}"
@@ -634,9 +633,7 @@ if [[ "${write_summary}" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
       printf '| Error code | `%s` |\n' "${out_error_code}"
     fi
     if [[ -n "${out_error}" ]]; then
-      err_cell="${out_error//$'\n'/ }"
-      err_cell="${err_cell//|/\\|}"
-      printf '| Error | %s |\n' "${err_cell}"
+      printf '| Error | %s |\n' "$(escape_md_cell "${out_error}")"
     fi
     printf '\n'
   } >> "${GITHUB_STEP_SUMMARY}"
