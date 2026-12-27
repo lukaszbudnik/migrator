@@ -242,20 +242,22 @@ These two are tightly connected and should be designed together.
 - [x] `go list -deps ./pkg/migrator` no longer includes `github.com/gin-gonic/gin` or `github.com/Depado/ginprom`, while `metrics.Metrics` remains 100% backward compatible.
 - [x] `AGENTS.md` and `.github/pull_request_template.md` document the `ai-generated` GitHub label requirement, and all unit, `-race`, 4-DB integration, HTTP integration, and multi-arch Docker checks pass.
 
-### 4.4 GitOps integrations (Helm chart, GitHub Action, Kubernetes Operator) ⬜
+### 4.4 Official GitHub Action & static release binaries ⬜
 
-*(Promoted from backlog `B10`.)*
+*(Scoped from backlog `B10`; Helm chart and Kubernetes Operator/CRD remain deferred in `B10`.)*
 
-**Problem:** Operators using Helm, GitHub Actions, or Kubernetes Operators currently copy example manifests from `tutorials/kubernetes-job/` instead of installing maintained, versioned GitOps artifacts.
+**Problem:** Operators using GitHub Actions currently pull and run raw Docker images manually with `docker run`, and GitHub Releases do not publish checksummed static `migrator` binaries for native runner execution or CI scripting.
 
 **Proposal:**
-- Publish an official Helm chart for running `migrator` as a `pre-install`/`pre-upgrade` Job or long-lived GraphQL service.
-- Publish a reusable GitHub Action wrapping the one-shot CLI (`validate`, `apply`, `undo`, `status --strict`).
-- Explore a Kubernetes Operator/CRD reconciling migrations and tenant onboarding declaratively from pod termination summaries and exit codes.
+- Extend `.github/workflows/release.yml` to build and attach checksummed static `CGO_ENABLED=0` binaries (`linux`, `darwin`, `windows` × `amd64`, `arm64`) plus `checksums.txt` on `v*` tag releases.
+- Ship an official root Composite GitHub Action (`action.yml` + `.github/action/run.sh`) wrapping the one-shot CLI (`version`, `validate`, `pending`, `status`, `apply`, `sync`, `repair`, `undo`) with native binary execution, `RUNNER_TOOL_CACHE` caching, SHA-256 verification, `edge` Docker fallback, `$GITHUB_OUTPUT`, `$GITHUB_STEP_SUMMARY`, and `::error::` annotations — keeping zero Node.js build overhead and `v5` tag alignment with the Go module and Docker image.
+- Document GitHub Action usage, cloud-auth examples, and an Argo CD `PreSync` Job hook pattern alongside existing Kubernetes Job manifests.
 
 **Acceptance criteria:**
-- [ ] Reusable GitHub Action and Helm chart are published and documented with pinned release tags.
-- [ ] Operator/CRD design covers migration reconciliation, lock conflict retries, checksum mismatch surfacing, and drift status.
+- [ ] `.github/workflows/release.yml` builds, checksums (`checksums.txt`), and attaches static `CGO_ENABLED=0` archives for `linux`/`darwin`/`windows` (`amd64`/`arm64`) on `v*` releases.
+- [ ] Root `action.yml` + `.github/action/run.sh` passes all inputs safely via `env:` (zero `${{ inputs.* }}` interpolation in `run:`), rejects `serve`, verifies checksums, caches downloads in `RUNNER_TOOL_CACHE`, supports `local`/`edge`/`latest`/`vX.Y.Z`, emits structured outputs + step summary + `::error::`, and preserves the CLI exit code.
+- [ ] Automated Go tests (`cli/action_test.go`, `cli/action_unix_test.go`) and a live `uses: ./` smoke test in `.github/workflows/build.yml` verify metadata security invariants, checksum verification/tamper rejection, caching, input validation, and PostgreSQL execution.
+- [ ] Documented in `docs/github-action.md`, linked from `README.md` and `docs/cli.md`, and `tutorials/kubernetes-job/README.md` includes an Argo CD `PreSync` hook example alongside updated GitHub Actions guidance.
 
 ---
 
@@ -344,6 +346,7 @@ These two are tightly connected and should be designed together.
 | B7 | Panic → error refactor | Done ✅ (2026-12-24) as part of 3.1. |
 | B8 | Metadata storage bloat | Full `contents` stored per tenant per migration and loaded on every run; store contents once (by checksum) and query only `(file, schema, checksum)` for diffs. |
 | B9 | Drift detection / schema diff | Compare actual schema vs expected; flag tenants diverging from each other. |
+| B10 | Helm chart & Kubernetes Operator/CRD | Deferred from `4.4` (official GitHub Action & static release binaries stayed in `4.4`). Revisit if operators outgrow plain Kubernetes Job / Argo CD `PreSync` manifests. |
 | B11 | More databases | e.g. CockroachDB, YugabyteDB (Postgres-compatible, likely cheap), Oracle, SQLite (great for tests/library use). |
 | B12 | More migration sources | HTTP, Git, `fs.FS` (overlaps with 3.1; GCS promoted to 4.1). |
 | B13 | Baseline action | Explicit "baseline at version X" in addition to `Sync`. |
