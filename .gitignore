@@ -3,6 +3,7 @@
 test/migrator.yaml
 coverage-*.txt
 coverage.txt
+coverage.xml
 debug.test
 .vscode
 unit-tests.xml

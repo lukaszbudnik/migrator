@@ -17,6 +17,10 @@ jobs:
   go-build:
     runs-on: ubuntu-latest
     name: Go Build and Test
+    permissions:
+      contents: read
+      id-token: write
+      code-quality: write
 
     steps:
     - uses: actions/checkout@v7
@@ -72,4 +76,19 @@ jobs:
     - name: Run HTTP integration tests
       run: ./test/http-integration-tests.sh
 
-    - uses: codecov/codecov-action@v7.2.0
+    - name: Convert Go coverage to Cobertura XML
+      run: go run github.com/boumenot/gocover-cobertura@v1.6.0 < coverage.txt > coverage.xml
+
+    - name: Upload coverage to GitHub Code Quality
+      uses: actions/upload-code-coverage@v1
+      with:
+        file: coverage.xml
+        language: Go
+        label: code-coverage/go
+
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v7.2.0
+      with:
+        files: ./coverage.txt
+        use_oidc: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
+        fail_ci_if_error: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
