@@ -17,6 +17,9 @@ jobs:
   go-build:
     runs-on: ubuntu-latest
     name: Go Build and Test
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
     - uses: actions/checkout@v7
@@ -72,4 +75,9 @@ jobs:
     - name: Run HTTP integration tests
       run: ./test/http-integration-tests.sh
 
-    - uses: codecov/codecov-action@v7.2.0
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v7.2.0
+      with:
+        files: ./coverage.txt
+        use_oidc: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
+        fail_ci_if_error: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

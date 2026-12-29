@@ -1,4 +1,4 @@
-# migrator ![Docker](https://github.com/lukaszbudnik/migrator/actions/workflows/docker-publish.yml/badge.svg) ![Build](https://github.com/lukaszbudnik/migrator/actions/workflows/build.yml/badge.svg) [![codecov](https://codecov.io/gh/lukaszbudnik/migrator/branch/main/graph/badge.svg)](https://codecov.io/gh/lukaszbudnik/migrator) ![License](https://img.shields.io/badge/license-Apache%202.0-blue)
+# migrator ![Docker](https://github.com/lukaszbudnik/migrator/actions/workflows/docker-publish.yml/badge.svg) ![Build](https://github.com/lukaszbudnik/migrator/actions/workflows/build.yml/badge.svg) [![codecov](https://codecov.io/gh/lukaszbudnik/migrator/branch/main/graph/badge.svg)](https://codecov.io/gh/lukaszbudnik/migrator) [![Go Reference](https://pkg.go.dev/badge/github.com/lukaszbudnik/migrator/v5.svg)](https://pkg.go.dev/github.com/lukaszbudnik/migrator/v5) ![License](https://img.shields.io/badge/license-Apache%202.0-blue)
 
 **A fast, low-memory database migration tool with single-schema and multi-tenant support as first-class citizens.**
 
