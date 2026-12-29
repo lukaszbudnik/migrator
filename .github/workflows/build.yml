@@ -75,9 +75,38 @@ jobs:
     - name: Run HTTP integration tests
       run: ./test/http-integration-tests.sh
 
+    - name: Upload coverage artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: code-coverage
+        path: coverage.txt
+        retention-days: 30
+
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v7.2.0
       with:
         files: ./coverage.txt
         use_oidc: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }}
         fail_ci_if_error: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+  coverage-report:
+    name: Coverage Report
+    needs: go-build
+    if: github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Post Go coverage report to PR
+        uses: fgrosse/go-coverage-report@v1.5.0
+        with:
+          coverage-artifact-name: code-coverage
+          coverage-file-name: coverage.txt
+          root-package: github.com/lukaszbudnik/migrator/v5
+          trim: github.com/lukaszbudnik/migrator/v5
+          exclude: '_mocks\.go$'
