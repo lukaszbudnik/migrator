@@ -20,7 +20,6 @@ jobs:
     permissions:
       contents: read
       id-token: write
-      code-quality: write
 
     steps:
     - uses: actions/checkout@v7
@@ -75,16 +74,6 @@ jobs:
 
     - name: Run HTTP integration tests
       run: ./test/http-integration-tests.sh
-
-    - name: Convert Go coverage to Cobertura XML
-      run: go run github.com/boumenot/gocover-cobertura@v1.6.0 < coverage.txt > coverage.xml
-
-    - name: Upload coverage to GitHub Code Quality
-      uses: actions/upload-code-coverage@v1
-      with:
-        file: coverage.xml
-        language: Go
-        label: code-coverage/go
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v7.2.0
