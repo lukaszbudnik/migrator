@@ -1,0 +1,29 @@
+# Codecov configuration for migrator
+# Validate: curl -X POST --data-binary @codecov.yml https://api.codecov.io/validate
+
+coverage:
+  precision: 2
+  round: down
+  range: "60..90"
+  status:
+    project:
+      default:
+        target: 80%
+        threshold: 1%
+        informational: false
+    patch:
+      default:
+        target: 60%
+        threshold: 0%
+        informational: false
+
+comment:
+  layout: "diff, files, footer"
+  behavior: default
+  require_changes: false
+  require_base: false
+  require_head: true
+  hide_project_coverage: false
+
+ignore:
+  - "**/*_mocks.go"
